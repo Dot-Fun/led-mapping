@@ -411,6 +411,10 @@ async def load_project(name: str):
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     state.project = proj
+    if proj.controllers:
+        proj_ids = {c.id for c in proj.controllers}
+        for cid, ctrl in state.wled.controllers.items():
+            ctrl.selected = cid in proj_ids
     state.sync_engine_scene()
     return {"project": proj.model_dump()}
 

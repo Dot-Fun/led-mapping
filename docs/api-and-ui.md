@@ -59,7 +59,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/cameras/{camera_id:path}/calibrate` | `{num_frames=8, delay_ms=900}` (clamped 4–20); broadcasts `cal_progress`; saves intrinsics to `camera_profiles.json`; returns `{intrinsics, rms_px, usable_frames}`. |
 | **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}`. |
 | | `POST /api/projects` | `{name}` — Creates, saves, activates project, syncs engine scene. |
-| | `POST /api/projects/{name}/load` | Loads saved project, activates, syncs engine scene. |
+| | `POST /api/projects/{name}/load` | Loads saved project, activates, syncs WLED selection to project controllers (when non-empty), and syncs engine scene. |
 | | `GET /api/project` | Returns `{project, scanning}`. |
 | | `POST /api/scan/start` | `{mode="ternary_ecc", label="", brightness=140, settle_ms=110}`. Guards with `scan_lock` (409 if busy), stops engine, enforces append-only `led_table`. `delta_ternary` scans ~15% spaced measured anchors + all non-measured LEDs. Auto-solves 3D map preserving prior scale/rotation, saves, syncs engine, broadcasts `scan_complete`, returns `{round, map_3d, summary_text}`. |
 | | `POST /api/rounds/{round_id}/toggle` | `{enabled}` — Flips round flag and saves (caller invokes `/api/map/solve` to re-solve). |
