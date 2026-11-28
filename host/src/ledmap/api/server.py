@@ -18,6 +18,7 @@ import qrcode
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ledmap.cameras.manager import CameraFleetManager
@@ -909,3 +910,10 @@ async def websocket_endpoint(ws: WebSocket):
         state.ws_clients.discard(ws)
     except Exception:
         state.ws_clients.discard(ws)
+
+
+# ── Serve Built Studio UI on :8780 (single-port LAN / Tailnet access) ──────
+
+WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
+if WEB_DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(WEB_DIST_DIR), html=True), name="web_studio")

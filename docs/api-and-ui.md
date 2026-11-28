@@ -163,5 +163,5 @@ Ignored when focus is in `INPUT`/`TEXTAREA`/`SELECT` or when `⌘K` is open:
 - **Walk-Around Refine (`App.tsx`):** Toggles a 1s countdown timer (`walkIntervalSec`, 5–20s, default 8s), pausing while `scanning` is active. At zero, runs `handleStartScan()` then `POST /api/map/paint-coverage` so the operator can walk around and target yellow/red LEDs hands-free.
 - **QR Modal Prefetch & Retry:** `loadInstallUrls()` fetches `/api/install-urls` on initial mount and again on `openQrModal()`. On failure, it automatically retries once after `600ms` (handling backend restarts) and provides a manual Retry button.
 
-### Vite Dev Proxy (`web/vite.config.ts`, port `5173`)
-Proxies `/api`, `/download`, and `/install` to `http://127.0.0.1:8780`, and `/ws` to `ws://127.0.0.1:8780` (`ws: true`).
+### Vite Dev Proxy (`web/vite.config.ts`, port `5173`) & Built UI on `:8780`
+Dev mode binds `0.0.0.0:5173` (`allowedHosts: true`) and proxies `/api`, `/download`, `/install`, and `/ws` to `127.0.0.1:8780`. FastAPI also mounts `web/dist` at `/` on port `8780` when built, providing single-port Tailnet/LAN access (`http://<host>:8780`).
