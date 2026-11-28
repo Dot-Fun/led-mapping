@@ -332,9 +332,10 @@ async def run_scan_round(
 ) -> ScanRound:
     """Execute one full multi-camera optical scan round across all enabled cameras & selected WLEDs."""
     t_start = time.monotonic()
-    # Refresh camera /info (orientation, gravity_cam, intrinsics) right before capturing
+    # Refresh live /info (orientation, gravity_cam, intrinsics) on every online camera
+    # so moving or rotating any camera between rounds always gets fresh per-round metadata.
     try:
-        await fleet.refresh_all()
+        await fleet.refresh_enabled_info()
     except Exception:
         pass
     cameras = fleet.get_enabled_cameras()

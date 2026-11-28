@@ -236,10 +236,32 @@ class CameraFleetManager:
             except Exception:
                 pass
 
+    async def refresh_enabled_info(self) -> None:
+        """Concurrently refresh /info (orientation, intrinsics, gravity_cam) on every online camera.
+
+        Called at the start of each scan round so cameras moved or rotated between rounds
+        always record fresh per-round intrinsics and gravity vectors—on Wi-Fi, Tailscale, USB, or local Mac.
+        """
+        http_cams = [
+            c
+            for c in self.cameras.values()
+            if c.online and c.platform != "macos"
+        ]
+        coros: list[Any] = [self.poll_macos_cameras()]
+        for c in http_cams:
+            coros.append(self.register_http_camera(c.base_url, transport=c.transport))
+        await asyncio.gather(*coros, return_exceptions=True)
+
     async def refresh_all(self) -> list[CameraNode]:
+        http_cams = [
+            c
+            for c in self.cameras.values()
+            if c.platform != "macos" and c.transport in ("wifi", "manual")
+        ]
         await asyncio.gather(
             self.poll_macos_cameras(),
             self.poll_adb_cameras(),
+            *(self.register_http_camera(c.base_url, transport=c.transport) for c in http_cams),
             return_exceptions=True,
         )
         return self.list_cameras()

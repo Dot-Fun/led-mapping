@@ -40,6 +40,7 @@ All Android (`android-cam/`) and macOS (`macos-cam/`) camera nodes expose the sa
    - `type: "ledcam_macos_host"` (macOS, every 2.5 s) → `poll_macos_cameras(..., host_label, transport="wifi")`, ignoring local host IPs to prevent duplicating the local bridge, and namespacing IDs as `macos:<host_label>:<unique_id>`.
 4. **USB ADB forwarding (`usb_adb`):** Every 5 s (`_periodic_refresh`), scans authorized `adb devices`, forwards `adb -s <serial> forward tcp:<18088+n> tcp:8788`, and registers `http://127.0.0.1:<local_port>`. If the same camera ID was seen on `wifi` within 8 s, `wifi` wins. `wifi` nodes flip `online=False` after 20 s without refresh.
 5. **Manual / Tailscale (`manual`):** `POST /api/cameras/add` with `{"base_url": "http://<ip>:<port>"}` for cross-subnet or Tailscale hosts where mDNS and UDP broadcasts do not traverse.
+6. **Per-round orientation & gravity refresh (`refresh_enabled_info`):** At the start of every `run_scan_round()`, the host concurrently re-polls `/info` across every online local, Wi-Fi, USB, and manual camera (and `scanner.py` double-checks `cx/cy` against actual captured JPEG dimensions) so cameras can be freely moved or rotated between portrait and landscape on every round.
 
 ---
 
