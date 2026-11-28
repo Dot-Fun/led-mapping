@@ -10,7 +10,7 @@ Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP
 
 All Android (`android-cam/`) and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (CORS `*`, `OPTIONS` → `204`, `Connection: close`).
 
-- **Default ports:** Android `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`); macOS `:8781` (`--port <n>`).
+- **Default ports:** Android `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `:8781` (`--port <n>`).
 
 | Endpoint | Method | Behavior |
 |---|---|---|

@@ -254,12 +254,18 @@ class CameraFleetManager:
         # Avoid duplicating local macOS bridge when our own LAN broadcast echoes back
         if transport == "wifi":
             try:
-                local_ips = {
-                    info[4][0]
-                    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-                }
                 host_ip = base.split("://", 1)[-1].split(":", 1)[0]
-                if host_ip in local_ips or host_ip == "127.0.0.1":
+                local_ips = {"127.0.0.1", "localhost"}
+                for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                    local_ips.add(info[4][0])
+                out = subprocess.check_output(["ifconfig"], text=True, timeout=1.5)
+                for line in out.splitlines():
+                    ln = line.strip()
+                    if ln.startswith("inet "):
+                        local_ips.add(ln.split()[1])
+                if host_ip in local_ips:
+                    return
+                if host_label and host_label.lower().rstrip(".local") == socket.gethostname().lower().rstrip(".local"):
                     return
             except Exception:
                 pass
@@ -269,6 +275,11 @@ class CameraFleetManager:
                 return
             for d in r.json().get("devices", []):
                 raw_uid = str(d.get("unique_id", d["id"]))
+                # Never add a remote Wi-Fi alias for a camera unique_id already hosted locally
+                if transport == "wifi" and any(
+                    c.transport == "local" and c.device_param == raw_uid for c in self.cameras.values()
+                ):
+                    continue
                 cid = str(d["id"]) if transport == "local" else f"macos:{host_label or base}:{raw_uid}"
                 display_name = str(d.get("name", cid))
                 if host_label and transport == "wifi":

@@ -332,6 +332,11 @@ async def run_scan_round(
 ) -> ScanRound:
     """Execute one full multi-camera optical scan round across all enabled cameras & selected WLEDs."""
     t_start = time.monotonic()
+    # Refresh camera /info (orientation, gravity_cam, intrinsics) right before capturing
+    try:
+        await fleet.refresh_all()
+    except Exception:
+        pass
     cameras = fleet.get_enabled_cameras()
     if not cameras:
         raise RuntimeError("No enabled online cameras available for scanning.")
@@ -477,19 +482,32 @@ async def run_scan_round(
             code_l = [cap[cid][0] for cap in code_captures]
             dets, color_mat = decode_camera_stack(dark, cal_t, code_l, codebook, target_ids)
             cam = fleet.cameras[cid]
-            intr = cam.intrinsics or CameraIntrinsics(
-                fx=dark.shape[1] * 0.85,
-                fy=dark.shape[1] * 0.85,
-                cx=dark.shape[1] / 2.0,
-                cy=dark.shape[0] / 2.0,
-            )
+            img_h, img_w = dark.shape[:2]
+            intr = cam.intrinsics
+            if intr is None:
+                intr = CameraIntrinsics(
+                    fx=img_w * 0.85,
+                    fy=img_w * 0.85,
+                    cx=img_w / 2.0,
+                    cy=img_h / 2.0,
+                )
+            elif abs(intr.cx - img_w / 2.0) > 40.0 or abs(intr.cy - img_h / 2.0) > 40.0:
+                # Frame rotated between discovery and capture: align principal point & focal axes
+                intr = CameraIntrinsics(
+                    fx=intr.fy,
+                    fy=intr.fx,
+                    cx=img_w / 2.0,
+                    cy=img_h / 2.0,
+                    dist=list(intr.dist),
+                    source=intr.source,
+                )
             return ViewObservations(
                 view_id=f"{round_id}:{cid}",
                 round_id=round_id,
                 camera_id=cid,
                 camera_name=cam.name,
-                width=dark.shape[1],
-                height=dark.shape[0],
+                width=img_w,
+                height=img_h,
                 intrinsics=intr,
                 detections=dets,
                 color_matrix=color_mat,

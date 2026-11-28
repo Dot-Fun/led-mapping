@@ -17,6 +17,7 @@ class CameraHttpServer(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
     @Volatile
     private var running = false
     @Volatile
@@ -28,16 +29,31 @@ class CameraHttpServer(
         serverSocket = server
         boundPort = server.localPort
         running = true
-        scope.launch {
+        // Dedicated accept thread + supervised per-client coroutines so a dropped /preview
+        // or timed-out socket can NEVER cancel the accept loop and wedge port 8788.
+        val t = Thread({
             while (running) {
                 try {
                     val client = server.accept()
-                    launch { handleClient(client) }
+                    scope.launch {
+                        try {
+                            handleClient(client)
+                        } catch (_: Throwable) {
+                            try {
+                                client.close()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
                 } catch (_: Throwable) {
                     if (!running) break
                 }
             }
+        }, "ledcam-http-accept").apply {
+            isDaemon = true
+            start()
         }
+        acceptThread = t
         return boundPort
     }
 
