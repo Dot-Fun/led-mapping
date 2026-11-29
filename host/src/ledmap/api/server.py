@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import ipaddress
 import json
 import os
-import shutil
+import re
 import socket
 import subprocess
 import time
@@ -1827,8 +1828,10 @@ async def stop_effect(blackout: bool = False):
 
 # ── Wi-Fi / Tailnet Android APK Distribution & QR Codes ────────────────────
 
-_TAILSCALE_SERVE_CACHE: tuple[float, int, str | None] = (0.0, 0, None)
-_TAILSCALE_SERVE_TTL_SEC = 5.0
+_FQDN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    re.ASCII,
+)
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -1869,91 +1872,42 @@ def _validate_origin(proto: str, host: str) -> str | None:
     return f"{proto}://{host}"
 
 
-def _parse_tailscale_serve_origin(raw_json: str, port: int = 8780) -> str | None:
+def _configured_public_origin() -> str | None:
+    raw = os.environ.get("LEDMAP_PUBLIC_ORIGIN", "").strip()
+    if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw):
+        return None
     try:
-        data = json.loads(raw_json)
-    except Exception:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
         return None
-    if not isinstance(data, dict):
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
         return None
-    tcp_map = data.get("TCP") if isinstance(data.get("TCP"), dict) else {}
-    web_map = data.get("Web") if isinstance(data.get("Web"), dict) else {}
-    for host_port, web_cfg in web_map.items():
-        if not isinstance(host_port, str) or not isinstance(web_cfg, dict):
-            continue
-        handlers = web_cfg.get("Handlers")
-        if not isinstance(handlers, dict):
-            continue
-        matches_target = False
-        for mount_path, handler in handlers.items():
-            if mount_path not in {"/", ""}:
-                continue
-            if not isinstance(handler, dict):
-                continue
-            proxy = handler.get("Proxy")
-            if not isinstance(proxy, str) or not proxy.strip():
-                continue
-            proxy_str = proxy.strip()
-            if "://" not in proxy_str:
-                proxy_str = f"http://{proxy_str}"
-            try:
-                p_url = urlsplit(proxy_str)
-                p_port = p_url.port
-            except ValueError:
-                continue
-            if _is_loopback_host(p_url.hostname) and p_port == port:
-                matches_target = True
-                break
-        if not matches_target:
-            continue
-        try:
-            parsed_hp = urlsplit(f"//{host_port.strip()}")
-            hp_port = parsed_hp.port
-            hp_host = parsed_hp.hostname
-        except ValueError:
-            continue
-        if not hp_host or _is_loopback_host(hp_host):
-            continue
-        port_str = str(hp_port) if hp_port is not None else "443"
-        tcp_entry = tcp_map.get(port_str) if isinstance(tcp_map.get(port_str), dict) else {}
-        is_https = bool(tcp_entry.get("HTTPS")) or (not tcp_entry and port_str == "443")
-        if not is_https:
-            continue
-        formatted_host = f"[{hp_host}]" if ":" in hp_host else hp_host
-        netloc = formatted_host if port_str == "443" else f"{formatted_host}:{port_str}"
-        validated = _validate_origin("https", netloc)
-        if validated:
-            return validated
-    return None
-
-
-def _discover_tailscale_serve_origin(port: int = 8780) -> str | None:
-    global _TAILSCALE_SERVE_CACHE
-    now = time.monotonic()
-    expires, cached_port, cached_origin = _TAILSCALE_SERVE_CACHE
-    if now < expires and cached_port == port:
-        return cached_origin
-    origin: str | None = None
-    ts_bin = shutil.which("tailscale")
-    if not ts_bin:
-        mac_ts = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
-        if mac_ts.is_file() and os.access(mac_ts, os.X_OK):
-            ts_bin = str(mac_ts)
-    if ts_bin:
-        try:
-            proc = subprocess.run(
-                [ts_bin, "serve", "status", "--json"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                origin = _parse_tailscale_serve_origin(proc.stdout, port=port)
-        except Exception:
-            origin = None
-    _TAILSCALE_SERVE_CACHE = (now + _TAILSCALE_SERVE_TTL_SEC, port, origin)
-    return origin
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or _is_loopback_host(hostname):
+        return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        if len(hostname) > 253 or not _FQDN_RE.fullmatch(hostname):
+            return None
+        formatted_host = hostname
+    else:
+        if ip.is_loopback or ip.is_unspecified:
+            return None
+        formatted_host = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
+    if port is None or port == 443:
+        return f"https://{formatted_host}"
+    return f"https://{formatted_host}:{port}"
 
 
 def _discover_host_urls(port: int = 8780, include_https_cam: bool = True) -> list[dict[str, str]]:
@@ -2030,23 +1984,25 @@ async def get_install_urls(request: Request):
             seen_urls.add(url)
             urls.append({"label": label, "ip": ip, "url": url})
 
-    req_host = urlsplit(req_origin).hostname or ""
-    if req_is_https and req_host and not _is_loopback_host(req_host):
-        is_ts = req_host.endswith(".ts.net")
+    def _add_https_origin(origin: str) -> None:
+        host = (urlsplit(origin).hostname or "").lower()
+        is_ts = host.endswith(".ts.net")
         cam_label = (
             "iPhone / Any Phone — Instant Web Cam (Tailnet HTTPS)"
             if is_ts
             else "iPhone / Any Phone — Instant Web Cam (HTTPS)"
         )
         install_label = "Mobile Install (Tailnet HTTPS)" if is_ts else "Mobile Install (HTTPS)"
-        _add(cam_label, req_host, f"{req_origin}/cam")
-        _add(install_label, req_host, f"{req_origin}/install")
+        _add(cam_label, host, f"{origin}/cam")
+        _add(install_label, host, f"{origin}/install")
 
-    ts_origin = await asyncio.to_thread(_discover_tailscale_serve_origin, port)
-    if ts_origin:
-        ts_host = urlsplit(ts_origin).hostname or ""
-        _add("iPhone / Any Phone — Instant Web Cam (Tailnet HTTPS)", ts_host, f"{ts_origin}/cam")
-        _add("Mobile Install (Tailnet HTTPS)", ts_host, f"{ts_origin}/install")
+    req_host = (urlsplit(req_origin).hostname or "").lower()
+    if req_is_https and req_host and not _is_loopback_host(req_host):
+        _add_https_origin(req_origin)
+    else:
+        pub_origin = _configured_public_origin()
+        if pub_origin:
+            _add_https_origin(pub_origin)
 
     if not _is_loopback_bind():
         for item in await asyncio.to_thread(_discover_host_urls, port, https_active):

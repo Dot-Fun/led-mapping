@@ -11,6 +11,34 @@ fi
 
 export LEDMAP_DISABLE_HTTPS=1
 cd "$ROOT_DIR/host"
+
+if [[ -z "${LEDMAP_PUBLIC_ORIGIN:-}" ]]; then
+  TS_DNS_NAME="$(
+    tailscale status --json 2>/dev/null | uv run python -c '
+import json, re, sys
+raw = sys.stdin.read()
+idx = raw.find("{")
+if idx < 0:
+    sys.exit(1)
+data = json.loads(raw[idx:])
+dns = str(((data.get("Self") or {}).get("DNSName")) or "").strip().rstrip(".").lower()
+if len(dns) <= 253 and re.fullmatch(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+",
+    dns,
+    flags=re.ASCII,
+):
+    print(dns)
+else:
+    sys.exit(1)
+' 2>/dev/null || true
+  )"
+  if [[ -n "$TS_DNS_NAME" ]]; then
+    export LEDMAP_PUBLIC_ORIGIN="https://${TS_DNS_NAME}"
+  else
+    echo "Warning: could not derive Tailscale MagicDNS name; continuing without LEDMAP_PUBLIC_ORIGIN." >&2
+  fi
+fi
+
 uv run uvicorn ledmap.api.server:app --host 127.0.0.1 --port "$PORT" &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM

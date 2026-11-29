@@ -102,8 +102,8 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "IPA_PATH", fake_ipa)
     monkeypatch.setattr(srv, "APK_PATH", fake_apk)
     monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.delenv("LEDMAP_PUBLIC_ORIGIN", raising=False)
     monkeypatch.setattr(srv.state, "https_sidecar", None)
-    monkeypatch.setattr(srv, "_discover_tailscale_serve_origin", lambda port=8780: None)
 
     client = TestClient(srv.app)
 
@@ -298,37 +298,17 @@ def test_api_rejects_cross_origin_writes_and_oversized_webcam_frames():
         assert first_msg["type"] == "sync_status"
 
 
-def test_install_urls_tailscale_serve_and_lan_opt_in(monkeypatch):
+def test_install_urls_public_origin_and_lan_opt_in(monkeypatch):
     from types import SimpleNamespace
     from fastapi.testclient import TestClient
     import ledmap.api.server as srv
 
     client = TestClient(srv.app)
 
-    # 1. Local http://127.0.0.1:8780 request detects active Tailscale Serve HTTPS origin cleanly
-    ts_payload = json.dumps(
-        {
-            "TCP": {"443": {"HTTPS": True}},
-            "Web": {
-                "studio.example.ts.net:443": {
-                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8780"}}
-                }
-            },
-        }
-    )
+    # 1. Localhost HTTP request with LEDMAP_PUBLIC_ORIGIN returns configured HTTPS origin (no :8443 or LAN URLs)
     monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.setenv("LEDMAP_PUBLIC_ORIGIN", "https://studio.example.ts.net")
     monkeypatch.setattr(srv.state, "https_sidecar", None)
-    monkeypatch.setattr(srv, "_TAILSCALE_SERVE_CACHE", (0.0, 0, None))
-    monkeypatch.setattr(srv.shutil, "which", lambda name: "/usr/bin/tailscale" if name == "tailscale" else None)
-    monkeypatch.setattr(
-        srv.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(
-            returncode=0,
-            stdout=ts_payload,
-            stderr="Warning: client version mismatch\n",
-        ),
-    )
 
     r_local = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
     assert r_local.status_code == 200
@@ -339,10 +319,42 @@ def test_install_urls_tailscale_serve_and_lan_opt_in(monkeypatch):
     ]
     assert not any(":8443" in u or u.startswith("http://") for u in local_urls)
 
-    # 2. Trusted LAN opt-in (LEDMAP_BIND_HOST=0.0.0.0) with active sidecar advertises LAN :8443/cam + :8780/install
+    # 2. Validated HTTPS forwarded request takes precedence over LEDMAP_PUBLIC_ORIGIN
+    r_proxy = client.get(
+        "/api/install-urls",
+        headers={
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "proxy.example.ts.net",
+        },
+    )
+    assert r_proxy.status_code == 200
+    assert [u["url"] for u in r_proxy.json()["urls"]] == [
+        "https://proxy.example.ts.net/cam",
+        "https://proxy.example.ts.net/install",
+    ]
+
+    # 3. Invalid / non-HTTPS / loopback / poisoned LEDMAP_PUBLIC_ORIGIN values are safely ignored
+    for bad_origin in (
+        "http://studio.example.ts.net",
+        "https://127.0.0.1",
+        "https://localhost",
+        "https://[::1]",
+        "https://0.0.0.0",
+        "https://studio.example.ts.net/evil",
+        "https://user@studio.example.ts.net",
+        "https://studio.example.ts.net?x=1",
+        "https://studio.example.ts.net#frag",
+        "https://studio.example.ts.net\r\nX-Test: 1",
+    ):
+        monkeypatch.setenv("LEDMAP_PUBLIC_ORIGIN", bad_origin)
+        assert srv._configured_public_origin() is None
+        r_ignored = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+        assert r_ignored.status_code == 200
+        assert r_ignored.json()["urls"] == []
+
+    # 4. Trusted LAN opt-in (LEDMAP_BIND_HOST=0.0.0.0) with active sidecar advertises LAN :8443/cam + :8780/install
+    monkeypatch.delenv("LEDMAP_PUBLIC_ORIGIN", raising=False)
     monkeypatch.setenv("LEDMAP_BIND_HOST", "0.0.0.0")
-    monkeypatch.setattr(srv, "_TAILSCALE_SERVE_CACHE", (0.0, 0, None))
-    monkeypatch.setattr(srv, "_discover_tailscale_serve_origin", lambda port=8780: None)
     monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=True))
 
     r_lan = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
@@ -351,7 +363,7 @@ def test_install_urls_tailscale_serve_and_lan_opt_in(monkeypatch):
     assert any(u.endswith(":8443/cam") for u in lan_urls)
     assert any(u.endswith(":8780/install") for u in lan_urls)
 
-    # 3. Trusted LAN opt-in with HTTPS sidecar disabled omits dead :8443/cam URL
+    # 5. Trusted LAN opt-in with HTTPS sidecar disabled omits dead :8443/cam URL
     monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=False))
     r_lan_no_tls = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
     assert r_lan_no_tls.status_code == 200
@@ -359,7 +371,7 @@ def test_install_urls_tailscale_serve_and_lan_opt_in(monkeypatch):
     assert not any(":8443/cam" in u for u in lan_no_tls_urls)
     assert any(u.endswith(":8780/install") for u in lan_no_tls_urls)
 
-    # 4. Poisoned X-Forwarded-Host on /api/install-urls is rejected with 400
+    # 6. Poisoned X-Forwarded-Host on /api/install-urls is rejected with 400
     r_bad = client.get(
         "/api/install-urls",
         headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example/<script>"},

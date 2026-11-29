@@ -96,7 +96,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `GET /download/ledmap-cam.ipa` | Serves `ios-cam/build/ledmap-cam.ipa` (exported via `scripts/install-ios.sh --export-ipa`). |
 | | `GET /download/ios-manifest.plist` | Dynamically generates Apple OTA `manifest.plist` pointing at `<origin>/download/ledmap-cam.ipa`. |
 | | `GET /api/apk-version` | Returns `{available, build_id (sha256[:12]), mtime, size_bytes, download_path}`. |
-| | `GET /api/install-urls` | Request- and Tailscale-Serve-aware URL list `{apk_available, size_mb, ipa_available, ipa_size_mb, https_port, https_active, urls: [{label, ip, url}]}`. Leads with the validated HTTPS request origin and/or active `tailscale serve status --json` HTTPS proxy (`{origin}/cam` and `{origin}/install`, 5s cache). Direct LAN `:8780/install` (and `:8443/cam` only when `https_active`) are included only when `LEDMAP_BIND_HOST` is non-loopback. |
+| | `GET /api/install-urls` | Request-aware URL list `{apk_available, size_mb, ipa_available, ipa_size_mb, https_port, https_active, urls: [{label, ip, url}]}`. Leads with the validated HTTPS request origin (`{origin}/cam` and `{origin}/install`), or falls back to strictly validated `LEDMAP_PUBLIC_ORIGIN` (automatically exported by `scripts/serve-tailnet.sh` from `tailscale status --json` `Self.DNSName`) on local/non-HTTPS requests. Direct LAN `:8780/install` (and `:8443/cam` only when `https_active`) are appended only when `LEDMAP_BIND_HOST` is non-loopback. |
 | | `GET /api/install-qr.png?url=...` | Generates PNG QR code for `url` (max 2048 chars, `400` if empty or oversized). |
 
 ### WebSocket `/ws` Messages (Server -> Client)
