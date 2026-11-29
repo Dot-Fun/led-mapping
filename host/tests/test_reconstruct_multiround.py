@@ -248,3 +248,35 @@ def test_temporary_movable_bridge_per_round_isolation_and_exclusion():
     est_pts = np.array([[l.x, l.y, l.z] for l in sorted(res.leds, key=lambda x: x.global_id)])
     rmse = _procrustes_rmse(est_pts, perm_xyz)
     assert rmse < 0.015, f"Movable bridge corrupted permanent LED map! RMSE={rmse}"
+
+
+def test_asymmetric_fov_clustering_admits_narrow_cam_and_isolates_doorway_peek():
+    """A portrait/narrow-FOV camera sharing >=50 LEDs (>=40% of its view, Jaccard >=0.10) with a
+    wide-angle camera clusters into the same zone, while a thin cross-room doorway peek stays separate.
+    """
+    from ledmap.mapping.reconstruct import _find_connected_components
+
+    def _stub_view(vid: str, gids: list[int]) -> ViewObservations:
+        return ViewObservations(
+            view_id=vid,
+            round_id="r1",
+            camera_id=vid,
+            camera_name=vid,
+            width=1920,
+            height=1080,
+            intrinsics=CameraIntrinsics(fx=1200, fy=1200, cx=960, cy=540, dist=[0.0] * 5, source="estimated_fov"),
+            detections={g: [Candidate2D(u=100.0, v=100.0, score=0.9)] for g in gids},
+        )
+
+    # Wide outdoor phone sees LEDs 0..999; narrow iPhone Web Cam sees 0..149 (shared=150, jac=0.15, ov=1.0)
+    wide_out = _stub_view("wide_out", list(range(0, 1000)))
+    narrow_iphone = _stub_view("narrow_iphone", list(range(0, 150)) + list(range(1000, 1100)))  # sh=150, jac=0.136, ov=0.60
+    # Indoor room camera sees indoor LEDs 2000..2199 plus a 20-LED window peek into outdoor 0..19 (jac=0.017)
+    indoor_a = _stub_view("indoor_a", list(range(2000, 2200)) + list(range(0, 20)))
+    indoor_b = _stub_view("indoor_b", list(range(2000, 2200)))
+
+    comps = _find_connected_components([wide_out, narrow_iphone, indoor_a, indoor_b], min_shared=10, min_jaccard=0.18)
+    comp_sets = [set(v.view_id for v in c) for c in comps]
+    assert {"wide_out", "narrow_iphone"} in comp_sets
+    assert {"indoor_a", "indoor_b"} in comp_sets
+    assert len(comp_sets) == 2

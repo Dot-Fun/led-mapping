@@ -120,6 +120,12 @@ def _find_connected_components(
     much larger room (low |A∩B|/|A∪B|) do NOT prematurely fuse separate rooms into one brittle
     incremental tree; each room solves cleanly at close-up accuracy first, then merges via
     strict 7-DOF Sim(3) in Stage 4.5!
+
+    At the same time, a tighter-FOV/portrait camera (e.g., iPhone Web Cam) looking directly at
+    the same scene as a wide-angle phone shares many LEDs (`shared >= 50`), covering `>= 40%`
+    of the narrower view (`overlap_coeff >= 0.40`) with `jaccard >= 0.10`, even when symmetric
+    Jaccard falls below `0.18` due to the wide camera seeing 3x more area. Those nested same-room
+    pairs are admitted cleanly while thin cross-room peeks stay separated.
     """
     n = len(views)
     if n == 0:
@@ -135,7 +141,11 @@ def _find_connected_components(
                 continue
             if min_jaccard > 0.0:
                 union = len(si | sj)
-                if union == 0 or (shared / union) < min_jaccard:
+                jac = (shared / union) if union > 0 else 0.0
+                min_sz = min(len(si), len(sj))
+                overlap_coeff = (shared / min_sz) if min_sz > 0 else 0.0
+                asymmetric_same_room = shared >= 50 and jac >= 0.10 and overlap_coeff >= 0.40
+                if jac < min_jaccard and not asymmetric_same_room:
                     continue
             adj[i].add(j)
             adj[j].add(i)
