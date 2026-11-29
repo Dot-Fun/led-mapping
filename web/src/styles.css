@@ -1413,6 +1413,15 @@ button:disabled {
 .wled-watch-pill.paused .watch-dot {
   background: #fbbf24;
 }
+.offline-kpi-badge {
+  color: #f87171 !important;
+  font-weight: 600;
+}
+.tag.offline {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

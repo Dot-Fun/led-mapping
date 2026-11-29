@@ -342,6 +342,11 @@ export default function App() {
             const ledsTxt = typeof c?.led_count === 'number' ? ` (${c.led_count} LEDs)` : ''
             notify('celebrate', `New WLED online: ${label}${ledsTxt}`)
             refreshAll()
+          } else if (msg.type === 'wled_offline') {
+            const c = msg.controller
+            const label = c?.name || msg.spoken || 'WLED'
+            notify('error', `WLED offline: ${label}`)
+            refreshAll()
           } else if (msg.type === 'state_changed') {
             refreshAll()
           } else if (msg.type === 'cal_progress') {
@@ -943,6 +948,28 @@ export default function App() {
     }
     return counts
   }, [map3d])
+  const offlineControllerIds = useMemo(() => {
+    const ids = new Set<string>()
+    const liveById = new Map(controllers.map((c) => [c.id, c]))
+    for (const c of controllers) {
+      if (!c.online) ids.add(c.id)
+    }
+    if (project?.controllers) {
+      for (const pc of project.controllers) {
+        const live = liveById.get(pc.id)
+        if (!live || !live.online) {
+          ids.add(pc.id)
+        }
+      }
+    }
+    return ids
+  }, [controllers, project])
+  const offlineMappedNames = useMemo(() => {
+    if (!project?.controllers) return [] as string[]
+    return project.controllers
+      .filter((pc) => offlineControllerIds.has(pc.id) && (mappedCountByCtrl[pc.id] || 0) > 0)
+      .map((pc) => pc.name)
+  }, [project, offlineControllerIds, mappedCountByCtrl])
   const diagList = Object.values(wledDiags)
   const needsTuneCount = diagList.filter((d) => d.reachable && !d.optimized).length
   const optimizedCount = diagList.filter((d) => d.optimized).length
@@ -962,6 +989,7 @@ export default function App() {
           onSelectCamera={handleSelectCamera}
           showCameras={showCameras}
           colorMode={colorMode}
+          offlineControllerIds={offlineControllerIds}
         />
       </div>
 
@@ -1032,9 +1060,22 @@ export default function App() {
         </div>
 
         <div className="bento-strip">
-          <button className="kpi-chip" onClick={() => setDrawer(drawer === 'controllers' ? 'closed' : 'controllers')}>
+          <button
+            className="kpi-chip"
+            onClick={() => setDrawer(drawer === 'controllers' ? 'closed' : 'controllers')}
+            title={
+              offlineMappedNames.length > 0
+                ? `Offline boxes shown in RED on map: ${offlineMappedNames.join(', ')}`
+                : 'WLED Controller Fleet'
+            }
+          >
             <span className="kpi-label">WLED FLEET</span>
-            <span className="kpi-val">{selectedCtrls.length} <small>({totalSelectedLeds} LEDs)</small></span>
+            <span className="kpi-val">
+              {selectedCtrls.length} <small>({totalSelectedLeds} LEDs)</small>
+              {offlineMappedNames.length > 0 && (
+                <small className="offline-kpi-badge"> · {offlineMappedNames.length} offline</small>
+              )}
+            </span>
           </button>
           <button className="kpi-chip" onClick={() => setDrawer(drawer === 'cameras' ? 'closed' : 'cameras')}>
             <span className="kpi-label">CAMERA FLEET</span>
@@ -1158,7 +1199,12 @@ export default function App() {
           </div>
           <div className="inspector-meta">
             <span>{selectedLed.controller_name} · idx {selectedLed.led_index}</span>
-            <span className={`tag ${selectedLed.source}`}>{selectedLed.source}</span>
+            <span style={{ display: 'flex', gap: 5 }}>
+              {offlineControllerIds.has(selectedLed.controller_id) && (
+                <span className="tag offline">offline</span>
+              )}
+              <span className={`tag ${selectedLed.source}`}>{selectedLed.source}</span>
+            </span>
           </div>
           <div className="mono-coords">
             X {selectedLed.x.toFixed(3)} · Y {selectedLed.y.toFixed(3)} · Z {selectedLed.z.toFixed(3)}

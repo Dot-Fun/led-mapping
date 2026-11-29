@@ -124,16 +124,23 @@ class WLEDAnnouncer:
         if self._queue is not None and self._running:
             self._queue.put_nowait(cleaned)
 
-    def announce_controller(self, name: str, ip: str = "", hostname: str = "") -> str:
+    def _resolve_spoken_name(self, name: str, ip: str = "", hostname: str = "") -> str:
         resolved_host = hostname
         if not resolved_host and ip and (not name or name.strip().lower() == "wled"):
             try:
                 resolved_host = socket.gethostbyaddr(ip)[0]
             except Exception:
                 resolved_host = ""
-        spoken = format_name_for_speech(name, resolved_host)
-        phrase = f"{spoken} online."
-        self.enqueue(phrase)
+        return format_name_for_speech(name, resolved_host)
+
+    def announce_controller(self, name: str, ip: str = "", hostname: str = "") -> str:
+        spoken = self._resolve_spoken_name(name, ip=ip, hostname=hostname)
+        self.enqueue(f"{spoken} online.")
+        return spoken
+
+    def announce_controller_offline(self, name: str, ip: str = "", hostname: str = "") -> str:
+        spoken = self._resolve_spoken_name(name, ip=ip, hostname=hostname)
+        self.enqueue(f"{spoken} offline.")
         return spoken
 
     async def _play_clip(self, path: str, volume: float = 1.0, rate: float = 1.0) -> bool:

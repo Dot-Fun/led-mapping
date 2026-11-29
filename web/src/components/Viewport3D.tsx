@@ -13,6 +13,7 @@ interface Props {
   onSelectCamera?: (cam: SolvedCameraPose) => void
   showCameras: boolean
   colorMode: 'live' | 'coverage' | 'controller'
+  offlineControllerIds: Set<string>
 }
 
 // Warm-forward high-contrast palette anchored on dotfun vermilion & gold
@@ -58,6 +59,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   onSelectCamera,
   showCameras,
   colorMode,
+  offlineControllerIds,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const pointsRef = useRef<THREE.Points | null>(null)
@@ -69,6 +71,8 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const spriteTexRef = useRef<THREE.CanvasTexture | null>(null)
   const selectedIdRef = useRef<number | null>(null)
+  const offlineIdsRef = useRef<Set<string>>(offlineControllerIds)
+  offlineIdsRef.current = offlineControllerIds
   const requestRenderRef = useRef<() => void>(() => {})
 
   useEffect(() => {
@@ -342,14 +346,22 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const arr = colAttr.array as Float32Array
     const mapped = visibleLedsRef.current
     const selId = selectedIdRef.current
+    const offlineIds = offlineIdsRef.current
     const nBytes = rgb.length
     for (let i = 0; i < mapped.length; i++) {
-      const gid = mapped[i].global_id
+      const led = mapped[i]
+      const gid = led.global_id
       const dst = i * 3
       if (selId === gid) {
         arr[dst] = 1.0
         arr[dst + 1] = 0.98
         arr[dst + 2] = 0.93
+        continue
+      }
+      if (offlineIds.has(led.controller_id)) {
+        arr[dst] = 1.0
+        arr[dst + 1] = 0.14
+        arr[dst + 2] = 0.14
         continue
       }
       const src = gid * 3
@@ -401,6 +413,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         foundSelected = true
         continue
       }
+      if (offlineControllerIds.has(led.controller_id)) {
+        colAttr.setXYZ(i, 1.0, 0.14, 0.14) // bright RED = offline WLED controller
+        continue
+      }
       if (colorMode === 'live' && liveRgb && led.global_id * 3 + 2 < liveRgb.length) {
         const r = liveRgb[led.global_id * 3] / 255
         const g = liveRgb[led.global_id * 3 + 1] / 255
@@ -427,7 +443,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
     colAttr.needsUpdate = true
     requestRenderRef.current()
-  }, [liveRgbRef, map3d, colorMode, selectedLedId])
+  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds])
 
   return <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
 })

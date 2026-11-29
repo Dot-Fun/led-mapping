@@ -119,7 +119,18 @@ async def test_registry_gossip_dedup_and_offline_debounce() -> None:
     reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     events: list[tuple[str, bool]] = []
+    offline_events: list[str] = []
     reg.on_controller_online = lambda c, is_new: events.append((c.name, is_new))
+    reg.on_controller_offline = lambda c: offline_events.append(c.name)
+
+    # Seed an already-offline controller -> must NOT fire offline announcement when unreachable
+    reg.seed_known_baseline(
+        controllers=[
+            WLEDController(id="wled-dead", name="AMMO4", ip="192.168.0.240", led_count=100, mac="aabbccddeeff", online=True)
+        ],
+        mark_seeded_offline=True,
+    )
+    assert reg.controllers["wled-dead"].online is False
 
     # 1. Baseline controller probed BEFORE armed -> silent (is_new=False)
     reg._armed = False
@@ -136,21 +147,30 @@ async def test_registry_gossip_dedup_and_offline_debounce() -> None:
     # 3. Probing same MAC with a different mDNS hint_id must deduplicate (no duplicate entry or re-announce)
     c_dup = await reg.probe_ip("192.168.0.100", hint_id="wled-ammo11-mdns")
     assert c_dup is not None
-    assert len(reg.controllers) == 2
+    assert len(reg.controllers) == 3  # AMMO4 (seeded offline) + AMMO15 + AMMO11
     assert len(events) == 2
 
-    # 4. Offline debounce: 1 missed heartbeat keeps AMMO11 online; 2nd marks offline; reconnect announces again!
+    # 4. Offline debounce: 1 missed heartbeat keeps AMMO11 online; 2nd marks offline & fires offline event (NOT AMMO4!)
     offline_ips.add("192.168.0.100")
     await reg.heartbeat_known_once()
     assert reg.controllers[found[0].id].online is True
+    assert offline_events == []
     await reg.heartbeat_known_once()
     assert reg.controllers[found[0].id].online is False
     assert "4022d83d50cc" not in reg.online_macs_snapshot()
+    assert offline_events == ["AMMO11"]
 
     offline_ips.remove("192.168.0.100")
     await reg.heartbeat_known_once()
     assert reg.controllers[found[0].id].online is True
     assert events == [("AMMO15", False), ("AMMO11", True), ("AMMO11", True)]
+
+    # 5. Announcer offline phrasing
+    queued: list[str] = []
+    ann = WLEDAnnouncer(muted=False)
+    ann.enqueue = queued.append  # type: ignore[method-assign]
+    assert ann.announce_controller_offline("AMMO11") == "Ammo 11"
+    assert queued == ["Ammo 11 offline."]
 
     await reg.aclose()
 

@@ -92,11 +92,13 @@ class AppState:
         self._effect_save_task: asyncio.Task[None] | None = None
         self._has_wled_baseline: bool = bool(self.project.locked and self.studio_settings.last_online_wled_macs)
         self.wled.on_controller_online = self._on_wled_online
+        self.wled.on_controller_offline = self._on_wled_offline
         self.wled.on_online_baseline_changed = self._on_wled_baseline_changed
         self.wled.default_selected_fn = self._default_wled_selected
         self.wled.seed_known_baseline(
             controllers=self.project.controllers,
             online_macs=self.studio_settings.last_online_wled_macs if self.project.locked else None,
+            mark_seeded_offline=not self.project.locked,
         )
         self.restore_project_effect_settings()
 
@@ -129,6 +131,19 @@ class AppState:
             await self.broadcast(
                 {
                     "type": "wled_discovered",
+                    "controller": ctrl.model_dump(),
+                    "spoken": spoken,
+                }
+            )
+            await self.notify_state_changed("controllers")
+
+    async def _on_wled_offline(self, ctrl: WLEDController) -> None:
+        self.sync_engine_scene()
+        if not self.project.locked:
+            spoken = self.announcer.announce_controller_offline(ctrl.name, ip=ctrl.ip)
+            await self.broadcast(
+                {
+                    "type": "wled_offline",
                     "controller": ctrl.model_dump(),
                     "spoken": spoken,
                 }

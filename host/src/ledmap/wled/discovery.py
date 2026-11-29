@@ -94,6 +94,7 @@ class WLEDRegistry:
         self.enable_mdns = enable_mdns
 
         self.on_controller_online: Callable[[WLEDController, bool], Awaitable[None] | None] | None = None
+        self.on_controller_offline: Callable[[WLEDController], Awaitable[None] | None] | None = None
         self.on_online_baseline_changed: Callable[[list[str]], Awaitable[None] | None] | None = None
         self.default_selected_fn: Callable[[WLEDController, bool], bool] | None = None
 
@@ -125,13 +126,18 @@ class WLEDRegistry:
         self,
         controllers: list[WLEDController] | None = None,
         online_macs: list[str] | None = None,
+        *,
+        mark_seeded_offline: bool = False,
     ) -> None:
         """Seed saved scene controllers (for locked playback) & last-known-online MAC baseline."""
         if controllers:
             for c in controllers:
                 existing_id = self._find_existing_id(c.mac, c.ip, c.id)
                 if existing_id is None:
-                    self.controllers[c.id] = c.model_copy(deep=True)
+                    copy = c.model_copy(deep=True)
+                    if mark_seeded_offline:
+                        copy.online = False
+                    self.controllers[c.id] = copy
         if online_macs:
             for m in online_macs:
                 nm = _norm_mac(m)
@@ -245,6 +251,17 @@ class WLEDRegistry:
                 await res
         except Exception as exc:
             logger.debug("on_controller_online callback error: %r", exc)
+
+    async def _emit_controller_offline(self, ctrl: WLEDController) -> None:
+        cb = self.on_controller_offline
+        if cb is None:
+            return
+        try:
+            res = cb(ctrl)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("on_controller_offline callback error: %r", exc)
 
     async def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._http_client is not None and not self._http_client.is_closed:
@@ -419,7 +436,8 @@ class WLEDRegistry:
                 misses = self._missed_checks.get(key, 0) + 1
                 self._missed_checks[key] = misses
                 if misses >= self.offline_miss_threshold:
-                    if c.online or key in self._online_keys:
+                    was_actually_online = key in self._online_keys
+                    if c.online or was_actually_online:
                         c.online = False
                         self._online_keys.discard(key)
                         logger.info(
@@ -429,13 +447,21 @@ class WLEDRegistry:
                             c.ip,
                         )
                         await self._emit_baseline_changed()
+                        if was_actually_online and self._armed:
+                            await self._emit_controller_offline(c)
 
         await asyncio.gather(*(_check_one(c) for c in known), return_exceptions=True)
 
     async def _gossip_loop(self) -> None:
         try:
-            # Tiny delay so mDNS can deliver first seeds on startup, then immediate gossip check
+            # Tiny delay so mDNS can deliver first seeds on startup, then verify seeded controllers + gossip
             await asyncio.sleep(0.35)
+            seeded = [c for c in list(self.controllers.values()) if not c.online]
+            if seeded and self._watching:
+                await asyncio.gather(
+                    *(self.probe_ip(c.ip, hint_id=c.id, mark_offline_on_error=False) for c in seeded),
+                    return_exceptions=True,
+                )
             while self._watching:
                 await self.poll_nodes_gossip_once()
                 await asyncio.sleep(self.gossip_interval_sec)
