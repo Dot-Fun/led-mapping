@@ -313,9 +313,9 @@ export default function App() {
   }, [apiPost, effState])
 
   const handlePaintUnmapped = useCallback(async () => {
-    await apiPost('/api/map/paint-coverage')
+    const res = await apiPost('/api/map/paint-coverage')
     setColorMode('coverage')
-    notify('info', 'Accuracy heatmap live—green is locked (<3px), yellow needs another angle, red is unseen.')
+    notify('info', res.summary_text || 'Holding unmapped LEDs in RED (mapped LEDs OFF).')
   }, [apiPost, notify])
 
   // Hands-Free Walk-Around Refine Loop: move a phone around -> auto-scans every N seconds & paints heatmap
@@ -525,7 +525,7 @@ export default function App() {
     const base: CmdItem[] = [
       { id: 'qr', group: 'Fleet', label: 'Add Phone — iPhone or Android (Show Install QR Code)', action: openQrModal },
       { id: 'scan', group: 'Field Actions', label: 'Run Multi-Camera Scan Round', hint: 'S', action: handleStartScan },
-      { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Green / Yellow / Red)', hint: 'P', action: handlePaintUnmapped },
+      { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Red = Unmapped, Mapped = Off)', hint: 'P', action: handlePaintUnmapped },
       { id: 'lock', group: 'Field Actions', label: 'Lock All Camera Exposures for LEDs', hint: 'L', action: handleLockAllCams },
       { id: 'play', group: 'Playback', label: effState?.running ? 'Stop DDP 3D Stream' : 'Start DDP 3D Stream', hint: 'Space', action: togglePlay },
       { id: 'pip', group: 'View', label: showPip ? 'Hide Live Camera PIP Tray' : 'Show Live Camera PIP Tray', action: () => setShowPip((v) => !v) },

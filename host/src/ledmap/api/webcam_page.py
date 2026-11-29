@@ -607,10 +607,10 @@ def render_webcam_html() -> str:
     unlockAudio();
     localBusy = true;
     updateUiBusyState();
-    txtRemote.textContent = 'Painting coverage heatmap...';
+    txtRemote.textContent = 'Painting unmapped LEDs red...';
     try {
-      await postJson('/api/map/paint-coverage', {});
-      txtRemote.textContent = '✓ Painted Accuracy Heatmap (Green/Yellow/Red)';
+      const r = await postJson('/api/map/paint-coverage', {});
+      txtRemote.textContent = '✓ ' + (r.summary_text || 'Holding unmapped in RED (mapped OFF)');
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
     finally {
       localBusy = false;

@@ -220,3 +220,74 @@ async def test_wled_optimize_handles_v014_fps_cap_and_fallback():
     assert client2.posted_fps == [0, 120]
     assert res2["diagnostics"]["optimized"] is True
     assert res2["diagnostics"]["fps_cap"] == 120
+
+
+def test_paint_coverage_black_mapped_red_unmapped_and_holds(monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.models import Map3DResult, MappedLED3D, ProjectData
+
+    sent_frames = []
+
+    def fake_send(_ctrls, _table, rgb):
+        sent_frames.append(rgb.copy())
+
+    monkeypatch.setattr(server.state.ddp, "send_global_frame", fake_send)
+    orig_project = server.state.project
+    try:
+        c_main = WLEDController(id="c1", name="Main", ip="127.0.0.1", led_count=4, online=True, selected=True)
+        c_bridge = WLEDController(id="c2", name="Bridge", ip="127.0.0.1", led_count=2, online=True, selected=True, bridge_only=True)
+        table = [
+            LEDDescriptor(global_id=0, controller_id="c1", controller_name="Main", led_index=0),
+            LEDDescriptor(global_id=1, controller_id="c1", controller_name="Main", led_index=1),
+            LEDDescriptor(global_id=2, controller_id="c1", controller_name="Main", led_index=2),
+            LEDDescriptor(global_id=3, controller_id="c1", controller_name="Main", led_index=3),
+            LEDDescriptor(global_id=4, controller_id="c2", controller_name="Bridge", led_index=0),
+            LEDDescriptor(global_id=5, controller_id="c2", controller_name="Bridge", led_index=1),
+        ]
+        m3d = Map3DResult(
+            leds=[
+                MappedLED3D(global_id=0, controller_id="c1", controller_name="Main", led_index=0, x=0, y=0, z=0, source="measured", reproj_error_px=1.0),
+                MappedLED3D(global_id=1, controller_id="c1", controller_name="Main", led_index=1, x=1, y=0, z=0, source="interpolated", reproj_error_px=0.0),
+                MappedLED3D(global_id=2, controller_id="c1", controller_name="Main", led_index=2, x=0, y=0, z=0, source="unmapped", views_count=1),
+                MappedLED3D(global_id=3, controller_id="c1", controller_name="Main", led_index=3, x=0, y=0, z=0, source="unmapped", views_count=0),
+            ],
+            total_leds=4,
+            measured_count=1,
+            interpolated_count=1,
+            single_view_count=1,
+            unmapped_count=2,
+        )
+        server.state.project = ProjectData(name="t", created_at=1.0, controllers=[c_main, c_bridge], led_table=table, map_3d=m3d)
+        server.state.busy = False
+        server.state.scanning = False
+
+        client = TestClient(server.app)
+        resp = client.post("/api/map/paint-coverage")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["holding"] is True
+        assert body["unmapped_red"] == 2
+        assert server.state.paint_holding is True
+        assert len(sent_frames) >= 1
+
+        frame = sent_frames[0]
+        # Mapped (measured + interpolated) -> BLACK
+        assert tuple(frame[0]) == (0, 0, 0)
+        assert tuple(frame[1]) == (0, 0, 0)
+        # Unmapped (1-view or 0-view) -> RED
+        assert tuple(frame[2]) == (255, 0, 0)
+        assert tuple(frame[3]) == (255, 0, 0)
+        # Temporary bridge -> BLACK
+        assert tuple(frame[4]) == (0, 0, 0)
+        assert tuple(frame[5]) == (0, 0, 0)
+
+        # Stopping effect cleanly releases the paint hold
+        r_stop = client.post("/api/effects/stop")
+        assert r_stop.status_code == 200
+        assert server.state.paint_holding is False
+    finally:
+        asyncio.run(server.state.stop_paint_hold())
+        server.state.project = orig_project

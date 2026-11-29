@@ -68,7 +68,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `DELETE /api/rounds/{round_id}` | Removes round, re-solves, saves, syncs scene. |
 | **3D Map & Tools** | `POST /api/map/solve` | `{interpolate_occluded=true, max_interp_gap=8, scale_meters_per_unit=1.0, rotation_euler_deg=[0,0,0]}` — Re-solves, saves, syncs scene. |
 | | `POST /api/map/auto-level` | Re-solves base `[0,0,0]`, RANSAC-fits dominant vertical plane (`\|ny\| < 0.5`, >=10 measured LEDs in component 0), solves exact `Rx(pitch)` + `Ry(yaw)` Euler `[pitch, yaw, 0.0]` so wall faces `+Z`, re-solves, saves, syncs. |
-| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP: dim green `(0,55,12)` measured `<3.0px`, yellow `(220,190,0)` measured `>=3.0px` or interpolated, orange `(255,95,0)` 1-view unmapped, red `(255,0,0)` 0-view unmapped. |
+| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **mapped (`measured`/`interpolated`) + temporary bridges OFF `(0,0,0)`** and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. |
 | | `POST /api/map/blink-led` | `{global_id, duration_ms=1200}` (max 3s). Pauses engine if running, lights single LED white, restores engine or blackouts. |
 | | `GET /api/map/export` | Returns raw `Map3DResult` JSON. |
 | **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects). |

@@ -74,6 +74,8 @@ class AppState:
         self._proxy_client = httpx.AsyncClient(timeout=10.0)
         self.https_port = 8443
         self.https_sidecar: HttpsSidecar | None = None
+        self._paint_hold_task: asyncio.Task | None = None
+        self.paint_holding: bool = False
 
     def bump_project_rev(self) -> None:
         self.project_rev += 1
@@ -226,6 +228,49 @@ class AppState:
             detail = self.busy_message or f"Studio is busy ({self.busy_task or 'working'})"
             raise HTTPException(status_code=409, detail=detail)
 
+    async def stop_paint_hold(self) -> None:
+        self.paint_holding = False
+        task = self._paint_hold_task
+        self._paint_hold_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+    async def start_paint_hold(
+        self,
+        controllers: list,
+        led_table: list,
+        rgb: np.ndarray,
+        interval_sec: float = 0.8,
+    ) -> None:
+        """Hold a static DDP frame indefinitely so WLED's ~2.5s DDP live timeout never reverts it."""
+        await self.stop_paint_hold()
+        self.paint_holding = True
+        ctrls_copy = list(controllers)
+        table_copy = list(led_table)
+        rgb_copy = rgb.copy()
+        self.ddp.send_global_frame(ctrls_copy, table_copy, rgb_copy)
+
+        async def _hold_loop() -> None:
+            try:
+                while self.paint_holding:
+                    await asyncio.sleep(interval_sec)
+                    if not self.paint_holding or self.scanning or self.engine.running:
+                        break
+                    try:
+                        self.ddp.send_global_frame(ctrls_copy, table_copy, rgb_copy)
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                pass
+
+        self._paint_hold_task = asyncio.create_task(_hold_loop())
+
     async def notify_state_changed(self, reason: str = "update") -> None:
         await self.broadcast({"type": "state_changed", "reason": reason})
 
@@ -255,6 +300,7 @@ async def lifespan(_app: FastAPI):
     await state.https_sidecar.start()
     state.sync_engine_scene()
     yield
+    await state.stop_paint_hold()
     if state.https_sidecar:
         await state.https_sidecar.stop()
     await state.engine.stop(blackout=False)
@@ -414,6 +460,7 @@ async def identify_controller(controller_id: str):
     c = state.wled.controllers.get(controller_id)
     if not c:
         raise HTTPException(status_code=404, detail="Controller not found")
+    await state.stop_paint_hold()
     await state.engine.stop(blackout=False)
     for col in ((255, 255, 255), (0, 220, 255), (255, 255, 255), (0, 0, 0)):
         state.ddp.fill_solid([c], *col)
@@ -824,6 +871,7 @@ async def start_scan_round(req: ScanStartRequest):
                     "message": f"Starting Round {round_num} — preparing cameras & LEDs...",
                 }
             )
+            await state.stop_paint_hold()
             await state.engine.stop(blackout=False)
 
             # Dynamically append any newly selected WLED controllers to the project WITHOUT renumbering
@@ -990,6 +1038,7 @@ async def undo_last_round():
 @app.post("/api/effects/toggle")
 async def toggle_effect():
     state.require_not_busy()
+    await state.stop_paint_hold()
     if state.engine.running:
         await state.engine.stop(blackout=False)
         await state.notify_state_changed("effects")
@@ -1155,11 +1204,10 @@ async def auto_level_map():
 
 @app.post("/api/map/paint-coverage")
 async def paint_coverage():
-    """3D Accuracy Heatmap on physical LEDs:
-    - Dim GREEN:   solid measured 3D (< 3.0 px error)
-    - YELLOW:      needs another camera angle (interpolated or >= 3.0 px error)
-    - AMBER:       seen by only 1 camera view
-    - Bright RED:  unmapped (0 views)
+    """Paint unmapped physical LEDs bright RED and mapped LEDs BLACK (off), and hold via DDP keepalive:
+    - BLACK (0,0,0): mapped (measured or interpolated) + temporary bridges
+    - RED (255,0,0): unmapped (needs camera coverage)
+    Holds continuously via 0.8s DDP refresh so WLED's live timeout never switches back off!
     """
     state.require_not_busy()
     if not state.project.led_table:
@@ -1167,25 +1215,24 @@ async def paint_coverage():
     await state.engine.stop(blackout=False)
     n = len(state.project.led_table)
     rgb = np.zeros((n, 3), dtype=np.uint8)
+    rgb[:, 0] = 255  # default all LEDs to RED (unmapped)
     if state.project.map_3d:
         for led in state.project.map_3d.leds:
-            if led.source == "measured" and led.reproj_error_px < 3.0:
-                rgb[led.global_id] = (0, 55, 12)      # dim green = rock-solid 3D!
-            elif led.source == "measured" or led.source == "interpolated":
-                rgb[led.global_id] = (220, 190, 0)    # yellow = needs a better camera angle!
-            elif led.views_count == 1:
-                rgb[led.global_id] = (255, 95, 0)     # orange = needs 1 more view
-            else:
-                rgb[led.global_id] = (255, 0, 0)      # bright red = unmapped!
-    else:
-        rgb[:] = (255, 0, 0)
-    # Keep temporary bridge controllers dark during coverage heatmap
+            if 0 <= led.global_id < n and led.source in ("measured", "interpolated"):
+                rgb[led.global_id] = (0, 0, 0)  # mapped -> BLACK (off)
+    # Keep temporary bridge controllers dark during paint mode
     bridge_ids = state.bridge_controller_ids()
     for d in state.project.led_table:
         if d.controller_id in bridge_ids:
             rgb[d.global_id] = (0, 0, 0)
-    state.ddp.send_global_frame(state.project.controllers, state.project.led_table, rgb)
-    return {"ok": True}
+    await state.start_paint_hold(state.project.controllers, state.project.led_table, rgb)
+    unmapped_red = int(np.sum(rgb[:, 0] > 0))
+    return {
+        "ok": True,
+        "holding": True,
+        "unmapped_red": unmapped_red,
+        "summary_text": f"Holding unmapped in RED ({unmapped_red} red, mapped OFF)",
+    }
 
 
 @app.post("/api/map/blink-led")
@@ -1194,6 +1241,7 @@ async def blink_single_led(req: BlinkLedRequest):
         raise HTTPException(status_code=400, detail="No active project LEDs")
     if not (0 <= req.global_id < len(state.project.led_table)):
         raise HTTPException(status_code=400, detail="Invalid global_id")
+    await state.stop_paint_hold()
     was_running = state.engine.running
     if was_running:
         await state.engine.stop(blackout=False)
@@ -1224,6 +1272,7 @@ async def get_effects():
 
 @app.post("/api/effects/start")
 async def start_effect(req: EffectStartRequest):
+    await state.stop_paint_hold()
     state.sync_engine_scene()
     await state.engine.start(
         effect_id=req.effect_id,
@@ -1250,6 +1299,7 @@ async def update_effect(req: EffectStartRequest):
 
 @app.post("/api/effects/stop")
 async def stop_effect(blackout: bool = False):
+    await state.stop_paint_hold()
     await state.engine.stop(blackout=blackout)
     await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}
