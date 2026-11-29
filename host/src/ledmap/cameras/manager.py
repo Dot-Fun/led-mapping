@@ -8,6 +8,8 @@ import shutil
 import socket
 import subprocess
 import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -60,8 +62,19 @@ class _UdpBeaconProtocol(asyncio.DatagramProtocol):
             pass
 
 
+@dataclass
+class _WebCamSession:
+    camera_id: str
+    cmd_queue: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+    pending_captures: dict[str, asyncio.Future[tuple[np.ndarray, int]]] = field(default_factory=dict)
+    latest_jpeg: bytes | None = None
+    latest_preview_jpeg: bytes | None = None
+    latest_ts_ns: int = 0
+    latest_seq: int = 0
+
+
 class CameraFleetManager:
-    """Manages an arbitrary number of local macOS and Android camera nodes."""
+    """Manages an arbitrary number of local macOS, Android, iOS, and browser Web Cam nodes."""
 
     def __init__(
         self,
@@ -74,6 +87,7 @@ class CameraFleetManager:
         self.profiles_path = profiles_path
         self.cameras: dict[str, CameraNode] = {}
         self.calibrated_profiles: dict[str, CameraIntrinsics] = {}
+        self._webcams: dict[str, _WebCamSession] = {}
 
         self._macos_proc: subprocess.Popen[bytes] | None = None
         self._zc: Zeroconf | None = None
@@ -235,6 +249,8 @@ class CameraFleetManager:
                 for cam in self.cameras.values():
                     if cam.transport == "wifi" and (now - cam.last_seen) > 20.0:
                         cam.online = False
+                    elif cam.transport == "browser" and (now - cam.last_seen) > 25.0:
+                        cam.online = False
             except Exception:
                 pass
 
@@ -374,11 +390,14 @@ class CameraFleetManager:
             if intr is None and "intrinsics" in d:
                 intr = CameraIntrinsics(**d["intrinsics"])
 
+            raw_platform = str(d.get("platform", "")).lower()
+            platform = raw_platform if raw_platform in ("android", "ios") else "http"
+
             node = CameraNode(
                 id=cid,
                 name=str(d.get("name", cid)),
                 model=str(d.get("model", "")),
-                platform="android" if d.get("platform") == "android" else "http",
+                platform=platform,  # type: ignore[arg-type]
                 transport=transport,  # type: ignore[arg-type]
                 base_url=base_url,
                 width=int(d.get("width", 1920)),
@@ -420,10 +439,139 @@ class CameraFleetManager:
     def _query_suffix(self, cam: CameraNode) -> str:
         return f"?device={cam.device_param}" if cam.device_param else ""
 
+    def register_webcam(
+        self,
+        camera_id: str,
+        name: str,
+        model: str = "Browser Camera",
+        platform: str = "web",
+        width: int = 1280,
+        height: int = 720,
+        intrinsics: dict[str, Any] | None = None,
+        gravity_cam: list[float] | None = None,
+    ) -> CameraNode:
+        cid = camera_id.strip() or f"web:{uuid.uuid4().hex[:6]}"
+        prev = self.cameras.get(cid)
+        intr = self.calibrated_profiles.get(cid)
+        if intr is None and intrinsics:
+            intr = CameraIntrinsics(**intrinsics)
+        plat = platform if platform in ("ios", "android", "web") else "web"
+        node = CameraNode(
+            id=cid,
+            name=name or cid,
+            model=model,
+            platform=plat,  # type: ignore[arg-type]
+            transport="browser",
+            base_url=f"browser://{cid}",
+            width=max(1, int(width)),
+            height=max(1, int(height)),
+            hardware_level="WEB_SAFARI" if plat == "ios" else "WEB_RTC",
+            online=True,
+            enabled=prev.enabled if prev is not None else True,
+            supports_manual_exposure=False,
+            supports_manual_focus=False,
+            intrinsics=intr,
+            gravity_cam=gravity_cam,
+            last_seen=time.time(),
+        )
+        self.cameras[cid] = node
+        if cid not in self._webcams:
+            self._webcams[cid] = _WebCamSession(camera_id=cid)
+        return node
+
+    async def poll_webcam_command(self, camera_id: str, timeout: float = 15.0) -> dict[str, Any] | None:
+        sess = self._webcams.get(camera_id)
+        cam = self.cameras.get(camera_id)
+        if not sess or not cam:
+            return None
+        cam.online = True
+        cam.last_seen = time.time()
+        try:
+            cmd = await asyncio.wait_for(sess.cmd_queue.get(), timeout=timeout)
+            cam.last_seen = time.time()
+            return cmd
+        except asyncio.TimeoutError:
+            cam.last_seen = time.time()
+            return {"cmd": "noop"}
+
+    def submit_webcam_frame(
+        self,
+        camera_id: str,
+        req_id: str,
+        jpeg_bytes: bytes,
+        timestamp_ns: int = 0,
+        width: int = 0,
+        height: int = 0,
+    ) -> bool:
+        sess = self._webcams.get(camera_id)
+        cam = self.cameras.get(camera_id)
+        if not sess or not cam:
+            return False
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return False
+        ts = timestamp_ns or time.monotonic_ns()
+        cam.width = width or img.shape[1]
+        cam.height = height or img.shape[0]
+        cam.online = True
+        cam.last_seen = time.time()
+        sess.latest_jpeg = jpeg_bytes
+        sess.latest_ts_ns = ts
+        sess.latest_seq += 1
+
+        fut = sess.pending_captures.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result((img, ts))
+        else:
+            # Resolve oldest waiting capture if req_id wasn't matched
+            for k, pending in list(sess.pending_captures.items()):
+                sess.pending_captures.pop(k, None)
+                if not pending.done():
+                    pending.set_result((img, ts))
+                    break
+        return True
+
+    def submit_webcam_preview(
+        self,
+        camera_id: str,
+        jpeg_bytes: bytes,
+        width: int = 0,
+        height: int = 0,
+        gravity_cam: list[float] | None = None,
+    ) -> bool:
+        sess = self._webcams.get(camera_id)
+        cam = self.cameras.get(camera_id)
+        if not sess or not cam:
+            return False
+        sess.latest_preview_jpeg = jpeg_bytes
+        if sess.latest_jpeg is None:
+            sess.latest_jpeg = jpeg_bytes
+        if width > 0 and height > 0:
+            cam.width = width
+            cam.height = height
+        if gravity_cam and len(gravity_cam) == 3:
+            cam.gravity_cam = gravity_cam
+        cam.online = True
+        cam.last_seen = time.time()
+        return True
+
+    def get_webcam_latest_jpeg(self, camera_id: str, preview: bool = True) -> bytes | None:
+        sess = self._webcams.get(camera_id)
+        if not sess:
+            return None
+        return (sess.latest_preview_jpeg or sess.latest_jpeg) if preview else (sess.latest_jpeg or sess.latest_preview_jpeg)
+
     async def configure_camera(self, camera_id: str, config: dict[str, Any]) -> dict[str, Any]:
         cam = self.cameras.get(camera_id)
         if not cam:
             raise KeyError(f"Unknown camera: {camera_id}")
+        if cam.transport == "browser":
+            sess = self._webcams.get(camera_id)
+            if sess:
+                await sess.cmd_queue.put({"cmd": "config", "config": dict(config)})
+            cam.current_config.update({k: v for k, v in config.items() if k != "ok"})
+            return {"ok": True, "browser_best_effort": True, **config}
         url = f"{cam.base_url}/config{self._query_suffix(cam)}"
         r = await self._client.post(url, json=config, timeout=4.0)
         res = r.json()
@@ -435,7 +583,7 @@ class CameraFleetManager:
         results: dict[str, Any] = {}
         for cam in self.get_enabled_cameras():
             try:
-                if cam.platform == "android":
+                if cam.platform in ("android", "ios"):
                     results[cam.id] = await self.configure_camera(cam.id, {"led_preset": True})
                 else:
                     results[cam.id] = await self.configure_camera(
@@ -447,6 +595,20 @@ class CameraFleetManager:
 
     async def capture_single(self, cam: CameraNode) -> tuple[np.ndarray, int]:
         """Grab one fresh BGR frame + nanosecond capture timestamp."""
+        if cam.transport == "browser":
+            sess = self._webcams.get(cam.id)
+            if not sess:
+                raise RuntimeError(f"Browser camera session missing: {cam.id}")
+            loop = asyncio.get_running_loop()
+            req_id = uuid.uuid4().hex[:10]
+            fut: asyncio.Future[tuple[np.ndarray, int]] = loop.create_future()
+            sess.pending_captures[req_id] = fut
+            await sess.cmd_queue.put({"cmd": "capture", "req_id": req_id})
+            try:
+                return await asyncio.wait_for(fut, timeout=6.0)
+            finally:
+                sess.pending_captures.pop(req_id, None)
+
         sep = "&" if cam.device_param else "?"
         url = f"{cam.base_url}/capture{self._query_suffix(cam)}{sep}fresh=1"
         r = await self._client.get(url, timeout=6.0)

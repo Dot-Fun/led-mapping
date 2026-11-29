@@ -16,7 +16,7 @@ Files live under `projects/` at repo root (`host/src/ledmap/storage.py`, `models
 | Model | Key Fields |
 |---|---|
 | `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only` |
-| `CameraNode` | `id`, `name`, `platform` (`macos\|android\|http`), `transport` (`local\|wifi\|usb_adb\|manual`), `base_url`, `device_param`, `width`, `height`, `battery`, `online`, `enabled`, `config_locked_by_other_app`, `intrinsics`, `gravity_cam` |
+| `CameraNode` | `id`, `name`, `platform` (`macos\|android\|ios\|web\|http`), `transport` (`local\|wifi\|usb_adb\|browser\|manual`), `base_url`, `device_param`, `width`, `height`, `battery`, `online`, `enabled`, `config_locked_by_other_app`, `intrinsics`, `gravity_cam` |
 | `LEDDescriptor` | `global_id`, `controller_id`, `controller_name`, `led_index` |
 | `ScanRound` | `round_id` (`round_001`), `label`, `mode` (`ternary_ecc\|delta_ternary\|sequential`), `created_at`, `duration_sec`, `enabled`, `views: ViewObservations[]` |
 | `ViewObservations` | `view_id` (`"{round_id}:{camera_id}"`), `round_id`, `camera_id`, `camera_name`, `width`, `height`, `intrinsics`, `detections: dict[int, list[Candidate2D]]` (best-first), `color_matrix`, `gravity_cam`, `timestamp` |
@@ -76,10 +76,17 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/effects/update` | Live-updates `effect_id`, `fps` (5–120), `brightness` (0.05–1.0), and merges `params` via thread-safe `update_live()`. |
 | | `POST /api/effects/stop?blackout=false` | Stops loop; optionally blackouts WLEDs. |
 | | `POST /api/effects/toggle` | Starts or stops engine (`blackout=false`), returns `{running, summary_text}`. |
-| **Android APK / QR** | `GET /install` | Mobile HTML landing page with download button & setup steps. |
+| **Mobile Install / Web Cam** | `GET /cam` | Standalone zero-install Safari/Browser Web Camera app (served over companion HTTPS `:8443` via auto-generated self-signed cert in `projects/.tls/` so iOS Safari `getUserMedia` works over LAN without an app install). |
+| | `POST /api/webcam/register` | Registers a browser camera (`transport="browser"`) in `CameraFleetManager`. |
+| | `GET /api/webcam/{camera_id:path}/poll` | Same-origin HTTPS long-poll (15 s) returning `capture`/`config`/`noop` commands (avoids iOS 15 `wss://` self-signed cert blocks). |
+| | `POST /api/webcam/{camera_id:path}/frame` | Uploads a fresh full-res JPEG frame (`req_id`, `ts_ns`, `w`, `h`) resolving `capture_single()`. |
+| | `POST /api/webcam/{camera_id:path}/preview-frame` | Uploads throttled ~480 px preview JPEG + optional `gx/gy/gz` gravity for Studio PIP & heartbeat. |
+| | `GET /install` | Auto-detecting mobile landing page (optional `?platform=ios\|android`): serves Android APK download on Android, or Instant iPhone Web Cam (`:8443/cam`) + optional iOS OTA (`itms-services://` over HTTPS) / `.ipa` download on iPhone & iPad. |
 | | `GET /download/ledmap-cam.apk` | Serves `android-cam/app/build/outputs/apk/debug/app-debug.apk`. |
+| | `GET /download/ledmap-cam.ipa` | Serves `ios-cam/build/ledmap-cam.ipa` (exported via `scripts/install-ios.sh --export-ipa`). |
+| | `GET /download/ios-manifest.plist` | Dynamically generates Apple OTA `manifest.plist` pointing at `<origin>/download/ledmap-cam.ipa`. |
 | | `GET /api/apk-version` | Returns `{available, build_id (sha256[:12]), mtime, size_bytes, download_path}`. |
-| | `GET /api/install-urls` | Returns `{apk_available, size_mb, urls: [{label, ip, url}]}` prioritizing LAN (`192.168.0.x`/`192.168.x`/`10.x`) + Tailnet (`100.x`) on `:8780`. |
+| | `GET /api/install-urls` | Returns `{apk_available, size_mb, ipa_available, ipa_size_mb, https_port, https_active, urls: [{label, ip, url}]}` including `https://<lan-ip>:8443/cam` + LAN/Tailnet `/install`. |
 | | `GET /api/install-qr.png?url=...` | Generates PNG QR code for `url`. |
 
 ### WebSocket `/ws` Messages (Server -> Client)

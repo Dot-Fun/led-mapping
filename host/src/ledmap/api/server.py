@@ -15,12 +15,15 @@ from typing import Any
 import httpx
 import numpy as np
 import qrcode
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from urllib.parse import quote
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from ledmap.api.tls import HttpsSidecar
+from ledmap.api.webcam_page import render_webcam_html
 from ledmap.cameras.manager import CameraFleetManager
 from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
@@ -41,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 PROJECTS_DIR = REPO_ROOT / "projects"
 CUSTOM_EFFECTS_DIR = REPO_ROOT / "host" / "effects_custom"
 APK_PATH = REPO_ROOT / "android-cam" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+IPA_PATH = REPO_ROOT / "ios-cam" / "build" / "ledmap-cam.ipa"
 
 
 class AppState:
@@ -59,6 +63,8 @@ class AppState:
         self._project_summary_cache_rev: int = -1
         self._project_summary_cache: dict[str, Any] | None = None
         self._proxy_client = httpx.AsyncClient(timeout=10.0)
+        self.https_port = 8443
+        self.https_sidecar: HttpsSidecar | None = None
 
     def bump_project_rev(self) -> None:
         self.project_rev += 1
@@ -194,8 +200,12 @@ async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
     state.wled.start(loop)
     await state.fleet.start()
+    state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
+    await state.https_sidecar.start()
     state.sync_engine_scene()
     yield
+    if state.https_sidecar:
+        await state.https_sidecar.stop()
     await state.engine.stop(blackout=False)
     await state.fleet.stop()
     state.wled.stop()
@@ -267,6 +277,17 @@ class BlinkLedRequest(BaseModel):
 class CalibrateRequest(BaseModel):
     num_frames: int = 8
     delay_ms: int = 900
+
+
+class WebCamRegisterRequest(BaseModel):
+    id: str
+    name: str = "Browser Camera"
+    model: str = "iPhone Safari"
+    platform: str = "ios"
+    width: int = 1280
+    height: int = 720
+    intrinsics: dict[str, Any] | None = None
+    gravity_cam: list[float] | None = None
 
 
 # ── WLED Controllers ────────────────────────────────────────────────────────
@@ -481,6 +502,11 @@ async def proxy_camera_snapshot(camera_id: str):
     cam = state.fleet.cameras.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not found")
+    if cam.transport == "browser":
+        jpeg = state.fleet.get_webcam_latest_jpeg(camera_id, preview=True)
+        if not jpeg:
+            raise HTTPException(status_code=503, detail="No browser camera frame received yet")
+        return Response(content=jpeg, media_type="image/jpeg")
     suffix = f"?device={cam.device_param}&fresh=0" if cam.device_param else "?fresh=0"
     try:
         r = await state._proxy_client.get(f"{cam.base_url}/capture{suffix}", timeout=2.0)
@@ -498,6 +524,23 @@ async def proxy_camera_preview(camera_id: str):
     cam = state.fleet.cameras.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not found")
+    if cam.transport == "browser":
+        async def gen_browser():
+            boundary = b"ledcamframe"
+            while camera_id in state.fleet.cameras:
+                jpeg = state.fleet.get_webcam_latest_jpeg(camera_id, preview=True)
+                if jpeg:
+                    yield (
+                        b"--" + boundary + b"\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        + jpeg
+                        + b"\r\n"
+                    )
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(gen_browser(), media_type="multipart/x-mixed-replace; boundary=ledcamframe")
+
     suffix = f"?device={cam.device_param}" if cam.device_param else ""
     url = f"{cam.base_url}/preview{suffix}"
 
@@ -508,6 +551,87 @@ async def proxy_camera_preview(camera_id: str):
                     yield chunk
 
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=ledcamframe")
+
+
+# ── Zero-Install Browser / iPhone Safari Web Camera ─────────────────────────
+
+@app.get("/cam", response_class=HTMLResponse)
+async def webcam_page():
+    return render_webcam_html()
+
+
+@app.post("/api/webcam/register")
+async def register_webcam(req: WebCamRegisterRequest):
+    node = state.fleet.register_webcam(
+        camera_id=req.id,
+        name=req.name,
+        model=req.model,
+        platform=req.platform,
+        width=req.width,
+        height=req.height,
+        intrinsics=req.intrinsics,
+        gravity_cam=req.gravity_cam,
+    )
+    return {"ok": True, "camera": node.model_dump()}
+
+
+@app.get("/api/webcam/{camera_id:path}/poll")
+async def poll_webcam(camera_id: str):
+    cmd = await state.fleet.poll_webcam_command(camera_id, timeout=15.0)
+    if cmd is None:
+        raise HTTPException(status_code=404, detail="Webcam not registered")
+    return cmd
+
+
+@app.post("/api/webcam/{camera_id:path}/frame")
+async def upload_webcam_frame(
+    camera_id: str,
+    request: Request,
+    req_id: str = "",
+    ts_ns: int = 0,
+    w: int = 0,
+    h: int = 0,
+):
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty JPEG body")
+    ok = state.fleet.submit_webcam_frame(
+        camera_id=camera_id,
+        req_id=req_id,
+        jpeg_bytes=body,
+        timestamp_ns=ts_ns,
+        width=w,
+        height=h,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail="Unknown webcam or invalid JPEG")
+    return {"ok": True}
+
+
+@app.post("/api/webcam/{camera_id:path}/preview-frame")
+async def upload_webcam_preview(
+    camera_id: str,
+    request: Request,
+    w: int = 0,
+    h: int = 0,
+    gx: float | None = None,
+    gy: float | None = None,
+    gz: float | None = None,
+):
+    body = await request.body()
+    if not body:
+        return {"ok": False}
+    grav = [gx, gy, gz] if (gx is not None and gy is not None and gz is not None) else None
+    ok = state.fleet.submit_webcam_preview(
+        camera_id=camera_id,
+        jpeg_bytes=body,
+        width=w,
+        height=h,
+        gravity_cam=grav,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Webcam not registered")
+    return {"ok": True}
 
 
 @app.get("/api/calibration/charuco.png")
@@ -1010,11 +1134,13 @@ def _discover_host_urls(port: int = 8780) -> list[dict[str, str]]:
     )
     ts_ip = next((ip for ip in ips if ip.startswith("100.")), None)
     if lan_ip:
-        urls.append({"label": "Local Wi-Fi (Fastest)", "ip": lan_ip, "url": f"http://{lan_ip}:{port}/install"})
+        urls.append({"label": "iPhone / Any Phone — Instant Web Cam (HTTPS)", "ip": lan_ip, "url": f"https://{lan_ip}:{state.https_port}/cam"})
+        urls.append({"label": "Android APK & Auto-Detect Install (Wi-Fi)", "ip": lan_ip, "url": f"http://{lan_ip}:{port}/install"})
     if ts_ip:
         urls.append({"label": "Tailnet (Any Subnet)", "ip": ts_ip, "url": f"http://{ts_ip}:{port}/install"})
     if not urls and ips:
-        urls.append({"label": "Host LAN", "ip": ips[0], "url": f"http://{ips[0]}:{port}/install"})
+        urls.append({"label": "Instant Web Cam (HTTPS)", "ip": ips[0], "url": f"https://{ips[0]}:{state.https_port}/cam"})
+        urls.append({"label": "Host LAN Install", "ip": ips[0], "url": f"http://{ips[0]}:{port}/install"})
     return urls
 
 
@@ -1023,6 +1149,10 @@ async def get_install_urls():
     return {
         "apk_available": APK_PATH.exists(),
         "size_mb": round(APK_PATH.stat().st_size / (1024 * 1024), 2) if APK_PATH.exists() else 0,
+        "ipa_available": IPA_PATH.exists(),
+        "ipa_size_mb": round(IPA_PATH.stat().st_size / (1024 * 1024), 2) if IPA_PATH.exists() else 0,
+        "https_port": state.https_port,
+        "https_active": bool(state.https_sidecar and state.https_sidecar.active),
         "urls": _discover_host_urls(8780),
     }
 
@@ -1064,9 +1194,136 @@ async def download_android_apk():
     )
 
 
+@app.get("/download/ledmap-cam.ipa")
+async def download_ios_ipa():
+    if not IPA_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="iOS IPA not exported yet — run scripts/install-ios.sh --team <TEAM_ID> --export-ipa",
+        )
+    return FileResponse(
+        path=str(IPA_PATH),
+        media_type="application/octet-stream",
+        filename="ledmap-cam.ipa",
+    )
+
+
+def _request_origin(request: Request) -> tuple[str, bool]:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}", (proto == "https")
+
+
+@app.get("/download/ios-manifest.plist")
+async def download_ios_manifest(request: Request):
+    origin, _ = _request_origin(request)
+    ipa_url = f"{origin}/download/ledmap-cam.ipa"
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key>
+          <string>software-package</string>
+          <key>url</key>
+          <string>{ipa_url}</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key>
+        <string>com.ledmapping.cam</string>
+        <key>bundle-version</key>
+        <string>1.0</string>
+        <key>kind</key>
+        <string>software</string>
+        <key>title</key>
+        <string>LEDMap Cam</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+"""
+    return Response(content=plist, media_type="application/xml")
+
+
 @app.get("/install", response_class=HTMLResponse)
-async def install_landing_page():
-    size_mb = round(APK_PATH.stat().st_size / (1024 * 1024), 2) if APK_PATH.exists() else 0
+async def install_landing_page(request: Request, platform: str | None = None):
+    ua = (request.headers.get("user-agent") or "").lower()
+    detected_ios = any(tok in ua for tok in ("iphone", "ipad", "ipod"))
+    is_ios = (platform == "ios") or (platform != "android" and detected_ios)
+
+    apk_avail = APK_PATH.exists()
+    apk_mb = round(APK_PATH.stat().st_size / (1024 * 1024), 2) if apk_avail else 0
+    ipa_avail = IPA_PATH.exists()
+    ipa_mb = round(IPA_PATH.stat().st_size / (1024 * 1024), 2) if ipa_avail else 0
+    origin, is_https = _request_origin(request)
+
+    if is_ios:
+        pill = "iOS 15.0+ · Safari Web Cam"
+        switch_href = "/install?platform=android"
+        switch_label = "Android APK →"
+        host_only = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.hostname or "localhost").split(":")[0]
+        webcam_url = "/cam" if is_https else f"https://{host_only}:{state.https_port}/cam"
+        if ipa_avail and is_https:
+            manifest_url = quote(f"{origin}/download/ios-manifest.plist", safe="")
+            cta_html = (
+                f'<a class="btn" href="{webcam_url}">📷 Launch Instant iPhone Web Cam</a>'
+                f'<a class="subbtn" href="itms-services://?action=download-manifest&url={manifest_url}">'
+                f"Or Install Native App ({ipa_mb} MB)</a>"
+            )
+            steps_html = (
+                "1. Tap <b>Launch Instant iPhone Web Cam</b> above (zero install, works on any iPhone!).<br/>"
+                "2. Tap <b>Start Back Camera</b> and allow Camera access—it joins the Studio fleet automatically.<br/>"
+                "3. <i>Optional:</i> Tap <b>Install Native App</b> for full manual 1/250s shutter lock."
+            )
+        elif ipa_avail:
+            cta_html = (
+                f'<a class="btn" href="{webcam_url}">📷 Launch Instant iPhone Web Cam</a>'
+                f'<a class="subbtn" href="/download/ledmap-cam.ipa">Or download native .ipa ({ipa_mb} MB)</a>'
+            )
+            steps_html = (
+                "1. Tap <b>Launch Instant iPhone Web Cam</b> above (zero install!).<br/>"
+                "2. First time on Wi-Fi, Safari shows a local-cert prompt: tap <b>Show Details → visit this website</b>.<br/>"
+                "3. Tap <b>Start Back Camera</b>—your iPhone joins the Studio fleet immediately."
+            )
+        else:
+            cta_html = f'<a class="btn" href="{webcam_url}">📷 Launch Instant iPhone Web Cam</a>'
+            steps_html = (
+                "1. Tap <b>Launch Instant iPhone Web Cam</b> above (no app install, no Xcode, no USB needed).<br/>"
+                "2. First time on Wi-Fi, Safari shows a local-cert prompt: tap <b>Show Details → visit this website</b>.<br/>"
+                "3. Tap <b>Start Back Camera</b> and allow Camera access—your iPhone joins the Studio fleet immediately."
+            )
+        subtitle = "Turn this iPhone into a wireless 3D LED camera and field remote right in Safari."
+    else:
+        pill = "Android 7.0+"
+        switch_href = "/install?platform=ios"
+        switch_label = "iPhone iOS →"
+        subtitle = f"Turn this phone into a wireless 3D LED camera and field remote ({apk_mb} MB)."
+        cta_html = (
+            '<a class="btn" href="/download/ledmap-cam.apk">Download &amp; Install APK</a>'
+            if apk_avail
+            else '<div class="notice">APK not built yet — run <code>cd android-cam &amp;&amp; ./gradlew assembleDebug</code>.</div>'
+        )
+        steps_html = (
+            "1. Tap <b>Download &amp; Install APK</b> above.<br/>"
+            '2. Open the download (allow Chrome "Install unknown apps" once).<br/>'
+            "3. Launch <b>LEDMap Cam</b> and allow Camera access—it joins the Studio fleet automatically."
+        )
+
+    # Also auto-redirect iPadOS desktop-mode Safari (reports Macintosh UA with touch points)
+    ipad_redirect_js = (
+        ""
+        if platform in ("ios", "android") or is_ios
+        else "<script>if(/macintosh/i.test(navigator.userAgent)&&navigator.maxTouchPoints>1){location.replace('/install?platform=ios');}</script>"
+    )
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1074,6 +1331,7 @@ async def install_landing_page():
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
   <meta name="theme-color" content="#100f0f"/>
   <title>dotfun — Install LEDMap Cam</title>
+  {ipad_redirect_js}
   <style>
     *{{box-sizing:border-box}}
     body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#100f0f;color:#fffbed;font-family:-apple-system,BlinkMacSystemFont,'Plus Jakarta Sans',system-ui,sans-serif;padding:22px}}
@@ -1082,10 +1340,13 @@ async def install_landing_page():
     .pill{{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#e9cf77;background:rgba(233,207,119,0.12);border:1px solid rgba(233,207,119,0.28);padding:4px 9px;border-radius:99px}}
     h1{{margin:0 0 8px;font-size:22px;letter-spacing:-.02em}}
     p{{color:#a69c95;font-size:14px;line-height:1.55;margin:0}}
-    a.btn{{display:block;margin:20px 0 14px;padding:15px 18px;border-radius:12px;background:#ff3c00;color:#fffbed;font-weight:700;font-size:16px;text-align:center;text-decoration:none;box-shadow:0 8px 24px rgba(255,60,0,0.35)}}
+    a.btn{{display:block;margin:20px 0 12px;padding:15px 18px;border-radius:12px;background:#ff3c00;color:#fffbed;font-weight:700;font-size:16px;text-align:center;text-decoration:none;box-shadow:0 8px 24px rgba(255,60,0,0.35)}}
+    a.subbtn{{display:block;margin:0 0 14px;padding:11px 14px;border-radius:10px;background:#26211e;color:#e9cf77;font-weight:600;font-size:13px;text-align:center;text-decoration:none;border:1px solid rgba(233,207,119,0.25)}}
+    .notice{{margin:18px 0 14px;padding:13px 14px;border-radius:12px;background:rgba(233,207,119,0.08);border:1px solid rgba(233,207,119,0.3);color:#e9cf77;font-size:13px;line-height:1.5}}
     .steps{{font-size:13px;color:#dfd6cc;background:#100f0f;border:1px solid rgba(255,251,237,0.1);padding:14px 16px;border-radius:12px;line-height:1.65}}
     .steps b{{color:#fffbed}}
-    .foot{{margin-top:16px;font-size:11px;color:#7e746e;display:flex;justify-content:space-between}}
+    code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#e9cf77}}
+    .foot{{margin-top:16px;font-size:11px;color:#7e746e;display:flex;justify-content:space-between;align-items:center}}
     .foot a{{color:#e9cf77;text-decoration:none;font-weight:600}}
   </style>
 </head>
@@ -1101,19 +1362,17 @@ async def install_landing_page():
         <path d="M22.7344 33.6138H38.4736" stroke="#FF3C00" stroke-width="4.372"/>
         <path d="M20.5156 18.3927C20.5156 17.0778 20.7637 15.8312 21.2599 14.6527C21.7561 13.4619 22.4383 12.4385 23.3066 11.5826C24.1874 10.7143 25.2293 10.0259 26.4326 9.51727C27.6358 9.00869 28.9383 8.75439 30.34 8.75439C31.7417 8.75439 33.0442 9.00869 34.2474 9.51727C35.4506 10.0259 36.4926 10.7143 37.3733 11.5826C38.254 12.4385 38.9363 13.4619 39.4201 14.6527C39.9162 15.8312 40.1643 17.0778 40.1643 18.3927C40.1643 19.7448 39.9162 20.9976 39.4201 22.1512C38.9363 23.3049 38.254 24.322 37.3733 25.2027C36.4926 26.0835 35.4506 26.7719 34.2474 27.2681C33.0442 27.7519 31.7417 27.9937 30.34 27.9937C28.9383 27.9937 27.6358 27.7519 26.4326 27.2681C25.2293 26.7719 24.1874 26.0835 23.3066 25.2027C22.4383 24.322 21.7561 23.3049 21.2599 22.1512C20.7637 20.9976 20.5156 19.7448 20.5156 18.3927ZM25.465 18.3927C25.465 19.0749 25.5829 19.7262 25.8185 20.3464C26.0666 20.9542 26.3954 21.4876 26.8047 21.9466C27.2265 22.4055 27.735 22.7715 28.3305 23.0444C28.9383 23.3049 29.6081 23.4351 30.34 23.4351C31.047 23.4351 31.7045 23.3049 32.3123 23.0444C32.9325 22.7715 33.4473 22.4055 33.8566 21.9466C34.2784 21.4876 34.6071 20.9542 34.8428 20.3464C35.0909 19.7386 35.2149 19.0873 35.2149 18.3927C35.2149 17.7104 35.0909 17.0592 34.8428 16.439C34.6071 15.8187 34.2784 15.2792 33.8566 14.8202C33.4473 14.3612 32.9325 14.0015 32.3123 13.741C31.7045 13.4681 31.047 13.3316 30.34 13.3316C29.6081 13.3316 28.9383 13.4681 28.3305 13.741C27.735 14.0015 27.2265 14.3612 26.8047 14.8202C26.3954 15.2792 26.0666 15.8187 25.8185 16.439C25.5829 17.0592 25.465 17.7104 25.465 18.3927Z" fill="#FFFBED"/>
       </svg>
-      <span class="pill">Android 7.0+</span>
+      <span class="pill">{pill}</span>
     </div>
     <h1>LEDMap Cam</h1>
-    <p>Turn this phone into a wireless 3D LED camera and field remote ({size_mb} MB).</p>
-    <a class="btn" href="/download/ledmap-cam.apk">Download &amp; Install APK</a>
+    <p>{subtitle}</p>
+    {cta_html}
     <div class="steps">
-      1. Tap <b>Download &amp; Install APK</b> above.<br/>
-      2. Open the download (allow Chrome "Install unknown apps" once).<br/>
-      3. Launch <b>LEDMap Cam</b> and allow Camera access—it joins the Studio fleet automatically.
+      {steps_html}
     </div>
     <div class="foot">
       <span>Run Good · Look Good · Feel Good</span>
-      <a href="https://www.dotfun.co">dotfun.co</a>
+      <a href="{switch_href}">{switch_label}</a>
     </div>
   </div>
 </body>

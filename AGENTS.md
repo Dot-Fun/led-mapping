@@ -1,14 +1,24 @@
 # LED Mapping — Agent Guide
 
-Multi-camera, multi-controller 3D WLED mapping and spatial effect studio (`host/`, `web/`, `android-cam/`, `macos-cam/`, `rust-engine/`).
+Multi-camera, multi-controller 3D WLED mapping and spatial effect studio (`host/`, `web/`, `android-cam/`, `ios-cam/`, `macos-cam/`, `rust-engine/`).
 
 ## Reference Docs (Load on Demand)
 
 Read the matching doc before editing code in its scope:
 
 - **`docs/targeting-and-3d-solver.md`** — Load when modifying ternary ECC coding, optical decoding, multi-round 3D pose estimation, bundle adjustment, reflection rejection, or auto-leveling.
-- **`docs/hardware-and-fleet.md`** — Load when modifying `android-cam/`, `macos-cam/`, `rust-engine/`, camera discovery/protocols, Camera2 intrinsics/orientation/gravity/self-update, or WLED DDP streaming.
+- **`docs/hardware-and-fleet.md`** — Load when modifying `android-cam/`, `ios-cam/`, `macos-cam/`, `rust-engine/`, camera discovery/protocols, Camera2/AVFoundation intrinsics/orientation/gravity/self-update, or WLED DDP streaming.
 - **`docs/api-and-ui.md`** — Load when modifying FastAPI routes, WebSockets, project storage, 3D effects, or `web/` Three.js Studio UI.
+
+## Git Workflow (Worktrees Required)
+
+Multiple agents work in this repository concurrently. **Never edit directly on `main`** (the main checkout). Always create a dedicated git worktree on a new branch under `.worktrees/<name>` before making changes:
+
+```bash
+git worktree add -b feat/<name> .worktrees/<name> main
+```
+
+Keep `.worktrees/` gitignored and do all edits, builds, and tests inside your worktree.
 
 ## Non-Negotiable Invariants
 
@@ -26,6 +36,7 @@ Run the check for every component you modify:
 cd host && uv run pytest -v
 cd web && npm run build
 cd android-cam && ./gradlew assembleDebug
+cd ios-cam && xcodegen generate && xcodebuild -project LEDMapCam.xcodeproj -scheme LEDMapCam -sdk iphoneos -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 cd macos-cam && swift build -c release
 cd rust-engine && cargo build --release
 ```

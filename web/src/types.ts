@@ -35,8 +35,8 @@ export interface CameraNode {
   id: string
   name: string
   model: string
-  platform: 'macos' | 'android' | 'http'
-  transport: 'local' | 'wifi' | 'usb_adb' | 'manual'
+  platform: 'macos' | 'android' | 'ios' | 'web' | 'http'
+  transport: 'local' | 'wifi' | 'usb_adb' | 'browser' | 'manual'
   base_url: string
   width: number
   height: number

@@ -9,9 +9,13 @@ __pycache__/
 web/node_modules/
 web/dist/
 
-# Swift
+# Swift / iOS
 macos-cam/.build/
 macos-cam/.swiftpm/
+ios-cam/.build/
+ios-cam/build/
+*.ipa
+**/xcuserdata/
 
 # Rust
 rust-engine/target/

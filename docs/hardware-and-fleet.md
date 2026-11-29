@@ -1,6 +1,6 @@
 # Hardware & Fleet Reference
 
-> **Maintenance:** Update this document whenever changing `android-cam/`, `macos-cam/`, `rust-engine/`, `host/src/ledmap/wled/`, or `host/src/ledmap/cameras/`.
+> **Maintenance:** Update this document whenever changing `android-cam/`, `ios-cam/`, `macos-cam/`, `rust-engine/`, `host/src/ledmap/wled/`, or `host/src/ledmap/cameras/`.
 
 Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP streaming, and the Rust player.
 
@@ -8,35 +8,35 @@ Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP
 
 ## 1. Unified Camera Node Protocol
 
-All Android (`android-cam/`) and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (CORS `*`, `OPTIONS` → `204`, `Connection: close`).
+All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (CORS `*`, `OPTIONS` → `204`, `Connection: close`).
 
-- **Default ports:** Android `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `:8781` (`--port <n>`).
+- **Default ports:** Android & iOS `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; Android runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `:8781` (`--port <n>`).
 
 | Endpoint | Method | Behavior |
 |---|---|---|
 | `/health` | `GET` | `{"ok": true}` |
 | `/devices` | `GET` | **macOS only.** `{"devices": [...]}` for all `AVCaptureDevice` video inputs, external cameras sorted ahead of built-in MacBook cameras. Select a specific device on all other routes via `?device=<unique_id>`. |
-| `/info` | `GET` | Returns `id`, `name`, `model`, `platform`, `width`, `height`, `supports_manual_exposure`, `intrinsics` (`fx`, `fy`, `cx`, `cy`, `dist`, `source`). Android adds `hardware_level`, `battery`, `api_level`, `jpeg_orientation`, `device_orientation`, `gravity_cam`, AE/ISO/EV/focus ranges, `current_config`. macOS adds `unique_id`, `config_locked_by_other_app`. |
-| `/config` | `POST` | Applies JSON settings. Android: `led_preset`, `auto_preset`, or raw fields (`manual_exposure`, `exposure_time_ns`, `exposure_ms`, `iso`, `ev_compensation`, `ae_lock`, `awb_lock`, `manual_focus`, `focus_distance`, `jpeg_quality`). macOS: `ae_lock`, `awb_lock`, `af_lock`, `jpeg_quality` (`0.3..0.98`). Host `lock_all_for_leds()` sends `{"led_preset": true}` to Android and `{"ae_lock": true, "awb_lock": true, "af_lock": true}` to macOS/HTTP nodes. |
-| `/capture` | `GET` | Returns `image/jpeg`. Android always triggers a fresh `TEMPLATE_STILL_CAPTURE` (3.5 s timeout). macOS waits via semaphore for `frameSeq + 1` (3.0 s timeout) unless `?fresh=0` (returns latest buffered frame, used by Studio `/snapshot`). |
-| `/preview` | `GET` | `multipart/x-mixed-replace; boundary=ledcamframe` MJPEG stream (~8 Hz: 125 ms delay Android, 120 ms macOS). |
+| `/info` | `GET` | Returns `id`, `name`, `model`, `platform`, `width`, `height`, `supports_manual_exposure`, `intrinsics` (`fx`, `fy`, `cx`, `cy`, `dist`, `source`). Android & iOS add `hardware_level`, `battery`, `jpeg_orientation`, `device_orientation`, `gravity_cam`, AE/ISO/EV/focus ranges, `current_config` (`api_level` on Android, `os_version` on iOS). macOS adds `unique_id`, `config_locked_by_other_app`. |
+| `/config` | `POST` | Applies JSON settings. Android & iOS: `led_preset`, `auto_preset`, or raw fields (`manual_exposure`, `exposure_time_ns`, `exposure_ms`, `iso`, `ev_compensation`, `ae_lock`, `awb_lock`, `manual_focus`, `focus_distance`, `lens_position` on iOS, `jpeg_quality`). macOS: `ae_lock`, `awb_lock`, `af_lock`, `jpeg_quality` (`0.3..0.98`). Host `lock_all_for_leds()` sends `{"led_preset": true}` to Android & iOS and `{"ae_lock": true, "awb_lock": true, "af_lock": true}` to macOS/HTTP nodes. |
+| `/capture` | `GET` | Returns `image/jpeg`. Android always triggers a fresh `TEMPLATE_STILL_CAPTURE` (3.5 s timeout). iOS & macOS wait via semaphore for `frameSeq + 1` (3.5 s iOS, 3.0 s macOS) unless `?fresh=0` (returns latest buffered frame, used by Studio `/snapshot`). |
+| `/preview` | `GET` | `multipart/x-mixed-replace; boundary=ledcamframe` MJPEG stream (~8 Hz: 125 ms delay Android & iOS, 120 ms macOS). |
 
 ### Protocol Headers
 
 - **Response (`/capture`):**
-  - `X-Capture-Timestamp-Ns`: Monotonic capture timestamp in nanoseconds (`SystemClock.elapsedRealtimeNanos()` on Android; `DispatchTime.now().uptimeNanoseconds` on macOS).
+  - `X-Capture-Timestamp-Ns`: Monotonic capture timestamp in nanoseconds (`SystemClock.elapsedRealtimeNanos()` on Android; `DispatchTime.now().uptimeNanoseconds` on iOS & macOS).
   - `X-Frame-Width`, `X-Frame-Height`: Captured JPEG dimensions in pixels.
 - **Request (Host → Node):**
-  - `X-Studio-Host: http://<lan-ip>:8780`: Sent on every `CameraFleetManager` request. Android `CameraHttpServer` records this header as `studioHostUrl` to enable on-phone field remote buttons and trigger `/api/apk-version` checks.
+  - `X-Studio-Host: http://<lan-ip>:8780`: Sent on every `CameraFleetManager` request. Android & iOS `CameraHttpServer` record this header as `studioHostUrl` to enable on-phone field remote buttons (and trigger `/api/apk-version` checks on Android).
 
 ### Discovery & Transports (`host/src/ledmap/cameras/manager.py`)
 
 `CameraFleetManager` runs four automatic discovery paths plus manual add:
 
 1. **Local macOS bridge (`local`):** On startup, spawns `macos-cam/.build/{release,debug}/macos-cam --port 8781` if nothing is bound on `:8781`, waits up to 2 s, and polls `GET /devices`.
-2. **mDNS (`wifi`):** Browses `_ledcam._tcp.local.` (registered by Android `DiscoveryBeacon` via `NsdManager`).
+2. **mDNS (`wifi`):** Browses `_ledcam._tcp.local.` (registered by Android `DiscoveryBeacon` via `NsdManager` and iOS `CameraHttpServer` via `NWListener.Service`).
 3. **UDP `:8089` broadcast beacons (`wifi`):** Listens on `0.0.0.0:8089` (`SO_REUSEADDR` + `SO_REUSEPORT`) for broadcasts to `255.255.255.255:8089` (preferring the actual UDP packet source IP `addr[0]` over self-reported `payload["ip"]`, since phones with VPN/cellular can advertise unreachable addresses):
-   - `type: "ledcam_beacon"` (Android, every 2.0 s) → `register_http_camera("http://<ip>:<port>", transport="wifi")`.
+   - `type: "ledcam_beacon"` (Android & iOS, every 2.0 s) → `register_http_camera("http://<ip>:<port>", transport="wifi")`.
    - `type: "ledcam_macos_host"` (macOS, every 2.5 s) → `poll_macos_cameras(..., host_label, transport="wifi")`, ignoring local host IPs to prevent duplicating the local bridge, and namespacing IDs as `macos:<host_label>:<unique_id>`.
 4. **USB ADB forwarding (`usb_adb`):** Every 5 s (`_periodic_refresh`), scans authorized `adb devices`, forwards `adb -s <serial> forward tcp:<18088+n> tcp:8788`, and registers `http://127.0.0.1:<local_port>`. If the same camera ID was seen on `wifi` within 8 s, `wifi` wins. `wifi` nodes flip `online=False` after 20 s without refresh.
 5. **Manual / Tailscale (`manual`):** `POST /api/cameras/add` with `{"base_url": "http://<ip>:<port>"}` for cross-subnet or Tailscale hosts where mDNS and UDP broadcasts do not traverse.
@@ -93,6 +93,31 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 - **`▶ FX`:** `POST /api/effects/toggle`.
 - **Local row:** `LED Lock` (`applyLedScanPreset`), `Auto AE` (`applyAutoPreset`), `Dim` (`screenBrightness = 0.02f`), `⬆ Update`.
 - **1-tap self-updater:** On first Studio contact, `checkForUpdate()` polls `GET /api/apk-version` (`build_id` = first 12 hex chars of SHA-256 of `app-debug.apk`) and compares it to `SharedPreferences("ledmap_update")["last_build_id"]`. When newer, `btnUpdate` turns amber (`⬆ Update!`). Tapping it persists `last_build_id`, downloads `GET /download/ledmap-cam.apk` to `cacheDir/ledmap-cam-update.apk`, exposes it via `FileProvider` (`${packageName}.fileprovider`, `<cache-path>` in `res/xml/file_paths.xml`), and launches `Intent.ACTION_VIEW` (`application/vnd.android.package-archive`, `FLAG_GRANT_READ_URI_PERMISSION`, `REQUEST_INSTALL_PACKAGES`).
+
+---
+
+## 2b. iOS Companion (`ios-cam/`)
+
+### Build & Install
+
+- **Toolchain:** Swift 5 + UIKit + AVFoundation + CoreMotion + Network.framework, generated via XcodeGen (`ios-cam/project.yml` → `ios-cam/LEDMapCam.xcodeproj`), deployment target **iOS 15.0+**, bundle ID `com.ledmapping.cam`.
+- **Compile check (unsigned):** `cd ios-cam && xcodegen generate && xcodebuild -project LEDMapCam.xcodeproj -scheme LEDMapCam -sdk iphoneos -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build`.
+- **Install to iPhone:** Open `ios-cam/LEDMapCam.xcodeproj` in Xcode, select a Personal/Developer Team in **Signing & Capabilities** (and set a unique bundle ID if needed), trust the Mac on the iPhone, and press Run (`Cmd+R`); or run `scripts/install-ios.sh --team <TEAM_ID>` (uses `devicectl` on iOS 17+ and falls back to `pymobiledevice3` on iOS 15–16).
+- **QR Code / OTA Export:** Export a signed IPA to `ios-cam/build/ledmap-cam.ipa` via `scripts/install-ios.sh --team <TEAM_ID> --export-ipa [--method ad-hoc]`. Scanning the Studio QR code (`/install`) on an iPhone auto-routes to iOS: 1-tap `itms-services://` OTA install when served over HTTPS (with an Ad-Hoc/Enterprise signed IPA), or direct `/download/ledmap-cam.ipa` over HTTP.
+- **Permissions (`Sources/Info.plist`):** `NSCameraUsageDescription`, `NSLocalNetworkUsageDescription`, `NSBonjourServices` (`_ledcam._tcp`), and `NSAppTransportSecurity` (`NSAllowsArbitraryLoads`, `NSAllowsLocalNetworking`) for plain-HTTP LAN/Tailnet Studio remote calls. Holds `UIApplication.shared.isIdleTimerDisabled = true`.
+
+### AVFoundation Pipeline, Intrinsics & Gravity (`Sources/CameraController.swift`)
+
+- **Capture (`AVCaptureVideoDataOutput`):** Selects the back wide-angle camera and highest-FOV rectangular format (`aspect 1.25..1.85`, closest to `1920`w, max `2560`w). Keeps `connection.videoOrientation = .landscapeRight` (unrotated sensor buffer), disables video stabilization (`preferredVideoStabilizationMode = .off`), and enables `isCameraIntrinsicMatrixDeliveryEnabled = true` when supported.
+- **`applyLedScanPreset()`:** Sets custom manual exposure (`1/250 s`, `ISO 100`, clamped to activeFormat min/max), locks white balance (`.locked`), and locks focus at `lensPosition = 0.82` (~2–3 m indoor). `/config` accepts both `lens_position` (`0..1`) and Android-style `focus_distance` diopters.
+- **Orientation & Intrinsics:** Tracks physical orientation (`0/90/180/270°` CW) from `CMDeviceMotion.gravity` (works even with iOS Portrait Orientation Lock enabled), rotates `CIImage` upright for `/capture` and `/preview` (max side 540 px), and transforms `fx/fy/cx/cy` to match. Reports `avfoundation_intrinsic` when `kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix` is delivered, else `avfoundation_fov` from `activeFormat.videoFieldOfView`, with `dist = [0,0,0,0,0]`.
+- **Gravity Vector:** Unlike Android `TYPE_GRAVITY` (proper acceleration pointing UP), `CMDeviceMotion.gravity` already points **downward** in portrait device coordinates (`x=right, y=up, z=out-of-screen`). Normalizes without negation, maps to portrait OpenCV camera coords `(px, py, pz) = (dx, -dy, -dz)`, and rotates `(px, py)` by `-deviceOrientationDeg` to publish `gravity_cam` in `/info`.
+- **Field Remote Controls (`Sources/MainViewController.swift`):** Identical dotfun HUD and field actions (`⚡ SCAN ROUND`, `🎯 MAP`, `↩`, `▶ FX`, `LED Lock`, `Auto AE`, `Dim`), plus a `Studio` button to re-broadcast UDP `:8089` discovery or manually register with a Tailnet/cross-subnet Studio URL.
+
+### Zero-Install Safari / Browser Web Cam (`GET /cam`, HTTPS `:8443`)
+
+- **Auto-HTTPS sidecar (`host/src/ledmap/api/tls.py`):** Studio `lifespan` automatically generates a self-signed LAN TLS certificate in `projects/.tls/` (covering all current LAN IPs + `localhost`) via `openssl` and starts a companion HTTPS `uvicorn` listener on `:8443` sharing the same FastAPI `app` (`LEDMAP_DISABLE_HTTPS=1` disables it).
+- **Zero-install iPhone onboarding:** Scanning the **Instant Web Cam (HTTPS)** QR code (`https://<lan-ip>:8443/cam`) in iPhone Camera opens Safari directly (tap *Show Details → visit this website* once for the local cert), calls `getUserMedia({ facingMode: 'environment' })`, registers via `POST /api/webcam/register` (`transport="browser"`), and serves fresh captures via same-origin HTTPS long-polling (`GET /api/webcam/{id}/poll` + `POST /api/webcam/{id}/frame`) so self-signed certs work reliably even on iOS 15 Safari and MDM-locked phones where USB pairing is blocked.
 
 ---
 
