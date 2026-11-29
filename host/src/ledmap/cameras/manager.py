@@ -107,6 +107,18 @@ class CameraFleetManager:
 
     @staticmethod
     def _detect_studio_host_url(port: int = 8780) -> str:
+        # Prefer the OS default-route LAN interface IP (works on any 192.168.x / 10.x / 172.16-31.x venue)
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("1.1.1.1", 80))
+                route_ip = s.getsockname()[0]
+                if route_ip and not route_ip.startswith(("127.", "169.254.", "100.")):
+                    return f"http://{route_ip}:{port}"
+            finally:
+                s.close()
+        except Exception:
+            pass
         try:
             out = subprocess.check_output(["ifconfig"], text=True, timeout=2)
             ips = [
@@ -115,9 +127,14 @@ class CameraFleetManager:
                 if ln.strip().startswith("inet ")
                 and not ln.strip().split()[1].startswith(("127.", "169.254."))
             ]
-            lan = next((i for i in ips if i.startswith("192.168.0.")), None) or next(
-                (i for i in ips if i.startswith(("192.168.", "10."))), None
-            ) or (ips[0] if ips else "127.0.0.1")
+            def _is_rfc1918(ip: str) -> bool:
+                if ip.startswith(("192.168.", "10.")):
+                    return True
+                if ip.startswith("172."):
+                    parts = ip.split(".")
+                    return len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31
+                return False
+            lan = next((i for i in ips if _is_rfc1918(i)), None) or (ips[0] if ips else "127.0.0.1")
             return f"http://{lan}:{port}"
         except Exception:
             return f"http://127.0.0.1:{port}"

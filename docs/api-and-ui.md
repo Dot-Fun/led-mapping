@@ -8,7 +8,8 @@
 
 Files live under `projects/` at repo root (`host/src/ledmap/storage.py`, `models.py`, `cameras/manager.py`):
 
-- **`projects/<safe_name>/project.json`** — Serialized `ProjectData` (`name`, `created_at`, `controllers`, `led_table`, `rounds`, `map_3d`). `_safe_name()` collapses non-`[A-Za-z0-9._-]` characters to `-` (fallback `"default"`). Server boots into `"default"` via `ProjectStore.get_or_create_default()`.
+- **`projects/<safe_name>/project.json`** — Serialized `ProjectData` (`name`, `created_at`, `controllers`, `led_table`, `rounds`, `map_3d`, `effect_settings`). `_safe_name()` collapses non-`[A-Za-z0-9._-]` characters to `-` (fallback `"default"`). Server boots into the persisted `active_project` from `.studio_settings.json` via `ProjectStore.load_last_active_or_default()`.
+- **`projects/.studio_settings.json`** — Server-backed shared Studio UI settings (`active_project`, `color_mode`, `show_cameras`, `show_pip`, `auto_pause_pip`, `scan_mode`, `scan_brightness`, `scan_settle_ms`, `walk_interval_sec`), persisted across refreshes/restarts and live-synced over `/ws` to all open browsers.
 - **`projects/camera_profiles.json`** — Map of `{camera_id: CameraIntrinsics}` (`fx`, `fy`, `cx`, `cy`, `dist` [5], `source`). Loaded by `CameraFleetManager` on startup and updated by ChArUco calibration.
 
 ### Core Models (`models.py`)
@@ -60,9 +61,13 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `GET /api/cameras/{camera_id:path}/preview` | Proxies MJPEG (`multipart/x-mixed-replace; boundary=ledcamframe`). |
 | | `GET /api/calibration/charuco.png` | Renders printable/displayable ChArUco calibration PNG. |
 | | `POST /api/cameras/{camera_id:path}/calibrate` | `{num_frames=8, delay_ms=900}` (clamped 4–20); broadcasts `cal_progress`; saves intrinsics to `camera_profiles.json`; returns `{intrinsics, rms_px, usable_frames}`. |
-| **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}`. |
-| | `POST /api/projects` | `{name}` — Creates, saves, activates project, syncs engine scene. |
-| | `POST /api/projects/{name}/load` | Loads saved project, activates, syncs WLED selection to project controllers (when non-empty), and syncs engine scene. |
+| **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}` (each item includes `rounds`, `total_leds`, `measured_count`, `interpolated_count`, `median_reproj_px`). |
+| | `POST /api/projects` | `{name}` — Stops FX/paint hold, creates/activates scene, clears `bridge_only` & selects online WLEDs, persists `active_project`, syncs all browsers. |
+| | `POST /api/projects/{name}/load` | Stops FX/paint hold, loads saved scene, restores its saved `effect_settings`, syncs WLED selection, persists `active_project`, syncs all browsers. |
+| | `POST /api/projects/{name}/rename` | `{new_name}` — Safely renames scene folder & updates `active_project` if active. |
+| | `DELETE /api/projects/{name}` | Deletes scene folder (blocked if it's the sole remaining scene); switches cleanly if active. |
+| | `GET /api/settings` | Returns shared persisted `StudioSettings`. |
+| | `POST /api/settings` | Partial update of shared `StudioSettings`; persists to `.studio_settings.json` and broadcasts `ui_settings` over `/ws` to all open browsers. |
 | | `GET /api/project` | Returns `{project, project_rev, scanning, scan_progress}` using a `project_rev`-cached lean UI summary (strips `led_table`, raw `detections` dicts in favor of `detection_count`, and `unmapped` LEDs; pass `?full=true` for raw `ProjectData`). |
 | | `POST /api/scan/start` | `{mode="ternary_ecc", label="", brightness=140, settle_ms=110}`. Guards with `scan_lock` (409 if busy), stops engine, enforces append-only `led_table`. `delta_ternary` scans ~15% spaced measured anchors + all non-measured LEDs. Auto-solves 3D map preserving prior scale/rotation, saves, syncs engine, broadcasts `scan_complete`, returns `{round, map_3d, summary_text}`. |
 | | `POST /api/rounds/{round_id}/toggle` | `{enabled}` — Flips round flag and saves (caller invokes `/api/map/solve` to re-solve). |
@@ -105,7 +110,8 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 | `scan_complete` | `round_id` | After scan round solves & saves. |
 | `scan_failed` | `message` | When a scan raises an error so all tabs clear scanning state cleanly. |
 | `state_changed` | `reason` | After controller/project/round/map mutations so all open tabs sync immediately. |
-| `effect_state` | `state` | Lightweight effect state push after `/api/effects/{start,update,stop,toggle}` (avoids re-fetching `/api/project` during live slider drags). |
+| `effect_state` | `state` | Lightweight effect state push on `/ws` connect and after `/api/effects/{start,update,stop,toggle}` (avoids re-fetching `/api/project` during live slider drags). |
+| `ui_settings` | `settings` | Shared `StudioSettings` push on `/ws` connect and after `POST /api/settings` or scene switches so every open browser stays live-synced. |
 | `cal_progress` | `camera_id`, `step`, `total`, `message` | Each frame during ChArUco capture. |
 | *(binary frame)* / `live_rgb` | Raw flat `uint8` `N*3` bytes over binary WS (zero base64/JSON overhead) | ~15 FPS (`>= 0.066s` throttle) while `EffectEngine` runs and at least one WS client is connected; applied directly to Three.js `BufferAttribute` without React re-renders. |
 

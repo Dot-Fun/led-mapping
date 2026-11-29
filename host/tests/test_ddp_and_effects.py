@@ -542,3 +542,86 @@ async def test_wled_pin_trim_analysis_apply_and_lossless_remap():
     assert dets[10][0].u == 100.0
     assert dets[205][0].u == 300.0 and proj.led_table[205].led_index == 205
     assert dets[862][0].u == 400.0 and proj.led_table[862].controller_id == "stairs" and proj.led_table[862].led_index == 12
+
+
+def test_pin_trim_analysis_ignores_far_tail_interpolated_noise():
+    # Reproduces AMMO6 Bus 0: 0..198 real measured + stray 956..964 interpolated noise cluster
+    c = WLEDController(id="ammo6", name="AMMO6", ip="192.168.0.157", led_count=1000, arch="ESP32-C3", online=True)
+    leds = [
+        MappedLED3D(global_id=i, controller_id="ammo6", controller_name="AMMO6", led_index=i, x=0.0, y=0.0, z=0.0, source="measured")
+        for i in range(199)
+    ] + [
+        MappedLED3D(global_id=956, controller_id="ammo6", controller_name="AMMO6", led_index=956, x=0.0, y=0.0, z=0.0, source="measured"),
+        MappedLED3D(global_id=964, controller_id="ammo6", controller_name="AMMO6", led_index=964, x=0.0, y=0.0, z=0.0, source="measured"),
+    ] + [
+        MappedLED3D(global_id=k, controller_id="ammo6", controller_name="AMMO6", led_index=k, x=0.0, y=0.0, z=0.0, source="interpolated")
+        for k in range(957, 964)
+    ]
+    proj = ProjectData(name="t", created_at=1.0, controllers=[c], map_3d=Map3DResult(leds=leds, total_leds=1000, measured_count=201))
+    cfg = {"hw": {"led": {"total": 1000, "ins": [{"start": 0, "len": 1000, "pin": [2], "type": 22}]}}}
+    rep = analyze_controller_pin_lengths(proj, c, cfg)
+    assert rep["buses"][0]["suggested_len"] == 200
+
+
+def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.models import SceneEffectSettings, StudioSettings
+    from ledmap.storage import ProjectStore
+
+    store = ProjectStore(tmp_path)
+    orig_store = server.state.store
+    orig_project = server.state.project
+    orig_settings = server.state.studio_settings
+    try:
+        server.state.store = store
+        p1 = ProjectData(
+            name="scene-a",
+            created_at=1.0,
+            effect_settings=SceneEffectSettings(
+                effect_id="helix_vortex", fps=45.0, brightness=0.85, params={"speed": 1.7, "scale": 2.0}
+            ),
+        )
+        store.save(p1)
+        server.state.project = p1
+        server.state.studio_settings = StudioSettings(active_project="scene-a")
+        store.save_studio_settings(server.state.studio_settings)
+        server.state.restore_project_effect_settings()
+
+        client = TestClient(server.app)
+
+        # 1. Shared settings persist across reload
+        r_upd = client.post("/api/settings", json={"color_mode": "coverage", "show_cameras": False, "scan_settle_ms": 150})
+        assert r_upd.status_code == 200
+        reloaded_settings = store.load_studio_settings()
+        assert reloaded_settings.color_mode == "coverage"
+        assert reloaded_settings.show_cameras is False
+        assert reloaded_settings.scan_settle_ms == 150
+
+        # 2. Create scene-b, verify active_project persists, rename it, switch back to scene-a, and delete scene-b
+        r_new = client.post("/api/projects", json={"name": "scene-b"})
+        assert r_new.status_code == 200
+        assert store.load_studio_settings().active_project == "scene-b"
+
+        r_ren = client.post("/api/projects/scene-b/rename", json={"new_name": "scene-b2"})
+        assert r_ren.status_code == 200
+        assert store.load_studio_settings().active_project == "scene-b2"
+
+        r_load = client.post("/api/projects/scene-a/load")
+        assert r_load.status_code == 200
+        assert store.load_last_active_or_default().name == "scene-a"
+        # Per-scene effect settings restored automatically on load
+        est = client.get("/api/effects").json()["state"]
+        assert est["effect_id"] == "helix_vortex"
+        assert est["brightness"] == 0.85
+        assert est["params"]["speed"] == 1.7
+
+        r_del = client.delete("/api/projects/scene-b2")
+        assert r_del.status_code == 200
+        assert len(store.list_projects()) == 1
+        # Guard against deleting the sole remaining scene
+        assert client.delete("/api/projects/scene-a").status_code == 400
+    finally:
+        server.state.store = orig_store
+        server.state.project = orig_project
+        server.state.studio_settings = orig_settings

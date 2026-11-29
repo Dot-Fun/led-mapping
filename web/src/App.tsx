@@ -7,8 +7,11 @@ import type {
   EffectMeta,
   EffectState,
   MappedLED3D,
+  PinTrimPreview,
   ProjectData,
+  ProjectSummary,
   SolvedCameraPose,
+  StudioSettings,
   WLEDController,
   WLEDDiagnostics,
 } from './types'
@@ -45,7 +48,17 @@ const SPARK_VECTORS = [
 ]
 
 export default function App() {
-  const [drawer, setDrawer] = useState<DrawerMode>('effects')
+  const [drawer, setDrawer] = useState<DrawerMode>(() => {
+    try {
+      const saved = localStorage.getItem('dotfun_ledmap_drawer')
+      if (saved === 'effects' || saved === 'scan' || saved === 'cameras' || saved === 'controllers' || saved === 'closed') {
+        return saved
+      }
+    } catch {
+      // ignore
+    }
+    return 'effects'
+  })
   const [showPip, setShowPip] = useState(true)
   const [autoPausePip, setAutoPausePip] = useState(true)
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -53,6 +66,15 @@ export default function App() {
   const [qrOpen, setQrOpen] = useState(false)
   const [qrLoading, setQrLoading] = useState(false)
   const [installUrls, setInstallUrls] = useState<Array<{ label: string; ip: string; url: string }>>([])
+  const [scenes, setScenes] = useState<ProjectSummary[]>([])
+  const [scenesOpen, setScenesOpen] = useState(false)
+  const [newSceneName, setNewSceneName] = useState('')
+  const [sceneBusy, setSceneBusy] = useState(false)
+  const [trimOpen, setTrimOpen] = useState(false)
+  const [trimLoading, setTrimLoading] = useState(false)
+  const [trimApplying, setTrimApplying] = useState(false)
+  const [trimPreview, setTrimPreview] = useState<PinTrimPreview | null>(null)
+  const [trimEdits, setTrimEdits] = useState<Record<string, number[]>>({})
 
   const [controllers, setControllers] = useState<WLEDController[]>([])
   const [wledDiags, setWledDiags] = useState<Record<string, WLEDDiagnostics>>({})
@@ -112,6 +134,14 @@ export default function App() {
   const sfxRef = useRef<boolean>(sfxEnabled)
 
   useEffect(() => {
+    try {
+      localStorage.setItem('dotfun_ledmap_drawer', drawer)
+    } catch {
+      // ignore
+    }
+  }, [drawer])
+
+  useEffect(() => {
     sfxRef.current = sfxEnabled
     try {
       localStorage.setItem('dotfun_ledmap_sfx', sfxEnabled ? 'on' : 'off')
@@ -149,16 +179,52 @@ export default function App() {
     }
   }, [notify])
 
+  const applyStudioSettings = useCallback((s: Partial<StudioSettings> | null | undefined) => {
+    if (!s) return
+    if (s.color_mode) setColorMode(s.color_mode)
+    if (typeof s.show_cameras === 'boolean') setShowCameras(s.show_cameras)
+    if (typeof s.show_pip === 'boolean') setShowPip(s.show_pip)
+    if (typeof s.auto_pause_pip === 'boolean') setAutoPausePip(s.auto_pause_pip)
+    if (s.scan_mode) setScanMode(s.scan_mode)
+    if (typeof s.scan_brightness === 'number') setBrightness(s.scan_brightness)
+    if (typeof s.scan_settle_ms === 'number') setSettleMs(s.scan_settle_ms)
+    if (typeof s.walk_interval_sec === 'number') setWalkIntervalSec(s.walk_interval_sec)
+  }, [])
+
+  const patchStudioSettings = useCallback(
+    async (patch: Partial<StudioSettings>) => {
+      applyStudioSettings(patch)
+      try {
+        await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        })
+      } catch {
+        // ignore transient network errors
+      }
+    },
+    [applyStudioSettings]
+  )
+
   const refreshAll = useCallback(async () => {
     try {
-      const [cRes, camRes, pRes, eRes] = await Promise.all([
+      const [cRes, camRes, pRes, eRes, projListRes, setRes] = await Promise.all([
         fetch('/api/controllers').then((r) => r.json()),
         fetch('/api/cameras').then((r) => r.json()),
         fetch('/api/project').then((r) => r.json()),
         fetch('/api/effects').then((r) => r.json()),
+        fetch('/api/projects').then((r) => r.json()).catch(() => ({ projects: [] })),
+        fetch('/api/settings').then((r) => r.json()).catch(() => ({ settings: null })),
       ])
       setControllers(cRes.controllers || [])
       setCameras(camRes.cameras || [])
+      if (Array.isArray(projListRes?.projects)) {
+        setScenes(projListRes.projects)
+      }
+      if (setRes?.settings) {
+        applyStudioSettings(setRes.settings)
+      }
       const rev = typeof pRes.project_rev === 'number' ? pRes.project_rev : -1
       if (rev === -1 || rev !== projectRevRef.current) {
         projectRevRef.current = rev
@@ -184,7 +250,7 @@ export default function App() {
     } catch (e) {
       notify('error', `Studio host offline: ${String(e)}`)
     }
-  }, [notify])
+  }, [applyStudioSettings, notify])
 
   useEffect(() => {
     refreshAll()
@@ -235,6 +301,8 @@ export default function App() {
             if (!pendingEffectPatchRef.current && !effectInFlightRef.current) {
               setEffState(msg.state)
             }
+          } else if (msg.type === 'ui_settings' && msg.settings) {
+            applyStudioSettings(msg.settings)
           } else if (msg.type === 'sync_status') {
             if (msg.scanning && msg.scan_progress) {
               applyProgress(msg.scan_progress)
@@ -289,7 +357,7 @@ export default function App() {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       ws?.close()
     }
-  }, [notify, refreshAll, triggerCoverageSpark])
+  }, [applyStudioSettings, notify, refreshAll, triggerCoverageSpark])
 
   const apiPost = useCallback(
     async (url: string, body?: unknown) => {
@@ -393,15 +461,139 @@ export default function App() {
         brightness: effState?.brightness ?? 0.75,
       })
       setEffState(res.state)
-      setColorMode('live')
+      void patchStudioSettings({ color_mode: 'live' })
     }
-  }, [apiPost, effState])
+  }, [apiPost, effState, patchStudioSettings])
 
   const handlePaintUnmapped = useCallback(async () => {
     const res = await apiPost('/api/map/paint-coverage')
-    setColorMode('coverage')
+    void patchStudioSettings({ color_mode: 'coverage' })
     notify('info', res.summary_text || 'Holding unmapped LEDs in RED (mapped LEDs OFF).')
-  }, [apiPost, notify])
+  }, [apiPost, notify, patchStudioSettings])
+
+  const handleLoadScene = useCallback(
+    async (name: string) => {
+      if (sceneBusy || scanning) return
+      setSceneBusy(true)
+      try {
+        await apiPost(`/api/projects/${encodeURIComponent(name)}/load`)
+        projectRevRef.current = -1
+        setSelectedLed(null)
+        setSelectedCamera(null)
+        playLevelSnap(sfxRef.current)
+        notify('info', `Loaded scene "${name}".`)
+        await refreshAll()
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [apiPost, notify, refreshAll, scanning, sceneBusy]
+  )
+
+  const handleCycleScene = useCallback(
+    async (delta: number) => {
+      if (scenes.length <= 1 || sceneBusy || scanning) return
+      const curIdx = scenes.findIndex((s) => s.name === project?.name)
+      const nextIdx = curIdx >= 0 ? (curIdx + delta + scenes.length) % scenes.length : 0
+      await handleLoadScene(scenes[nextIdx].name)
+    },
+    [handleLoadScene, project?.name, scanning, sceneBusy, scenes]
+  )
+
+  const handleCreateScene = useCallback(async () => {
+    const clean = newSceneName.trim()
+    if (!clean || sceneBusy || scanning) return
+    setSceneBusy(true)
+    try {
+      const res = await apiPost('/api/projects', { name: clean })
+      setNewSceneName('')
+      setScenesOpen(false)
+      projectRevRef.current = -1
+      setSelectedLed(null)
+      setSelectedCamera(null)
+      playLevelSnap(sfxRef.current)
+      notify('celebrate', `Created new scene "${res.active || clean}".`)
+      await refreshAll()
+    } finally {
+      setSceneBusy(false)
+    }
+  }, [apiPost, newSceneName, notify, refreshAll, scanning, sceneBusy])
+
+  const handleRenameScene = useCallback(
+    async (oldName: string) => {
+      if (sceneBusy || scanning) return
+      const next = window.prompt(`Rename scene "${oldName}" to:`, oldName)?.trim()
+      if (!next || next === oldName) return
+      setSceneBusy(true)
+      try {
+        await apiPost(`/api/projects/${encodeURIComponent(oldName)}/rename`, { new_name: next })
+        projectRevRef.current = -1
+        notify('info', `Renamed "${oldName}" → "${next}".`)
+        await refreshAll()
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [apiPost, notify, refreshAll, scanning, sceneBusy]
+  )
+
+  const handleDeleteScene = useCallback(
+    async (name: string) => {
+      if (sceneBusy || scanning || scenes.length <= 1) return
+      if (!window.confirm(`Delete scene "${name}" permanently?`)) return
+      setSceneBusy(true)
+      try {
+        const r = await fetch(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE' })
+        const d = await r.json().catch(() => ({}))
+        if (!r.ok) {
+          notify('error', d.detail || `Delete failed (${r.status})`)
+          return
+        }
+        projectRevRef.current = -1
+        notify('info', `Deleted scene "${name}".`)
+        await refreshAll()
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [notify, refreshAll, scanning, sceneBusy, scenes.length]
+  )
+
+  const openTrimModal = useCallback(async () => {
+    setTrimOpen(true)
+    setTrimLoading(true)
+    try {
+      const r = await fetch('/api/controllers/pin-trim-preview')
+      const data: PinTrimPreview = await r.json()
+      setTrimPreview(data)
+      const initEdits: Record<string, number[]> = {}
+      for (const c of data.controllers || []) {
+        if (c.reachable && c.can_trim && c.buses) {
+          initEdits[c.controller_id] = c.buses.map((b) => b.suggested_len)
+        }
+      }
+      setTrimEdits(initEdits)
+    } catch (e) {
+      notify('error', `Failed to analyze WLED pins: ${String(e)}`)
+    } finally {
+      setTrimLoading(false)
+    }
+  }, [notify])
+
+  const handleApplyPinTrim = useCallback(async () => {
+    if (trimApplying || Object.keys(trimEdits).length === 0) return
+    setTrimApplying(true)
+    try {
+      const res = await apiPost('/api/controllers/trim-pins', { targets: trimEdits })
+      playLevelSnap(sfxRef.current)
+      notify('celebrate', res.summary_text || 'Trimmed WLED pins & remapped 3D scene.')
+      setTrimOpen(false)
+      projectRevRef.current = -1
+      await refreshAll()
+    } finally {
+      setTrimApplying(false)
+    }
+  }, [apiPost, notify, refreshAll, trimApplying, trimEdits])
 
   // Hands-Free Walk-Around Refine Loop: move a phone around -> auto-scans every N seconds & paints heatmap
   useEffect(() => {
@@ -494,6 +686,14 @@ export default function App() {
         setQrOpen(false)
         return
       }
+      if (e.key === 'Escape' && scenesOpen) {
+        setScenesOpen(false)
+        return
+      }
+      if (e.key === 'Escape' && trimOpen) {
+        setTrimOpen(false)
+        return
+      }
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || cmdOpen) return
       if (e.key === ' ') {
@@ -517,7 +717,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, qrOpen, togglePlay])
+  }, [cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, qrOpen, scenesOpen, togglePlay, trimOpen])
 
   const loadInstallUrls = useCallback(async () => {
     setQrLoading(true)
@@ -728,7 +928,7 @@ export default function App() {
               <span className={`status-orb ${effState?.running ? 'live' : ''}`} />
               <span>LEDMAP 3D</span>
             </div>
-            <div className="brand-sub">{project?.name || 'default'} · {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}</div>
+            <div className="brand-sub">Spatial Studio</div>
           </div>
           {brandSparkKey > 0 && (
             <span key={brandSparkKey} className="spark-layer" aria-hidden="true">
@@ -742,6 +942,39 @@ export default function App() {
             </span>
           )}
         </button>
+
+        {/* SCENE PICKER (CYCLE + MODAL) */}
+        <div className="scene-switcher" title="Switch or manage saved 3D scenes">
+          <button
+            className="scene-cycle-btn"
+            disabled={scenes.length <= 1 || sceneBusy || scanning}
+            onClick={() => void handleCycleScene(-1)}
+            aria-label="Previous scene"
+          >
+            ◀
+          </button>
+          <button
+            className="scene-pill"
+            onClick={() => setScenesOpen(true)}
+          >
+            <span className="scene-pill-name">
+              <span>{project?.name || 'default'}</span>
+              <span style={{ opacity: 0.55, fontSize: 10 }}>▾</span>
+            </span>
+            <span className="scene-pill-meta">
+              {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
+              {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
+            </span>
+          </button>
+          <button
+            className="scene-cycle-btn"
+            disabled={scenes.length <= 1 || sceneBusy || scanning}
+            onClick={() => void handleCycleScene(1)}
+            aria-label="Next scene"
+          >
+            ▶
+          </button>
+        </div>
 
         <div className="bento-strip">
           <button className="kpi-chip" onClick={() => setDrawer(drawer === 'controllers' ? 'closed' : 'controllers')}>
@@ -907,7 +1140,7 @@ export default function App() {
                       onClick={async () => {
                         const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
                         setEffState(res.state)
-                        setColorMode('live')
+                        void patchStudioSettings({ color_mode: 'live' })
                       }}
                     >
                       <strong>{e.name}</strong>
@@ -1016,7 +1249,7 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={autoPausePip}
-                        onChange={(e) => setAutoPausePip(e.target.checked)}
+                        onChange={(e) => void patchStudioSettings({ auto_pause_pip: e.target.checked })}
                       />
                       <span>Pause camera PIP during FX (cleaner Wi-Fi)</span>
                     </label>
@@ -1045,13 +1278,13 @@ export default function App() {
                   <div className="section-label">3D Viewport & Alignment</div>
                   <div className="seg-group">
                     {(['live', 'coverage', 'controller'] as const).map((m) => (
-                      <button key={m} className={colorMode === m ? 'active' : ''} onClick={() => setColorMode(m)}>
+                      <button key={m} className={colorMode === m ? 'active' : ''} onClick={() => void patchStudioSettings({ color_mode: m })}>
                         {m}
                       </button>
                     ))}
                   </div>
                   <label className="check-row">
-                    <input type="checkbox" checked={showCameras} onChange={(e) => setShowCameras(e.target.checked)} />
+                    <input type="checkbox" checked={showCameras} onChange={(e) => void patchStudioSettings({ show_cameras: e.target.checked })} />
                     <span>Show Solved Camera Frustums</span>
                   </label>
                   <label className="slider-row">
@@ -1114,7 +1347,7 @@ export default function App() {
                   <div className="section-label">Ternary ECC Optical Scanner</div>
                   <label className="field-col">
                     <span>Targeting Strategy</span>
-                    <select value={scanMode} onChange={(e) => setScanMode(e.target.value as typeof scanMode)}>
+                    <select value={scanMode} onChange={(e) => void patchStudioSettings({ scan_mode: e.target.value as typeof scanMode })}>
                       <option value="ternary_ecc">DC-Balanced Ternary ECC (~2s, Round 1)</option>
                       <option value="delta_ternary">Delta Scan (15% Anchors + Unmapped LEDs)</option>
                       <option value="sequential">Sequential 1-by-1 (Diagnostic)</option>
@@ -1123,12 +1356,12 @@ export default function App() {
                   <label className="slider-row">
                     <span>LED Brightness</span>
                     <strong>{brightness}/255</strong>
-                    <input type="range" min={40} max={255} value={brightness} onChange={(e) => setBrightness(parseInt(e.target.value, 10))} />
+                    <input type="range" min={40} max={255} value={brightness} onChange={(e) => void patchStudioSettings({ scan_brightness: parseInt(e.target.value, 10) })} />
                   </label>
                   <label className="slider-row">
                     <span>Rolling-Shutter Settle</span>
                     <strong>{settleMs} ms</strong>
-                    <input type="range" min={60} max={300} step={10} value={settleMs} onChange={(e) => setSettleMs(parseInt(e.target.value, 10))} />
+                    <input type="range" min={60} max={300} step={10} value={settleMs} onChange={(e) => void patchStudioSettings({ scan_settle_ms: parseInt(e.target.value, 10) })} />
                   </label>
                   <button className="primary full-btn" disabled={scanning} onClick={handleStartScan}>
                     {scanning ? 'Scanning Fleet...' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
@@ -1157,7 +1390,7 @@ export default function App() {
                   <label className="slider-row">
                     <span>Walk-Around Pause</span>
                     <strong>{walkIntervalSec}s</strong>
-                    <input type="range" min={5} max={20} value={walkIntervalSec} onChange={(e) => setWalkIntervalSec(parseInt(e.target.value, 10))} />
+                    <input type="range" min={5} max={20} value={walkIntervalSec} onChange={(e) => void patchStudioSettings({ walk_interval_sec: parseInt(e.target.value, 10) })} />
                   </label>
                 </div>
 
@@ -1302,6 +1535,9 @@ export default function App() {
                   <button className="mini-btn" onClick={() => apiPost('/api/controllers/refresh').then(refreshAll).then(loadWledDiagnostics)}>Refresh</button>
                   <button className="mini-btn" disabled={diagLoading} onClick={loadWledDiagnostics}>
                     {diagLoading ? 'Checking...' : 'Check Speed'}
+                  </button>
+                  <button className="mini-btn" disabled={scanning || !map3d} onClick={openTrimModal} title="Detect oversized WLED pin lengths from your 3D map and trim ghost LEDs">
+                    Trim Pins
                   </button>
                   <button className="mini-btn" onClick={() => apiPost('/api/controllers/select-all', { selected: true }).then(refreshAll)}>Select All</button>
                   <button className="mini-btn" onClick={() => apiPost('/api/controllers/select-all', { selected: false }).then(refreshAll)}>Clear</button>
@@ -1469,7 +1705,7 @@ export default function App() {
           <span>Lock Cams</span>
           <kbd>L</kbd>
         </button>
-        <button className={`dock-btn ${showPip ? 'active' : ''}`} onClick={() => setShowPip((v) => !v)}>
+        <button className={`dock-btn ${showPip ? 'active' : ''}`} onClick={() => void patchStudioSettings({ show_pip: !showPip })}>
           <span>PIP ({enabledCams.length})</span>
         </button>
         <button className="dock-btn" onClick={openQrModal}>
@@ -1479,6 +1715,165 @@ export default function App() {
           <span>Inspector</span>
         </button>
       </div>
+
+      {/* SCENE PICKER / MANAGER MODAL */}
+      {scenesOpen && (
+        <div className="cmd-backdrop" onClick={() => setScenesOpen(false)}>
+          <div className="scene-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="qr-head">
+              <div>
+                <strong>Scenes ({scenes.length})</strong>
+                <div className="muted tiny">Switch between saved 3D installations or start a fresh scene for a new venue. Syncs live across all open browsers.</div>
+              </div>
+              <button className="icon-btn" onClick={() => setScenesOpen(false)} aria-label="Close">✕</button>
+            </div>
+            <div className="inline-add">
+              <input
+                placeholder="New scene name (e.g. festival-tent-2026)"
+                value={newSceneName}
+                onChange={(e) => setNewSceneName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleCreateScene()
+                }}
+              />
+              <button
+                className="mini-btn primary"
+                disabled={!newSceneName.trim() || sceneBusy || scanning}
+                onClick={() => void handleCreateScene()}
+              >
+                + New Scene
+              </button>
+            </div>
+            <div className="scene-list">
+              {scenes.map((sc) => {
+                const isActive = sc.name === project?.name
+                const mappedTot = sc.measured_count + (sc.interpolated_count || 0)
+                return (
+                  <div key={sc.name} className={`scene-row ${isActive ? 'active' : ''}`}>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <strong>{sc.name}</strong>
+                        {isActive && <span className="tag measured">Active</span>}
+                      </div>
+                      <div className="muted tiny">
+                        {sc.rounds} round{sc.rounds === 1 ? '' : 's'} · {mappedTot}/{sc.total_leds} LEDs
+                        {sc.median_reproj_px ? ` · ${sc.median_reproj_px}px err` : ''}
+                      </div>
+                    </div>
+                    <div className="inline-btns">
+                      {!isActive && (
+                        <button
+                          className="mini-btn primary"
+                          disabled={sceneBusy || scanning}
+                          onClick={() => {
+                            void handleLoadScene(sc.name)
+                            setScenesOpen(false)
+                          }}
+                        >
+                          Load
+                        </button>
+                      )}
+                      <button
+                        className="mini-btn"
+                        disabled={sceneBusy || scanning}
+                        onClick={() => void handleRenameScene(sc.name)}
+                      >
+                        Rename
+                      </button>
+                      {scenes.length > 1 && (
+                        <button
+                          className="mini-btn danger"
+                          disabled={sceneBusy || scanning}
+                          onClick={() => void handleDeleteScene(sc.name)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WLED PIN-TRIM PREVIEW MODAL */}
+      {trimOpen && (
+        <div className="cmd-backdrop" onClick={() => setTrimOpen(false)}>
+          <div className="scene-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="qr-head">
+              <div>
+                <strong>Trim Ghost LEDs on WLED Pins</strong>
+                <div className="muted tiny">Backs up <code>project.json</code>, resizes oversized WLED pins to exact physical length, and remaps all rounds losslessly.</div>
+              </div>
+              <button className="icon-btn" onClick={() => setTrimOpen(false)} aria-label="Close">✕</button>
+            </div>
+            {trimLoading ? (
+              <div className="muted">Analyzing live WLED pin configs against 3D map...</div>
+            ) : !trimPreview || Object.keys(trimEdits).length === 0 ? (
+              <div className="empty-state">
+                <strong>All WLED pins already look tight!</strong>
+                <span>No oversized ghost LED tails were detected on your active controllers.</span>
+              </div>
+            ) : (
+              <>
+                <div className="muted tiny">
+                  Detected <strong>{trimPreview.total_ghost_leds}</strong> ghost LEDs · UDP packets/frame: <strong>{trimPreview.current_total_pkts} → {trimPreview.suggested_total_pkts}</strong>
+                </div>
+                <div className="scene-list">
+                  {trimPreview.controllers
+                    .filter((c) => c.reachable && c.can_trim && c.buses)
+                    .map((c) => {
+                      const vals = trimEdits[c.controller_id] || c.buses!.map((b) => b.suggested_len)
+                      return (
+                        <div key={c.controller_id} className="wled-card">
+                          <div className="wled-card-top">
+                            <div>
+                              <strong>{c.name}</strong>
+                              <div className="muted tiny">{c.ip} · {c.current_total} → {vals.reduce((a, b) => a + b, 0)} LEDs · wire max {c.current_hw_max_fps} → {c.suggested_hw_max_fps} FPS</div>
+                            </div>
+                          </div>
+                          {c.buses!.map((b, bi) => (
+                            <div key={b.bus_index} className="trim-bus-row">
+                              <span>
+                                Bus {b.bus_index} (GPIO {Array.isArray(b.pin) ? b.pin.join(',') : b.pin}) · cur {b.current_len}, last mapped #{b.last_dense_rel}
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={b.current_len}
+                                value={vals[bi] ?? b.suggested_len}
+                                onChange={(e) => {
+                                  const v = Math.max(1, Math.min(b.current_len, parseInt(e.target.value, 10) || 1))
+                                  setTrimEdits((prev) => {
+                                    const arr = [...(prev[c.controller_id] || vals)]
+                                    arr[bi] = v
+                                    return { ...prev, [c.controller_id]: arr }
+                                  })
+                                }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    })}
+                </div>
+                <div className="inline-btns" style={{ justifyContent: 'flex-end' }}>
+                  <button className="mini-btn" onClick={() => setTrimOpen(false)}>Cancel</button>
+                  <button
+                    className="mini-btn primary"
+                    disabled={trimApplying}
+                    onClick={() => void handleApplyPinTrim()}
+                  >
+                    {trimApplying ? 'Trimming & Remapping...' : 'Apply & Remap Scene'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* PHONE APK INSTALL QR MODAL */}
       {qrOpen && (

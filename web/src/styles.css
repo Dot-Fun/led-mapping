@@ -1210,6 +1210,117 @@ button:disabled {
   color: var(--df-gold);
   border: 1px solid rgba(233, 207, 119, 0.35);
 }
+
+/* ── Top HUD Scene Picker & Modals ───────────────────────── */
+.scene-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(255, 251, 237, 0.04);
+  border: 1px solid var(--df-border);
+  border-radius: 10px;
+  padding: 2px;
+}
+.scene-cycle-btn {
+  background: transparent;
+  border: none;
+  color: var(--df-muted);
+  font-size: 11px;
+  line-height: 1;
+  padding: 6px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.scene-cycle-btn:hover:not(:disabled) {
+  background: rgba(255, 251, 237, 0.08);
+  color: var(--df-cream);
+}
+.scene-cycle-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.scene-pill {
+  background: transparent;
+  border: none;
+  color: var(--df-cream);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 3px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  min-width: 110px;
+  text-align: left;
+  transition: background 0.15s;
+}
+.scene-pill:hover {
+  background: rgba(255, 251, 237, 0.07);
+}
+.scene-pill-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--df-cream);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.scene-pill-meta {
+  font-size: 10px;
+  color: var(--df-muted);
+}
+.scene-modal {
+  width: min(640px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  border-radius: 17px;
+  background: var(--df-surface-solid);
+  border: 1px solid var(--df-border-brand);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.8);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: hudRise 0.2s var(--ease-out) both;
+}
+.scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.scene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--df-surface-inset);
+  border: 1px solid var(--df-border);
+}
+.scene-row.active {
+  border-color: var(--df-border-brand);
+  box-shadow: 0 0 0 1px rgba(255, 60, 0, 0.2) inset;
+}
+.trim-bus-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-top: 1px solid rgba(255, 251, 237, 0.06);
+  font-size: 12px;
+}
+.trim-bus-row input[type='number'] {
+  width: 78px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--df-border);
+  background: rgba(13, 11, 10, 0.85);
+  color: var(--df-cream);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
 .bridge-check {
   display: flex;
   align-items: center;

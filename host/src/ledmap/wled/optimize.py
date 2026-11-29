@@ -322,10 +322,13 @@ def analyze_controller_pin_lengths(
     ins = hw_led.get("ins") or []
 
     mapped_rel_all: set[int] = set()
+    measured_rel_all: set[int] = set()
     if project.map_3d:
         for l in project.map_3d.leds:
             if l.controller_id == ctrl.id and l.source in ("measured", "interpolated"):
                 mapped_rel_all.add(int(l.led_index))
+                if l.source == "measured":
+                    measured_rel_all.add(int(l.led_index))
 
     buses_report: list[dict[str, Any]] = []
     cur_total = 0
@@ -352,16 +355,41 @@ def analyze_controller_pin_lengths(
             continue
 
         rels = sorted(idx - start for idx in mapped_rel_all if start <= idx < start + length)
+        meas_rels = sorted(idx - start for idx in measured_rel_all if start <= idx < start + length)
+        meas_set = set(meas_rels)
         rel_set = set(rels)
 
-        # Walk forward tracking the last contiguous dense LED block (>=10 mapped in 20-LED window,
-        # OR >=6 mapped in the final 10 LEDs for short strips). Stops before isolated tail false positives!
+        # Group measured LEDs into contiguous physical segments (splitting across gaps >= 35 LEDs).
+        # Keep only real physical segments (>= 15 measured LEDs, or >= 5 if starting near index 0),
+        # so tiny far-tail 2-view noise/interpolated clusters can never inflate auto-detected pin length!
         dense_end = -1
-        for i in range(length):
-            w_lo = max(0, i - 19)
-            cnt = sum(1 for k in range(w_lo, i + 1) if k in rel_set)
-            if cnt >= min(10, max(3, (i - w_lo + 1) // 2)) and i in rel_set:
-                dense_end = i
+        if meas_rels:
+            seg_start = meas_rels[0]
+            seg_prev = meas_rels[0]
+            seg_cnt = 1
+            segments: list[tuple[int, int, int]] = []
+            for r in meas_rels[1:]:
+                if (r - seg_prev) >= 35:
+                    segments.append((seg_start, seg_prev, seg_cnt))
+                    seg_start = r
+                    seg_cnt = 1
+                else:
+                    seg_cnt += 1
+                seg_prev = r
+            segments.append((seg_start, seg_prev, seg_cnt))
+
+            for s_lo, s_hi, s_cnt in segments:
+                # Verify real local density inside this segment (reject sparse noise streaks spanning 100s of LEDs)
+                if s_cnt >= 15 or (s_lo <= 15 and s_cnt >= 5):
+                    # Walk backward from s_hi to find the last LED inside a dense 20-LED window (>= 6 measured)
+                    for r in range(s_hi, s_lo - 1, -1):
+                        if r not in meas_set:
+                            continue
+                        w_lo = max(s_lo, r - 19)
+                        w_cnt = sum(1 for k in range(w_lo, r + 1) if k in meas_set)
+                        if w_cnt >= min(6, max(3, (r - w_lo + 1) // 3)):
+                            dense_end = max(dense_end, r)
+                            break
 
         # Extend up to +4 LEDs if tightly contiguous mapped pixels immediately follow dense_end
         if dense_end >= 0:
@@ -371,7 +399,7 @@ def analyze_controller_pin_lengths(
                 else:
                     break
 
-        if dense_end >= 0 and len(rels) >= 15:
+        if dense_end >= 0 and len(meas_rels) >= 10:
             suggested = _round_up_strand_length(dense_end, length)
             # Only recommend trimming if we save at least 20 ghost LEDs on this bus
             if (length - suggested) < 20:

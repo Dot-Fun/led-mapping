@@ -155,6 +155,27 @@ class Map3DResult(BaseModel):
     rotation_euler_deg: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
 
 
+class SceneEffectSettings(BaseModel):
+    effect_id: str = "sweep_plane"
+    fps: float = 60.0
+    brightness: float = 0.75
+    params: dict[str, Any] = Field(default_factory=dict)
+    sync_fps: bool = True
+    sync_latch: bool = True
+
+
+class StudioSettings(BaseModel):
+    active_project: str = "default"
+    color_mode: Literal["live", "coverage", "controller"] = "live"
+    show_cameras: bool = True
+    show_pip: bool = True
+    auto_pause_pip: bool = True
+    scan_mode: Literal["ternary_ecc", "delta_ternary", "sequential"] = "ternary_ecc"
+    scan_brightness: int = 140
+    scan_settle_ms: int = 110
+    walk_interval_sec: int = 8
+
+
 class ProjectData(BaseModel):
     name: str
     created_at: float
@@ -162,3 +183,4 @@ class ProjectData(BaseModel):
     led_table: list[LEDDescriptor] = Field(default_factory=list)
     rounds: list[ScanRound] = Field(default_factory=list)
     map_3d: Map3DResult | None = None
+    effect_settings: SceneEffectSettings | None = None

@@ -29,7 +29,7 @@ from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
 from ledmap.mapping.reconstruct import solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
-from ledmap.models import LEDDescriptor, ProjectData, WLEDController
+from ledmap.models import LEDDescriptor, ProjectData, SceneEffectSettings, StudioSettings, WLEDController
 from ledmap.storage import ProjectStore
 from ledmap.wled.ddp import DDPStreamer
 from ledmap.wled.discovery import WLEDRegistry
@@ -57,7 +57,9 @@ class AppState:
         self.ddp = DDPStreamer()
         self.fleet = CameraFleetManager(profiles_path=PROJECTS_DIR / "camera_profiles.json")
         self.engine = EffectEngine(self.ddp, custom_dir=CUSTOM_EFFECTS_DIR)
-        self.project: ProjectData = self.store.get_or_create_default()
+        self.studio_settings: StudioSettings = self.store.load_studio_settings()
+        self.project: ProjectData = self.store.load_last_active_or_default(self.studio_settings)
+        self.studio_settings.active_project = self.project.name
         self.ws_clients: set[WebSocket] = set()
         self.scan_lock = asyncio.Lock()
         self.scanning = False
@@ -79,6 +81,56 @@ class AppState:
         self.https_sidecar: HttpsSidecar | None = None
         self._paint_hold_task: asyncio.Task | None = None
         self.paint_holding: bool = False
+        self._effect_save_task: asyncio.Task[None] | None = None
+        self.restore_project_effect_settings()
+
+    def restore_project_effect_settings(self) -> None:
+        es = self.project.effect_settings
+        if es is None:
+            return
+        with self.engine._lock:
+            self.engine.effect_id = es.effect_id
+            self.engine.fps = max(5.0, min(120.0, float(es.fps)))
+            self.engine.brightness = max(0.05, min(1.0, float(es.brightness)))
+            if es.params:
+                self.engine.params = dict(es.params)
+            self.engine.sync_fps = bool(es.sync_fps)
+            self.engine.sync_latch = bool(es.sync_latch)
+
+    def capture_project_effect_settings(self) -> SceneEffectSettings:
+        st = self.engine.state_dict()
+        es = SceneEffectSettings(
+            effect_id=str(st["effect_id"]),
+            fps=float(st["fps"]),
+            brightness=float(st["brightness"]),
+            params=dict(st["params"]),
+            sync_fps=bool(st["sync_fps"]),
+            sync_latch=bool(st["sync_latch"]),
+        )
+        self.project.effect_settings = es
+        return es
+
+    def schedule_save_effect_settings(self, delay_s: float = 0.4) -> None:
+        self.capture_project_effect_settings()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.store.save(self.project)
+            return
+        if self._effect_save_task is not None and not self._effect_save_task.done():
+            self._effect_save_task.cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(delay_s)
+                self.capture_project_effect_settings()
+                self.store.save(self.project)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._effect_save_task = loop.create_task(_delayed())
 
     def bump_project_rev(self) -> None:
         self.project_rev += 1
@@ -175,6 +227,9 @@ class AppState:
 
     async def broadcast_effect_state(self) -> None:
         await self.broadcast({"type": "effect_state", "state": self.engine.state_dict()})
+
+    async def broadcast_ui_settings(self) -> None:
+        await self.broadcast({"type": "ui_settings", "settings": self.studio_settings.model_dump()})
 
     async def emit_scan_progress(self, msg: dict[str, Any]) -> None:
         step = int(msg.get("step", 0))
@@ -348,6 +403,13 @@ async def lifespan(_app: FastAPI):
     state.sync_engine_scene()
     yield
     await state.stop_paint_hold()
+    if state._effect_save_task is not None and not state._effect_save_task.done():
+        state._effect_save_task.cancel()
+        try:
+            state.capture_project_effect_settings()
+            state.store.save(state.project)
+        except Exception:
+            pass
     if state.https_sidecar:
         await state.https_sidecar.stop()
     await state.engine.stop(blackout=False)
@@ -395,6 +457,21 @@ class AddCameraRequest(BaseModel):
 
 class ProjectCreateRequest(BaseModel):
     name: str
+
+
+class ProjectRenameRequest(BaseModel):
+    new_name: str
+
+
+class StudioSettingsPatch(BaseModel):
+    color_mode: str | None = None
+    show_cameras: bool | None = None
+    show_pip: bool | None = None
+    auto_pause_pip: bool | None = None
+    scan_mode: str | None = None
+    scan_brightness: int | None = None
+    scan_settle_ms: int | None = None
+    walk_interval_sec: int | None = None
 
 
 class ScanStartRequest(BaseModel):
@@ -1033,6 +1110,34 @@ async def calibrate_camera(camera_id: str, req: CalibrateRequest):
             raise HTTPException(status_code=500, detail=str(e))
 
 
+# ── Shared Studio UI Settings (Persisted + Live-Synced Across All Open UIs) ─
+
+@app.get("/api/settings")
+async def get_studio_settings():
+    return {"settings": state.studio_settings.model_dump()}
+
+
+@app.post("/api/settings")
+async def update_studio_settings(req: StudioSettingsPatch):
+    data = state.studio_settings.model_dump()
+    patch = req.model_dump(exclude_none=True)
+    if "color_mode" in patch and patch["color_mode"] not in ("live", "coverage", "controller"):
+        raise HTTPException(status_code=400, detail="Invalid color_mode")
+    if "scan_mode" in patch and patch["scan_mode"] not in ("ternary_ecc", "delta_ternary", "sequential"):
+        raise HTTPException(status_code=400, detail="Invalid scan_mode")
+    if "scan_brightness" in patch:
+        patch["scan_brightness"] = max(40, min(255, int(patch["scan_brightness"])))
+    if "scan_settle_ms" in patch:
+        patch["scan_settle_ms"] = max(50, min(500, int(patch["scan_settle_ms"])))
+    if "walk_interval_sec" in patch:
+        patch["walk_interval_sec"] = max(5, min(20, int(patch["walk_interval_sec"])))
+    data.update(patch)
+    state.studio_settings = StudioSettings(**data)
+    state.store.save_studio_settings(state.studio_settings)
+    await state.broadcast_ui_settings()
+    return {"settings": state.studio_settings.model_dump()}
+
+
 # ── Projects, Multi-Round Scans & 3D Solver ─────────────────────────────────
 
 @app.get("/api/projects")
@@ -1042,29 +1147,101 @@ async def list_projects():
 
 @app.post("/api/projects")
 async def create_project(req: ProjectCreateRequest):
-    proj = ProjectData(name=req.name.strip() or "project", created_at=time.time())
+    state.require_not_busy()
+    await state.stop_paint_hold()
+    await state.engine.stop(blackout=False)
+    clean_name = req.name.strip() or f"scene-{int(time.time())}"
+    proj = ProjectData(name=clean_name, created_at=time.time())
     state.store.save(proj)
     state.project = proj
+    # Fresh scene starts with all discovered online WLEDs selected and bridge flags cleared
+    for ctrl in state.wled.controllers.values():
+        ctrl.selected = bool(ctrl.online)
+        ctrl.bridge_only = False
+    state.studio_settings.active_project = proj.name
+    state.store.save_studio_settings(state.studio_settings)
     state.sync_engine_scene()
     await state.notify_state_changed("project")
-    return {"project": proj.model_dump()}
+    await state.broadcast_ui_settings()
+    await state.broadcast_effect_state()
+    return {"project": proj.model_dump(), "active": proj.name}
 
 
 @app.post("/api/projects/{name}/load")
 async def load_project(name: str):
+    state.require_not_busy()
     proj = state.store.load(name)
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
+    await state.stop_paint_hold()
+    await state.engine.stop(blackout=False)
     state.project = proj
     if proj.controllers:
         proj_by_id = {c.id: c for c in proj.controllers}
         for cid, ctrl in state.wled.controllers.items():
             ctrl.selected = cid in proj_by_id
-            if cid in proj_by_id:
-                ctrl.bridge_only = proj_by_id[cid].bridge_only
+            ctrl.bridge_only = proj_by_id[cid].bridge_only if cid in proj_by_id else False
+    else:
+        for ctrl in state.wled.controllers.values():
+            ctrl.selected = bool(ctrl.online)
+            ctrl.bridge_only = False
+    state.restore_project_effect_settings()
+    state.studio_settings.active_project = proj.name
+    state.store.save_studio_settings(state.studio_settings)
     state.sync_engine_scene()
     await state.notify_state_changed("project")
-    return {"project": proj.model_dump()}
+    await state.broadcast_ui_settings()
+    await state.broadcast_effect_state()
+    return {"project": proj.model_dump(), "active": proj.name}
+
+
+@app.post("/api/projects/{name}/rename")
+async def rename_project(name: str, req: ProjectRenameRequest):
+    state.require_not_busy()
+    new_name = req.new_name.strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="New scene name cannot be empty")
+    try:
+        renamed = state.store.rename_project(name, new_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not renamed:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if state.project.name == name:
+        state.project = renamed
+        state.studio_settings.active_project = renamed.name
+        state.store.save_studio_settings(state.studio_settings)
+        state.bump_project_rev()
+    await state.notify_state_changed("project")
+    await state.broadcast_ui_settings()
+    return {"project": renamed.model_dump(), "active": state.project.name}
+
+
+@app.delete("/api/projects/{name}")
+async def delete_project(name: str):
+    state.require_not_busy()
+    existing = state.store.list_projects()
+    if len(existing) <= 1:
+        raise HTTPException(status_code=400, detail="Cannot delete the only remaining scene")
+    was_active = state.project.name == name
+    if was_active:
+        await state.stop_paint_hold()
+        await state.engine.stop(blackout=False)
+    ok = state.store.delete_project(name)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if was_active:
+        remaining = state.store.list_projects()
+        next_name = str(remaining[0]["name"]) if remaining else "default"
+        state.project = state.store.load(next_name) or state.store.get_or_create_default()
+        state.restore_project_effect_settings()
+        state.studio_settings.active_project = state.project.name
+        state.store.save_studio_settings(state.studio_settings)
+        state.sync_engine_scene()
+    await state.notify_state_changed("project")
+    await state.broadcast_ui_settings()
+    await state.broadcast_effect_state()
+    return {"ok": True, "active": state.project.name}
 
 
 @app.get("/api/project")
@@ -1268,6 +1445,7 @@ async def toggle_effect():
     await state.stop_paint_hold()
     if state.engine.running:
         await state.engine.stop(blackout=False)
+        state.schedule_save_effect_settings()
         await state.broadcast_effect_state()
         return {"running": False, "summary_text": "3D DDP stopped"}
     state.sync_engine_scene()
@@ -1275,6 +1453,7 @@ async def toggle_effect():
         on_frame_bytes=state.broadcast_bytes,
         has_ws_clients=lambda: bool(state.ws_clients),
     )
+    state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     st = state.engine.state_dict()
     return {"running": True, "summary_text": f"Playing {state.engine.effect_id} @ {int(st['effective_fps'])} FPS"}
@@ -1567,6 +1746,7 @@ async def start_effect(req: EffectStartRequest):
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
     )
+    state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
@@ -1581,6 +1761,7 @@ async def update_effect(req: EffectStartRequest):
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
     )
+    state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
@@ -1589,6 +1770,7 @@ async def update_effect(req: EffectStartRequest):
 async def stop_effect(blackout: bool = False):
     await state.stop_paint_hold()
     await state.engine.stop(blackout=blackout)
+    state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
@@ -1597,6 +1779,18 @@ async def stop_effect(blackout: bool = False):
 
 def _discover_host_urls(port: int = 8780) -> list[dict[str, str]]:
     ips: list[str] = []
+    route_ip: str | None = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 80))
+            cand = s.getsockname()[0]
+            if cand and not cand.startswith(("127.", "169.254.", "100.")):
+                route_ip = cand
+        finally:
+            s.close()
+    except Exception:
+        pass
     try:
         out = subprocess.check_output(["ifconfig"], text=True, timeout=2)
         for line in out.splitlines():
@@ -1607,17 +1801,25 @@ def _discover_host_urls(port: int = 8780) -> list[dict[str, str]]:
                     ips.append(ip)
     except Exception:
         pass
+    if not ips and route_ip:
+        ips.append(route_ip)
     if not ips:
         try:
             ips.append(socket.gethostbyname(socket.gethostname()))
         except Exception:
             ips.append("127.0.0.1")
 
+    def _is_rfc1918(ip: str) -> bool:
+        if ip.startswith(("192.168.", "10.")):
+            return True
+        if ip.startswith("172."):
+            parts = ip.split(".")
+            return len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31
+        return False
+
     urls: list[dict[str, str]] = []
-    # Prioritize primary LAN Wi-Fi (192.168.0.x / 192.168.x / 10.x) and Tailnet (100.64..127.x)
-    lan_ip = next((ip for ip in ips if ip.startswith("192.168.0.")), None) or next(
-        (ip for ip in ips if ip.startswith("192.168.") or ip.startswith("10.")), None
-    )
+    # Prefer OS default-route LAN IP, then any RFC1918 private LAN IP, plus Tailnet (100.64..127.x)
+    lan_ip = route_ip or next((ip for ip in ips if _is_rfc1918(ip)), None)
     ts_ip = next((ip for ip in ips if ip.startswith("100.")), None)
     if lan_ip:
         urls.append({"label": "iPhone / Any Phone — Instant Web Cam (HTTPS)", "ip": lan_ip, "url": f"https://{lan_ip}:{state.https_port}/cam"})
@@ -1872,7 +2074,7 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     state.ws_clients.add(ws)
     try:
-        # Immediately hydrate new or reconnecting tabs with live scan state
+        # Immediately hydrate new or reconnecting tabs with live scan, effect, and shared UI settings
         await ws.send_text(
             json.dumps(
                 {
@@ -1881,6 +2083,12 @@ async def websocket_endpoint(ws: WebSocket):
                     "scan_progress": state.scan_progress,
                 }
             )
+        )
+        await ws.send_text(
+            json.dumps({"type": "effect_state", "state": state.engine.state_dict()})
+        )
+        await ws.send_text(
+            json.dumps({"type": "ui_settings", "settings": state.studio_settings.model_dump()})
         )
         while True:
             await ws.receive_text()

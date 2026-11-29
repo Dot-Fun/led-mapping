@@ -141,6 +141,68 @@ export interface EffectMeta {
   defaults: Record<string, unknown>
 }
 
+export interface ProjectSummary {
+  name: string
+  dir_name?: string
+  rounds: number
+  total_leds: number
+  measured_count: number
+  interpolated_count?: number
+  median_reproj_px?: number
+  created_at: number
+}
+
+export interface StudioSettings {
+  active_project: string
+  color_mode: 'live' | 'coverage' | 'controller'
+  show_cameras: boolean
+  show_pip: boolean
+  auto_pause_pip: boolean
+  scan_mode: 'ternary_ecc' | 'delta_ternary' | 'sequential'
+  scan_brightness: number
+  scan_settle_ms: number
+  walk_interval_sec: number
+}
+
+export interface PinTrimBusReport {
+  bus_index: number
+  pin: number[] | number | null
+  start: number
+  current_len: number
+  mapped_count: number
+  last_dense_rel: number
+  suggested_len: number
+  savings: number
+  current_wire_fps?: number
+  suggested_wire_fps?: number
+}
+
+export interface PinTrimControllerReport {
+  controller_id: string
+  name: string
+  ip: string
+  arch?: string
+  version?: string
+  reachable: boolean
+  can_trim: boolean
+  current_total?: number
+  suggested_total?: number
+  ghost_leds?: number
+  current_pkts?: number
+  suggested_pkts?: number
+  current_hw_max_fps?: number
+  suggested_hw_max_fps?: number
+  buses?: PinTrimBusReport[]
+  error?: string
+}
+
+export interface PinTrimPreview {
+  controllers: PinTrimControllerReport[]
+  total_ghost_leds: number
+  current_total_pkts: number
+  suggested_total_pkts: number
+}
+
 export interface EffectState {
   running: boolean
   effect_id: string
