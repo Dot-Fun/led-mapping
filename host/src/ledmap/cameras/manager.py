@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -12,6 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import cv2
 import httpx
@@ -19,6 +22,90 @@ import numpy as np
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from ledmap.models import CameraIntrinsics, CameraNode
+
+_FQDN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    re.ASCII,
+)
+_LOOPBACK_BIND_HOSTS = frozenset({"", "127.0.0.1", "::1", "localhost"})
+
+
+def configured_public_origin() -> str | None:
+    """Return the validated HTTPS public origin from `LEDMAP_PUBLIC_ORIGIN`, or None."""
+    raw = os.environ.get("LEDMAP_PUBLIC_ORIGIN", "").strip()
+    if not raw or not raw.isascii() or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc.endswith(":")
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not (1 <= port <= 65535))
+    ):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if len(host) > 253 or not _FQDN_RE.fullmatch(host):
+            return None
+        host_fmt = host
+    else:
+        if addr.is_loopback or addr.is_unspecified:
+            return None
+        host_fmt = f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    return f"https://{host_fmt}" if port in (None, 443) else f"https://{host_fmt}:{port}"
+
+
+def _detect_lan_ipv4() -> str:
+    """Detect best local LAN IPv4 cross-platform (UDP route probe -> ip / ifconfig / hostname)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 80))
+            route_ip = s.getsockname()[0]
+            if route_ip and not route_ip.startswith(("127.", "169.254.", "100.")):
+                return route_ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    raw_ips: list[str] = []
+    try:
+        raw_ips.extend(str(i[4][0]) for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except Exception:
+        pass
+    for cmd_name, args in (("ip", ["-4", "-o", "addr", "show"]), ("ifconfig", [])):
+        binary = shutil.which(cmd_name)
+        if not binary:
+            continue
+        try:
+            for ln in subprocess.check_output([binary, *args], text=True, timeout=2.0).splitlines():
+                parts = ln.split()
+                if "inet" in parts and parts.index("inet") + 1 < len(parts):
+                    raw_ips.append(parts[parts.index("inet") + 1])
+        except Exception:
+            pass
+    ips: list[str] = []
+    for candidate in raw_ips:
+        try:
+            addr = ipaddress.IPv4Address(candidate.removeprefix("addr:").split("/", 1)[0])
+        except ValueError:
+            continue
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified) and str(addr) not in ips:
+            ips.append(str(addr))
+    return next((i for i in ips if ipaddress.IPv4Address(i).is_private), None) or (ips[0] if ips else "127.0.0.1")
 
 
 class _AndroidCamListener(ServiceListener):
@@ -97,7 +184,11 @@ class CameraFleetManager:
         self._next_adb_port = 18088
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_task: asyncio.Task[None] | None = None
-        self._studio_host_url: str = self._detect_studio_host_url()
+        try:
+            self._studio_port = int(os.environ.get("LEDMAP_PORT", "8780") or "8780")
+        except ValueError:
+            self._studio_port = 8780
+        self._studio_host_url: str = self._detect_studio_host_url(port=self._studio_port)
         self._client = httpx.AsyncClient(
             timeout=8.0,
             headers={"X-Studio-Host": self._studio_host_url},
@@ -107,37 +198,28 @@ class CameraFleetManager:
 
     @staticmethod
     def _detect_studio_host_url(port: int = 8780) -> str:
-        # Prefer the OS default-route LAN interface IP (works on any 192.168.x / 10.x / 172.16-31.x venue)
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                s.connect(("1.1.1.1", 80))
-                route_ip = s.getsockname()[0]
-                if route_ip and not route_ip.startswith(("127.", "169.254.", "100.")):
-                    return f"http://{route_ip}:{port}"
-            finally:
-                s.close()
-        except Exception:
-            pass
-        try:
-            out = subprocess.check_output(["ifconfig"], text=True, timeout=2)
-            ips = [
-                ln.strip().split()[1]
-                for ln in out.splitlines()
-                if ln.strip().startswith("inet ")
-                and not ln.strip().split()[1].startswith(("127.", "169.254."))
-            ]
-            def _is_rfc1918(ip: str) -> bool:
-                if ip.startswith(("192.168.", "10.")):
-                    return True
-                if ip.startswith("172."):
-                    parts = ip.split(".")
-                    return len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31
-                return False
-            lan = next((i for i in ips if _is_rfc1918(i)), None) or (ips[0] if ips else "127.0.0.1")
-            return f"http://{lan}:{port}"
-        except Exception:
+        # 1. Prefer validated deployment-configured HTTPS public origin (e.g. Tailscale Serve).
+        public_origin = configured_public_origin()
+        if public_origin:
+            return public_origin
+
+        # 2. Only advertise a LAN HTTP origin when explicitly bound to a non-loopback host.
+        bind_host = os.environ.get("LEDMAP_BIND_HOST", "").strip()
+        if bind_host.lower() in _LOOPBACK_BIND_HOSTS:
             return f"http://127.0.0.1:{port}"
+
+        try:
+            addr = ipaddress.ip_address(bind_host)
+        except ValueError:
+            addr = None
+
+        if addr is not None:
+            if addr.is_loopback:
+                return f"http://127.0.0.1:{port}"
+            if not addr.is_unspecified:
+                return f"http://[{addr}]:{port}" if addr.version == 6 else f"http://{addr}:{port}"
+
+        return f"http://{_detect_lan_ipv4()}:{port}"
 
     def _load_profiles(self) -> None:
         if self.profiles_path and self.profiles_path.exists():

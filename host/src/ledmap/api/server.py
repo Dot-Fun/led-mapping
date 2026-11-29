@@ -4,10 +4,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
-import ipaddress
 import json
 import os
-import re
 import socket
 import subprocess
 import time
@@ -26,7 +24,10 @@ from pydantic import BaseModel
 
 from ledmap.api.tls import HttpsSidecar
 from ledmap.api.webcam_page import render_webcam_html
-from ledmap.cameras.manager import CameraFleetManager
+from ledmap.cameras.manager import (
+    CameraFleetManager,
+    configured_public_origin as _configured_public_origin,
+)
 from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
 from ledmap.mapping.reconstruct import solve_multi_round_3d
@@ -1828,11 +1829,6 @@ async def stop_effect(blackout: bool = False):
 
 # ── Wi-Fi / Tailnet Android APK Distribution & QR Codes ────────────────────
 
-_FQDN_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
-    re.ASCII,
-)
-
 
 def _is_loopback_host(host: str | None) -> bool:
     h = (host or "").strip().lower().strip("[]")
@@ -1870,44 +1866,6 @@ def _validate_origin(proto: str, host: str) -> str | None:
         raw_host = parsed.hostname
         host = f"[{raw_host}]" if ":" in raw_host else raw_host
     return f"{proto}://{host}"
-
-
-def _configured_public_origin() -> str | None:
-    raw = os.environ.get("LEDMAP_PUBLIC_ORIGIN", "").strip()
-    if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw):
-        return None
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in ("", "/")
-        or parsed.query
-        or parsed.fragment
-    ):
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    hostname = (parsed.hostname or "").strip().lower()
-    if not hostname or _is_loopback_host(hostname):
-        return None
-    try:
-        ip = ipaddress.ip_address(hostname)
-    except ValueError:
-        if len(hostname) > 253 or not _FQDN_RE.fullmatch(hostname):
-            return None
-        formatted_host = hostname
-    else:
-        if ip.is_loopback or ip.is_unspecified:
-            return None
-        formatted_host = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
-    if port is None or port == 443:
-        return f"https://{formatted_host}"
-    return f"https://{formatted_host}:{port}"
 
 
 def _discover_host_urls(port: int = 8780, include_https_cam: bool = True) -> list[dict[str, str]]:

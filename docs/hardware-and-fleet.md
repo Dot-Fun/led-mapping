@@ -11,6 +11,7 @@ Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP
 All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (`OPTIONS` → `204`, `Connection: close`). Camera nodes emit no CORS (`Access-Control-*`) response headers; Studio accesses them server-to-server.
 
 - **Default ports:** Android & iOS `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; Android runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `127.0.0.1:8781` (`--port <n>`, with explicit `--bind <address>` for remote bridges).
+- **Network trust boundary:** Direct camera node HTTP endpoints (`:8788` on Android/iOS, `:8781` on remote macOS) are unauthenticated and **must only be used on Tailnet or an isolated trusted LAN** (never on untrusted Wi-Fi).
 
 | Endpoint | Method | Behavior |
 |---|---|---|
@@ -28,11 +29,18 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
   - `X-Capture-Timestamp-Ns`: Monotonic capture timestamp in nanoseconds (`SystemClock.elapsedRealtimeNanos()` on Android; `DispatchTime.now().uptimeNanoseconds` on iOS & macOS).
   - `X-Frame-Width`, `X-Frame-Height`: Captured JPEG dimensions in pixels.
 - **Request (Host → Node):**
-  - `X-Studio-Host: http://<lan-ip>:8780` (or `https://<tailnet-host>`): Sent on every `CameraFleetManager` request. Android & iOS `CameraHttpServer` record validated values as `studioHostUrl` (with trailing `/` stripped) to enable on-phone field remote buttons (and trigger `/api/apk-version` checks on Android).
+  - `X-Studio-Host`: Sent on every `CameraFleetManager` request so Android & iOS `CameraHttpServer` record validated values as `studioHostUrl` (with trailing `/` stripped) for on-phone field remote buttons (and `/api/apk-version` checks on Android). Resolution order (cross-platform on macOS and Linux, zero runtime Tailscale CLI subprocesses):
+    1. Validated deployment-configured HTTPS public origin from `LEDMAP_PUBLIC_ORIGIN` (exported by `scripts/serve-tailnet.sh`, e.g. `https://<machine>.<tailnet>.ts.net` without `:8780`).
+    2. Explicit non-loopback `LEDMAP_BIND_HOST` fallback (`http://<bound-or-lan-ip>:<port>`, using UDP route probe plus `ip`/`ifconfig`/socket fallbacks on macOS and Linux).
+    3. Loopback default (`http://127.0.0.1:<port>`) when bound to loopback without `LEDMAP_PUBLIC_ORIGIN`.
 - **Mobile HTTP Hardening & Trust Boundary (`android-cam/`, `ios-cam/`):**
   - **No CORS headers & `Origin` rejection:** Mobile camera HTTP servers emit no `Access-Control-*` headers on any response (JSON, JPEG, MJPEG `/preview`, `OPTIONS`, or errors) and reject any request carrying a non-empty `Origin` header with `403 Forbidden` before endpoint handling or `X-Studio-Host` processing.
   - **`X-Studio-Host` URL policy:** Accepted (and also enforced on iOS manual Studio URL entry) only when `<= 256` chars, free of whitespace/CRLF/control characters, `http` or `https` only, with a valid host and port (`1..65535`), no userinfo, no query, no fragment, and path empty or `/`. `https://` is allowed to any valid host/IP; cleartext `http://` is restricted strictly to RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Tailscale CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`, `localhost`), or `*.local`.
   - **Trust boundary:** This is browser-origin hardening and URL validation, **not** client authentication — any non-browser client already on the trusted LAN or allowed Tailnet can still call the unauthenticated camera API directly and submit any syntactically valid `https://` Studio URL. Network isolation (trusted LAN or Tailscale grants/ACLs) remains the authorization boundary.
+- **Mobile outbound transport posture (Android cleartext / iOS ATS):**
+  - When `LEDMAP_PUBLIC_ORIGIN` is configured (e.g. via `scripts/serve-tailnet.sh`), `X-Studio-Host` advertises the trusted `https://<machine>.<tailnet>.ts.net` origin so phones use HTTPS automatically without custom CAs.
+  - Blanket cleartext disables (Android `usesCleartextTraffic="false"` / `network_security_config.xml` and removing iOS `NSAllowsArbitraryLoads`) are **intentionally deferred** as a follow-up until all phone-to-Studio callbacks and OTA APK downloads are 100% HTTPS-only: Android `network_security_config.xml` cannot enumerate arbitrary RFC1918 (`192.168.x.x`, `10.x.x.x`) or Tailscale CGNAT (`100.64.0.0/10`) numeric IPs, and iOS `NSAllowsLocalNetworking` does not cover numeric `100.64.0.0/10` HTTP URLs, so blanket disables would break dynamic numeric-IP trusted-LAN (`LEDMAP_BIND_HOST=0.0.0.0`) and manual Tailscale IP fallbacks.
+  - **Validation status:** Host `LEDMAP_PUBLIC_ORIGIN` validation, `X-Studio-Host` precedence, and cross-platform LAN fallback are unit-tested (`host/tests/test_mobile_transport_security.py`); end-to-end verification on physical Android and iOS devices against a live Tailnet HTTPS Studio origin (field remote buttons, `/api/status` polling, and Android 1-tap APK update) remains to be validated on hardware.
 
 ### Discovery & Transports (`host/src/ledmap/cameras/manager.py`)
 
