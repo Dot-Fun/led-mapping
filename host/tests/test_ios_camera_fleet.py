@@ -6,6 +6,8 @@ import json
 
 import httpx
 import numpy as np
+import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from ledmap.cameras.manager import CameraFleetManager
 from ledmap.mapping.reconstruct import _dist_from_intrinsics
@@ -151,6 +153,168 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     assert r_cam.status_code == 200
     assert "getUserMedia" in r_cam.text
     assert "/api/webcam/register" in r_cam.text
+
+    poisoned = client.get(
+        "/install",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example/<script>"},
+    )
+    assert poisoned.status_code == 400
+
+    bad_proto = client.get(
+        "/install",
+        headers={"X-Forwarded-Proto": "javascript", "X-Forwarded-Host": "studio.example.ts.net"},
+    )
+    assert bad_proto.status_code == 400
+
+    # Comma-separated X-Forwarded-Host only uses the validated first hop for webcam_url
+    multi_hop = client.get(
+        "/install",
+        headers={
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)",
+            "X-Forwarded-Proto": "http",
+            "X-Forwarded-Host": "studio.example.ts.net, <script>alert(1)</script>",
+        },
+    )
+    assert multi_hop.status_code == 200
+    assert "https://studio.example.ts.net:8443/cam" in multi_hop.text
+    assert "<script>alert(1)</script>" not in multi_hop.text
+
+
+def test_api_rejects_cross_origin_writes_and_oversized_webcam_frames():
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+
+    client = TestClient(server.app)
+    cross_origin = client.post(
+        "/api/webcam/register",
+        json={"id": "blocked", "name": "Blocked"},
+        headers={"Origin": "https://attacker.example"},
+    )
+    assert cross_origin.status_code == 403
+
+    same_origin = client.post(
+        "/api/webcam/register",
+        json={"id": "ios-web:sameorigin", "name": "Same Origin"},
+        headers={"Origin": "http://testserver", "Host": "testserver"},
+    )
+    assert same_origin.status_code == 200
+
+    oversized_preview = client.post(
+        "/api/webcam/missing/preview-frame",
+        content=b"x",
+        headers={"Content-Length": str(4 * 1024 * 1024 + 1)},
+    )
+    assert oversized_preview.status_code == 413
+
+    oversized_frame = client.post(
+        "/api/webcam/missing/frame",
+        content=b"x",
+        headers={"Content-Length": str(20 * 1024 * 1024 + 1)},
+    )
+    assert oversized_frame.status_code == 413
+
+    invalid_len = client.post(
+        "/api/webcam/missing/preview-frame",
+        content=b"x",
+        headers={"Content-Length": "not-a-number"},
+    )
+    assert invalid_len.status_code == 400
+
+    assert server._same_origin("https://studio.example.ts.net", "studio.example.ts.net")
+    assert not server._same_origin("https://attacker.example", "studio.example.ts.net")
+    assert not server._same_origin("null", "studio.example.ts.net")
+    assert not server._same_origin("https://", "")
+
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect("/ws", headers={"Origin": "https://attacker.example"}):
+            pass
+    assert closed.value.code == 1008
+
+
+def test_https_sidecar_bind_host_defaults_and_env(tmp_path, monkeypatch):
+    import socket as real_socket
+    from types import SimpleNamespace
+    from ledmap.api import tls
+
+    monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.delenv("LEDMAP_DISABLE_HTTPS", raising=False)
+
+    created_configs: list[object] = []
+    probed_targets: list[tuple[str, int]] = []
+
+    class FakeServer:
+        def __init__(self, config):
+            self.config = config
+            self.should_exit = False
+            created_configs.append(config)
+
+        async def serve(self):
+            return None
+
+    class FakeSocket:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect_ex(self, addr):
+            probed_targets.append(addr)
+            return 1  # port not yet bound
+
+    fake_socket_mod = SimpleNamespace(
+        AF_INET=real_socket.AF_INET,
+        AF_INET6=real_socket.AF_INET6,
+        SOCK_STREAM=real_socket.SOCK_STREAM,
+        socket=FakeSocket,
+    )
+    monkeypatch.setattr(tls, "ensure_self_signed_cert", lambda d: (d / "cert.pem", d / "key.pem"))
+    monkeypatch.setattr(tls.uvicorn, "Server", FakeServer)
+    monkeypatch.setattr(tls, "socket", fake_socket_mod)
+
+    async def run():
+        # 1. Default loopback bind
+        s_default = tls.HttpsSidecar(object(), tmp_path / "tls1", port=18443)
+        assert s_default.resolved_host() == "127.0.0.1"
+        assert await s_default.start() is True
+        assert s_default.bind_host == "127.0.0.1"
+        assert created_configs[-1].host == "127.0.0.1"
+        assert probed_targets[-1] == ("127.0.0.1", 18443)
+        await s_default.stop()
+
+        # 2. Explicit wildcard opt-in via LEDMAP_BIND_HOST probes 127.0.0.1 and binds 0.0.0.0
+        monkeypatch.setenv("LEDMAP_BIND_HOST", "0.0.0.0")
+        s_wild = tls.HttpsSidecar(object(), tmp_path / "tls2", port=18444)
+        assert s_wild.resolved_host() == "0.0.0.0"
+        assert await s_wild.start() is True
+        assert s_wild.bind_host == "0.0.0.0"
+        assert created_configs[-1].host == "0.0.0.0"
+        assert probed_targets[-1] == ("127.0.0.1", 18444)
+        await s_wild.stop()
+
+        # 3. Specific interface bind via LEDMAP_BIND_HOST
+        monkeypatch.setenv("LEDMAP_BIND_HOST", "100.64.1.2")
+        s_iface = tls.HttpsSidecar(object(), tmp_path / "tls3", port=18445)
+        assert await s_iface.start() is True
+        assert created_configs[-1].host == "100.64.1.2"
+        assert probed_targets[-1] == ("100.64.1.2", 18445)
+        await s_iface.stop()
+
+        # 4. LEDMAP_DISABLE_HTTPS=1 disables sidecar completely
+        before_count = len(created_configs)
+        monkeypatch.setenv("LEDMAP_DISABLE_HTTPS", "1")
+        s_disabled = tls.HttpsSidecar(object(), tmp_path / "tls4", port=18446)
+        assert await s_disabled.start() is False
+        assert s_disabled.active is False
+        assert len(created_configs) == before_count
+
+    asyncio.run(run())
 
 
 def test_browser_webcam_longpoll_capture_and_tls_cert(tmp_path):

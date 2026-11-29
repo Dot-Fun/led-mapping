@@ -60,14 +60,16 @@ Start the macOS camera bridge (`:8781`), FastAPI backend (`:8780` HTTP + `:8443`
 ./scripts/dev.sh
 ```
 
-Then open `http://localhost:5173` (or `http://<host-lan-ip>:8780` from any other laptop, tablet, or phone—all open UIs stay live-synced). Studio auto-discovers WLED controllers over mDNS, local macOS cameras over `:8781`, and phone cameras over mDNS (`_ledcam._tcp`), UDP broadcast (`:8089`), USB ADB, or HTTPS Web Cam (`/cam`).
+Then open `http://localhost:5173`. Studio auto-discovers WLED controllers over mDNS, local macOS cameras over `:8781`, and phone cameras over mDNS (`_ledcam._tcp`), UDP broadcast (`:8089`), USB ADB, or HTTPS Web Cam (`/cam`).
+
+For private tailnet access with a trusted HTTPS certificate (and live-synced multi-device Studio UI), connect Tailscale and run `./scripts/serve-tailnet.sh`. The backend stays on loopback (`127.0.0.1`) with the self-signed `:8443` sidecar disabled, and Tailscale Serve prints the `https://<machine>.<tailnet>.ts.net/` URL—tailnet grants decide who can connect. Direct LAN access is opt-in for isolated trusted networks: `LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh`.
 
 Prefer running each piece by hand?
 
 ```bash
 (cd macos-cam && swift build -c release)
-(cd host && uv sync && uv run uvicorn ledmap.api.server:app --host 0.0.0.0 --port 8780)
-(cd web && npm install && npm run dev -- --host)
+(cd host && uv sync && uv run uvicorn ledmap.api.server:app --host 127.0.0.1 --port 8780)
+(cd web && npm install && npm run dev)
 ```
 
 ---

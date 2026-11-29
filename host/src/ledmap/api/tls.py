@@ -124,27 +124,42 @@ def ensure_self_signed_cert(tls_dir: Path, ips: list[str] | None = None) -> tupl
 class HttpsSidecar:
     """Runs an HTTPS uvicorn listener alongside the main HTTP Studio server."""
 
-    def __init__(self, app: Any, tls_dir: Path, port: int = 8443) -> None:
+    def __init__(self, app: Any, tls_dir: Path, port: int = 8443, host: str | None = None) -> None:
         self.app = app
         self.tls_dir = tls_dir
         self.port = port
+        self.host = host
+        self.bind_host: str = ""
         self.server: uvicorn.Server | None = None
         self.task: asyncio.Task[None] | None = None
         self.active = False
 
+    def resolved_host(self) -> str:
+        raw = self.host if self.host is not None else os.environ.get("LEDMAP_BIND_HOST", "127.0.0.1")
+        return raw.strip() or "127.0.0.1"
+
     async def start(self) -> bool:
         if os.environ.get("LEDMAP_DISABLE_HTTPS") == "1":
+            self.active = False
             return False
-        # Skip if port is already bound
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", self.port)) == 0:
-                self.active = True
-                return True
+        bind_host = self.resolved_host()
+        self.bind_host = bind_host
+        # Skip if port is already bound on the target interface
+        probe_host = "127.0.0.1" if bind_host == "0.0.0.0" else ("::1" if bind_host == "::" else bind_host)
+        family = socket.AF_INET6 if ":" in probe_host else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                if s.connect_ex((probe_host, self.port)) == 0:
+                    self.active = True
+                    return True
+        except OSError:
+            pass
         try:
             cert_path, key_path = ensure_self_signed_cert(self.tls_dir)
             config = uvicorn.Config(
                 self.app,
-                host="0.0.0.0",
+                host=bind_host,
                 port=self.port,
                 ssl_certfile=str(cert_path),
                 ssl_keyfile=str(key_path),
