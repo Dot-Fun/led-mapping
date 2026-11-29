@@ -30,8 +30,8 @@ class CameraNode(BaseModel):
     id: str
     name: str
     model: str = ""
-    platform: Literal["macos", "android", "http"] = "android"
-    transport: Literal["local", "wifi", "usb_adb", "manual"] = "wifi"
+    platform: Literal["macos", "android", "ios", "web", "http"] = "android"
+    transport: Literal["local", "wifi", "usb_adb", "browser", "manual"] = "wifi"
     base_url: str
     device_param: str | None = None
     width: int = 1920

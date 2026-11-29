@@ -1,0 +1,215 @@
+"""Tests for iOS camera node registration, LED preset locking, and intrinsics handling."""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import numpy as np
+
+from ledmap.cameras.manager import CameraFleetManager
+from ledmap.mapping.reconstruct import _dist_from_intrinsics
+from ledmap.models import CameraIntrinsics
+
+
+def test_ios_camera_registration_and_lock_all():
+    recorded_configs: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "ios:iPhone8-1-a1b2c3",
+                    "name": "iPhone",
+                    "model": "iPhone8,1",
+                    "platform": "ios",
+                    "width": 1080,
+                    "height": 1920,
+                    "hardware_level": "AVFOUNDATION",
+                    "battery": 84,
+                    "supports_manual_exposure": True,
+                    "supports_manual_focus": True,
+                    "ev_min": -8,
+                    "ev_max": 8,
+                    "exposure_min_ns": 13_000,
+                    "exposure_max_ns": 333_333_333,
+                    "iso_min": 29,
+                    "iso_max": 1856,
+                    "gravity_cam": [0.0, 1.0, 0.0],
+                    "intrinsics": {
+                        "fx": 1640.0,
+                        "fy": 1640.0,
+                        "cx": 540.0,
+                        "cy": 960.0,
+                        "dist": [0.0, 0.0, 0.0, 0.0, 0.0],
+                        "source": "avfoundation_intrinsic",
+                    },
+                },
+            )
+        if request.url.path == "/config":
+            body = json.loads(request.content.decode("utf-8"))
+            recorded_configs.append(body)
+            return httpx.Response(200, json={"ok": True, "manual_exposure": True, **body})
+        return httpx.Response(404)
+
+    async def run():
+        fleet = CameraFleetManager()
+        await fleet._client.aclose()
+        fleet._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            node = await fleet.register_http_camera("http://192.168.0.55:8788", transport="wifi")
+            assert node is not None
+            assert node.platform == "ios"
+            assert node.id == "ios:iPhone8-1-a1b2c3"
+            assert node.supports_manual_exposure is True
+            assert node.supports_manual_focus is True
+            assert node.gravity_cam == [0.0, 1.0, 0.0]
+            assert node.intrinsics is not None
+            assert node.intrinsics.source == "avfoundation_intrinsic"
+
+            res = await fleet.lock_all_for_leds()
+            assert res[node.id]["ok"] is True
+            assert recorded_configs == [{"led_preset": True}]
+        finally:
+            await fleet._client.aclose()
+
+    asyncio.run(run())
+
+
+def test_ios_intrinsics_zero_distortion_unless_charuco():
+    intr = CameraIntrinsics(
+        fx=1640.0,
+        fy=1640.0,
+        cx=540.0,
+        cy=960.0,
+        dist=[0.1, -0.2, 0.0, 0.0, 0.0],
+        source="avfoundation_intrinsic",
+    )
+    assert np.allclose(_dist_from_intrinsics(intr), np.zeros(5))
+
+
+def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import ledmap.api.server as srv
+
+    fake_ipa = tmp_path / "ledmap-cam.ipa"
+    fake_ipa.write_bytes(b"PK\x03\x04fake-ipa-bytes")
+    fake_apk = tmp_path / "app-debug.apk"
+    fake_apk.write_bytes(b"PK\x03\x04fake-apk-bytes")
+    monkeypatch.setattr(srv, "IPA_PATH", fake_ipa)
+    monkeypatch.setattr(srv, "APK_PATH", fake_apk)
+
+    client = TestClient(srv.app)
+
+    # Android UA -> APK download
+    r_android = client.get("/install", headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8)"})
+    assert r_android.status_code == 200
+    assert "Android 7.0+" in r_android.text
+    assert "/download/ledmap-cam.apk" in r_android.text
+
+    # iPhone UA over plain HTTP -> Instant Web Cam (:8443/cam) + direct .ipa fallback
+    r_ios_http = client.get("/install", headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)"})
+    assert r_ios_http.status_code == 200
+    assert "iOS 15.0+" in r_ios_http.text
+    assert ":8443/cam" in r_ios_http.text
+    assert "/download/ledmap-cam.ipa" in r_ios_http.text
+
+    # iPhone UA over HTTPS -> Instant Web Cam (/cam) + Apple 1-tap itms-services OTA link
+    r_ios_https = client.get(
+        "/install",
+        headers={
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "studio.example.ts.net",
+        },
+    )
+    assert r_ios_https.status_code == 200
+    assert 'href="/cam"' in r_ios_https.text
+    assert "itms-services://?action=download-manifest&url=" in r_ios_https.text
+    assert "studio.example.ts.net" in r_ios_https.text
+
+    # Manifest plist references the matching origin + IPA path
+    r_plist = client.get(
+        "/download/ios-manifest.plist",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example.ts.net"},
+    )
+    assert r_plist.status_code == 200
+    assert "https://studio.example.ts.net/download/ledmap-cam.ipa" in r_plist.text
+    assert "com.ledmapping.cam" in r_plist.text
+
+    # /api/install-urls advertises both APK and IPA availability plus HTTPS Web Cam URL
+    r_urls = client.get("/api/install-urls")
+    assert r_urls.status_code == 200
+    payload = r_urls.json()
+    assert payload["apk_available"] is True
+    assert payload["ipa_available"] is True
+    assert any(u["url"].endswith(":8443/cam") for u in payload["urls"])
+
+    # /cam serves standalone Safari Web Cam page
+    r_cam = client.get("/cam")
+    assert r_cam.status_code == 200
+    assert "getUserMedia" in r_cam.text
+    assert "/api/webcam/register" in r_cam.text
+
+
+def test_browser_webcam_longpoll_capture_and_tls_cert(tmp_path):
+    import cv2
+    from ledmap.api.tls import ensure_self_signed_cert
+
+    # 1. Verify self-signed LAN TLS cert generation
+    cert_path, key_path = ensure_self_signed_cert(tmp_path / "tls", ips=["192.168.0.99"])
+    assert cert_path.exists() and key_path.exists()
+    assert "BEGIN CERTIFICATE" in cert_path.read_text()
+
+    # 2. Verify full browser webcam register -> capture_single -> long-poll -> frame upload round-trip
+    async def run():
+        fleet = CameraFleetManager()
+        try:
+            node = fleet.register_webcam(
+                camera_id="ios-web:abc123",
+                name="iPhone Web (abc123)",
+                model="iPhone Safari",
+                platform="ios",
+                width=64,
+                height=48,
+                gravity_cam=[0.0, 1.0, 0.0],
+            )
+            assert node.transport == "browser"
+            assert node.platform == "ios"
+
+            # Encode a real test JPEG
+            raw = np.zeros((48, 64, 3), dtype=np.uint8)
+            raw[20:28, 28:36] = (0, 255, 128)
+            ok_enc, buf = cv2.imencode(".jpg", raw)
+            assert ok_enc
+            jpeg_bytes = buf.tobytes()
+
+            async def simulated_safari():
+                cmd = await fleet.poll_webcam_command(node.id, timeout=3.0)
+                assert cmd is not None and cmd["cmd"] == "capture"
+                submitted = fleet.submit_webcam_frame(
+                    node.id,
+                    req_id=cmd["req_id"],
+                    jpeg_bytes=jpeg_bytes,
+                    timestamp_ns=123456789,
+                    width=64,
+                    height=48,
+                )
+                assert submitted is True
+
+            safari_task = asyncio.create_task(simulated_safari())
+            img, ts = await fleet.capture_single(node)
+            await safari_task
+
+            assert img.shape == (48, 64, 3)
+            assert ts == 123456789
+            assert fleet.get_webcam_latest_jpeg(node.id) == jpeg_bytes
+
+            cfg_res = await fleet.configure_camera(node.id, {"led_preset": True})
+            assert cfg_res["ok"] is True and cfg_res["browser_best_effort"] is True
+        finally:
+            await fleet._client.aclose()
+
+    asyncio.run(run())
+

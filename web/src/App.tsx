@@ -455,7 +455,7 @@ export default function App() {
 
   const commands = useMemo<CmdItem[]>(() => {
     const base: CmdItem[] = [
-      { id: 'qr', group: 'Fleet', label: 'Add Android Phone (Show Install QR Code)', action: openQrModal },
+      { id: 'qr', group: 'Fleet', label: 'Add Phone — iPhone or Android (Show Install QR Code)', action: openQrModal },
       { id: 'scan', group: 'Field Actions', label: 'Run Multi-Camera Scan Round', hint: 'S', action: handleStartScan },
       { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Green / Yellow / Red)', hint: 'P', action: handlePaintUnmapped },
       { id: 'lock', group: 'Field Actions', label: 'Lock All Camera Exposures for LEDs', hint: 'L', action: handleLockAllCams },
@@ -994,7 +994,7 @@ export default function App() {
                   {cameras.length === 0 ? (
                     <div className="empty-state">
                       <strong>No cameras on deck yet</strong>
-                      <span>Click <b>Add Phone QR</b> to drop an Android phone straight into the fleet over Wi-Fi, or paste a remote Mac URL above.</span>
+                      <span>Click <b>Add Phone QR</b> to drop an iPhone or Android phone straight into the fleet over Wi-Fi, or paste a remote Mac URL above.</span>
                     </div>
                   ) : (
                     cameras.map((cam) => (
@@ -1209,8 +1209,8 @@ export default function App() {
             <div className="qr-head">
               <div>
                 <div style={{ marginBottom: 6 }}><DotfunLogo height={18} /></div>
-                <strong>Add an Android Phone to the Fleet</strong>
-                <div className="muted tiny">Point any phone camera at a QR code below, install the APK, and open it—it joins automatically.</div>
+                <strong>Add a Phone to the Fleet (iPhone &amp; Android)</strong>
+                <div className="muted tiny">iPhones: scan the <b>Instant Web Cam (HTTPS)</b> QR code to stream straight from Safari (zero install—tap <i>Show Details → visit this website</i> once). Android: scan either QR to install the APK or use Web Cam.</div>
               </div>
               <button className="icon-btn" onClick={() => setQrOpen(false)} aria-label="Close">✕</button>
             </div>

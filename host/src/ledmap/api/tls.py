@@ -1,0 +1,172 @@
+"""Self-signed LAN HTTPS certificate generator and companion uvicorn TLS server.
+
+iOS Safari requires HTTPS for navigator.mediaDevices.getUserMedia(). Running a
+companion HTTPS listener on :8443 sharing the exact same FastAPI `app` lets any
+iPhone scan the Studio QR code and stream its camera with zero app install.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+
+
+def discover_local_ips() -> list[str]:
+    ips: list[str] = []
+    try:
+        out = subprocess.check_output(["ifconfig"], text=True, timeout=2)
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("inet "):
+                ip = line.split()[1]
+                if not ip.startswith("127.") and not ip.startswith("169.254."):
+                    if ip not in ips:
+                        ips.append(ip)
+    except Exception:
+        pass
+    if not ips:
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+            if ip and not ip.startswith("127."):
+                ips.append(ip)
+        except Exception:
+            pass
+    return ips
+
+
+def ensure_self_signed_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[Path, Path]:
+    """Ensure a valid self-signed TLS cert/key covering all current LAN IPs + localhost."""
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = tls_dir / "studio-cert.pem"
+    key_path = tls_dir / "studio-key.pem"
+    meta_path = tls_dir / "san-meta.json"
+
+    san_ips = sorted(set((ips if ips is not None else discover_local_ips()) + ["127.0.0.1"]))
+    hostname = socket.gethostname()
+
+    if cert_path.exists() and key_path.exists() and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text())
+            if meta.get("ips") == san_ips and meta.get("hostname") == hostname:
+                return cert_path, key_path
+        except Exception:
+            pass
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("openssl binary not found on PATH")
+
+    san_entries = ["DNS:localhost"]
+    if hostname and hostname != "localhost":
+        san_entries.append(f"DNS:{hostname}")
+        if not hostname.endswith(".local"):
+            san_entries.append(f"DNS:{hostname}.local")
+    for ip in san_ips:
+        san_entries.append(f"IP:{ip}")
+
+    cfg_path = tls_dir / "openssl.cnf"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "[req]",
+                "default_bits = 2048",
+                "prompt = no",
+                "default_md = sha256",
+                "x509_extensions = v3_req",
+                "distinguished_name = dn",
+                "",
+                "[dn]",
+                "CN = LEDMap Studio LAN",
+                "O = dotfun",
+                "",
+                "[v3_req]",
+                "basicConstraints = CA:FALSE",
+                "keyUsage = digitalSignature, keyEncipherment",
+                "extendedKeyUsage = serverAuth",
+                f"subjectAltName = {','.join(san_entries)}",
+                "",
+            ]
+        )
+    )
+
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-nodes",
+            "-days",
+            "825",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-config",
+            str(cfg_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    meta_path.write_text(json.dumps({"ips": san_ips, "hostname": hostname}, indent=2))
+    return cert_path, key_path
+
+
+class HttpsSidecar:
+    """Runs an HTTPS uvicorn listener alongside the main HTTP Studio server."""
+
+    def __init__(self, app: Any, tls_dir: Path, port: int = 8443) -> None:
+        self.app = app
+        self.tls_dir = tls_dir
+        self.port = port
+        self.server: uvicorn.Server | None = None
+        self.task: asyncio.Task[None] | None = None
+        self.active = False
+
+    async def start(self) -> bool:
+        if os.environ.get("LEDMAP_DISABLE_HTTPS") == "1":
+            return False
+        # Skip if port is already bound
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                self.active = True
+                return True
+        try:
+            cert_path, key_path = ensure_self_signed_cert(self.tls_dir)
+            config = uvicorn.Config(
+                self.app,
+                host="0.0.0.0",
+                port=self.port,
+                ssl_certfile=str(cert_path),
+                ssl_keyfile=str(key_path),
+                lifespan="off",
+                log_level="warning",
+            )
+            server = uvicorn.Server(config)
+            server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+            self.server = server
+            self.task = asyncio.create_task(server.serve())
+            self.active = True
+            return True
+        except Exception:
+            self.active = False
+            return False
+
+    async def stop(self) -> None:
+        if self.server:
+            self.server.should_exit = True
+        if self.task:
+            try:
+                await asyncio.wait_for(self.task, timeout=2.5)
+            except Exception:
+                self.task.cancel()
+        self.active = False
