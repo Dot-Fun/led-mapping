@@ -685,3 +685,131 @@ def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path):
         server.state.store = orig_store
         server.state.project = orig_project
         server.state.studio_settings = orig_settings
+
+
+def test_sync_controllers_shrink_grow_add_remove_reset_and_duplicate(tmp_path):
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.models import (
+        CameraIntrinsics,
+        Candidate2D,
+        Map3DResult,
+        MappedLED3D,
+        ProjectData,
+        ScanRound,
+        StudioSettings,
+        ViewObservations,
+    )
+    from ledmap.storage import ProjectStore
+    from ledmap.wled.optimize import sync_project_controllers_with_live
+
+    orig_store = server.state.store
+    orig_project = server.state.project
+    orig_settings = server.state.studio_settings
+    orig_ctrls = dict(server.state.wled.controllers)
+    try:
+        store = ProjectStore(tmp_path / "projects")
+        c1 = WLEDController(id="c1", name="PERL4", ip="10.0.0.1", led_count=6, online=True, selected=True)
+        c2 = WLEDController(id="c2", name="Stairs", ip="10.0.0.2", led_count=4, online=True, selected=True)
+        table = (
+            [LEDDescriptor(global_id=i, controller_id="c1", controller_name="PERL4", led_index=i) for i in range(6)]
+            + [LEDDescriptor(global_id=6 + i, controller_id="c2", controller_name="Stairs", led_index=i) for i in range(4)]
+        )
+        m3d = Map3DResult(
+            leds=[
+                MappedLED3D(
+                    global_id=d.global_id,
+                    controller_id=d.controller_id,
+                    controller_name=d.controller_name,
+                    led_index=d.led_index,
+                    x=float(d.led_index),
+                    y=0.0,
+                    z=0.0,
+                    source="measured",
+                    views_count=3,
+                    reproj_error_px=1.0,
+                )
+                for d in table
+            ],
+            total_leds=10,
+            measured_count=10,
+        )
+        rnd = ScanRound(
+            round_id="round_001",
+            label="R1",
+            mode="ternary_ecc",
+            created_at=1.0,
+            views=[
+                ViewObservations(
+                    view_id="r1:cam1",
+                    round_id="round_001",
+                    camera_id="cam1",
+                    camera_name="Cam1",
+                    width=1920,
+                    height=1080,
+                    intrinsics=CameraIntrinsics(fx=1200, fy=1200, cx=960, cy=540),
+                    detections={i: [Candidate2D(u=100.0 + i, v=100.0, score=0.9)] for i in range(10)},
+                )
+            ],
+        )
+        proj = ProjectData(name="live-scene", created_at=1.0, controllers=[c1, c2], led_table=table, rounds=[rnd], map_3d=m3d)
+        store.save(proj)
+
+        # 1. Sync live hardware: c1 shrank 6->4 (split!), c2 grew 4->6 (new pin!), c3 added (3 LEDs)
+        c1_live = WLEDController(id="c1", name="PERL4", ip="10.0.0.1", led_count=4, online=True, selected=True)
+        c2_live = WLEDController(id="c2", name="Stairs", ip="10.0.0.2", led_count=6, online=True, selected=True)
+        c3_live = WLEDController(id="c3", name="PERL5", ip="10.0.0.3", led_count=3, online=True, selected=True)
+        stats = sync_project_controllers_with_live(
+            proj,
+            {"c1": c1_live, "c2": c2_live, "c3": c3_live},
+            [c1_live, c2_live, c3_live],
+        )
+        assert stats["changed"] is True
+        assert stats["dropped_leds"] == 2
+        assert stats["appended_leds"] == 5  # +2 on c2 + 3 on c3
+        assert len(proj.led_table) == 13  # 4 + 6 + 3
+        # Existing 8 surviving LEDs stayed measured; 5 new LEDs are unmapped in map_3d
+        assert proj.map_3d is not None
+        assert proj.map_3d.measured_count == 8
+        assert proj.map_3d.unmapped_count == 5
+        assert len(proj.rounds[0].views[0].detections) == 8
+
+        # 2. Test API endpoints: duplicate (even when locked!), reset-controller, remove-from-scene
+        store.save(proj)
+        server.state.store = store
+        server.state.project = proj
+        server.state.studio_settings = StudioSettings(active_project="live-scene")
+        server.state.wled.controllers = {"c1": c1_live, "c2": c2_live, "c3": c3_live}
+        server.state.busy = False
+        server.state.scanning = False
+        server.state.bump_project_rev()
+
+        client = TestClient(server.app)
+
+        # Lock scene: duplicate still succeeds (creating unlocked copy), while reset/remove return 423
+        assert client.post("/api/projects/live-scene/lock", json={"locked": True}).status_code == 200
+        r_dup = client.post("/api/projects/live-scene/duplicate", json={"new_name": "live-scene-backup"})
+        assert r_dup.status_code == 200
+        assert r_dup.json()["locked"] is False
+        assert client.post("/api/map/reset-controller", json={"controller_id": "c2"}).status_code == 423
+        assert client.delete("/api/projects/controllers/c3").status_code == 423
+
+        # Unlock: reset-controller marks c2 unmapped + sets valid_from_round = 2 without touching c1
+        assert client.post("/api/projects/live-scene/lock", json={"locked": False}).status_code == 200
+        r_reset = client.post("/api/map/reset-controller", json={"controller_id": "c2"})
+        assert r_reset.status_code == 200
+        assert r_reset.json()["invalidated_count"] == 6
+        assert server.state.project.map_3d.measured_count == 4  # c1 untouched!
+        assert all(v == 2 for v in server.state.project.valid_from_round.values())
+
+        # Remove retired controller c3 cleanly
+        r_rm = client.delete("/api/projects/controllers/c3")
+        assert r_rm.status_code == 200
+        assert r_rm.json()["removed_leds"] == 3
+        assert [c.id for c in server.state.project.controllers] == ["c1", "c2"]
+        assert len(server.state.project.led_table) == 10
+    finally:
+        server.state.store = orig_store
+        server.state.project = orig_project
+        server.state.studio_settings = orig_settings
+        server.state.wled.controllers = orig_ctrls

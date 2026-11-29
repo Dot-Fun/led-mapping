@@ -103,7 +103,7 @@ export default function App() {
   const [walkAround, setWalkAround] = useState(false)
   const [walkIntervalSec, setWalkIntervalSec] = useState(8)
   const [walkCountdown, setWalkCountdown] = useState(0)
-  const [scanMode, setScanMode] = useState<'ternary_ecc' | 'delta_ternary' | 'sequential'>('ternary_ecc')
+  const [scanMode, setScanMode] = useState<'ternary_ecc' | 'patch_update' | 'delta_ternary' | 'sequential'>('ternary_ecc')
   const [brightness, setBrightness] = useState(140)
   const [settleMs, setSettleMs] = useState(110)
 
@@ -535,6 +535,23 @@ export default function App() {
         await apiPost(`/api/projects/${encodeURIComponent(oldName)}/rename`, { new_name: next })
         projectRevRef.current = -1
         notify('info', `Renamed "${oldName}" → "${next}".`)
+        await refreshAll()
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [apiPost, notify, refreshAll, scanning, sceneBusy]
+  )
+
+  const handleDuplicateScene = useCallback(
+    async (srcName: string) => {
+      if (sceneBusy || scanning) return
+      const next = window.prompt(`Duplicate "${srcName}" as:`, `${srcName}-copy`)?.trim()
+      if (!next || next === srcName) return
+      setSceneBusy(true)
+      try {
+        await apiPost(`/api/projects/${encodeURIComponent(srcName)}/duplicate`, { new_name: next })
+        notify('celebrate', `Duplicated "${srcName}" → "${next}" (unlocked copy).`)
         await refreshAll()
       } finally {
         setSceneBusy(false)
@@ -1383,8 +1400,9 @@ export default function App() {
                   <label className="field-col">
                     <span>Targeting Strategy</span>
                     <select value={scanMode} onChange={(e) => void patchStudioSettings({ scan_mode: e.target.value as typeof scanMode })}>
-                      <option value="ternary_ecc">DC-Balanced Ternary ECC (~2s, Round 1)</option>
-                      <option value="delta_ternary">Delta Scan (15% Anchors + Unmapped LEDs)</option>
+                      <option value="patch_update">Update / Patch Scene (~2s, Auto-detects New &amp; Moved)</option>
+                      <option value="ternary_ecc">Full Ternary ECC (New Scene / Full Re-Solve)</option>
+                      <option value="delta_ternary">Delta Scan (~15% Anchors + Unmapped/New LEDs)</option>
                       <option value="sequential">Sequential 1-by-1 (Diagnostic)</option>
                     </select>
                   </label>
@@ -1587,6 +1605,19 @@ export default function App() {
               <>
                 <div className="inline-btns">
                   <button className="mini-btn" onClick={() => apiPost('/api/controllers/refresh').then(refreshAll).then(loadWledDiagnostics)}>Refresh</button>
+                  <button
+                    className="mini-btn"
+                    disabled={scanning || sceneLocked}
+                    title="Auto-sync shrunken, grown, or newly checked WLED boxes into this scene"
+                    onClick={async () => {
+                      const res = await apiPost('/api/controllers/sync-scene')
+                      notify('info', res.summary_text || 'Synced WLED lengths with scene.')
+                      projectRevRef.current = -1
+                      await refreshAll()
+                    }}
+                  >
+                    Sync Lengths
+                  </button>
                   <button className="mini-btn" disabled={diagLoading} onClick={loadWledDiagnostics}>
                     {diagLoading ? 'Checking...' : 'Check Speed'}
                   </button>
@@ -1724,10 +1755,83 @@ export default function App() {
                                 {uploading2dId === c.id ? 'Pushing...' : 'Push 2D Map'}
                               </button>
                             )}
+                            {project?.controllers.some((pc) => pc.id === c.id) && (
+                              <>
+                                <button
+                                  className="mini-btn"
+                                  disabled={scanning || sceneLocked}
+                                  title="Clear old positions for this box only so Paint Unmapped lights it RED for re-scanning"
+                                  onClick={async () => {
+                                    if (!window.confirm(`Mark "${c.name}" for re-mapping? Old positions for this box will be cleared (other boxes stay untouched).`)) return
+                                    const res = await apiPost('/api/map/reset-controller', { controller_id: c.id })
+                                    void patchStudioSettings({ scan_mode: 'patch_update' })
+                                    projectRevRef.current = -1
+                                    notify('info', res.summary_text || `Marked ${c.name} for re-mapping.`)
+                                    await refreshAll()
+                                  }}
+                                >
+                                  Re-map
+                                </button>
+                                <button
+                                  className="mini-btn danger"
+                                  disabled={scanning || sceneLocked}
+                                  title="Remove this retired/taken-down box from the active scene (0 scans, auto-backup)"
+                                  onClick={async () => {
+                                    if (!window.confirm(`Remove "${c.name}" from scene "${project?.name}"? (A backup of project.json is saved first.)`)) return
+                                    const r = await fetch(`/api/projects/controllers/${encodeURIComponent(c.id)}`, { method: 'DELETE' })
+                                    const d = await r.json().catch(() => ({}))
+                                    if (!r.ok) {
+                                      notify('error', d.detail || `Remove failed (${r.status})`)
+                                      return
+                                    }
+                                    projectRevRef.current = -1
+                                    notify('info', d.summary_text || `Removed ${c.name} from scene.`)
+                                    await refreshAll()
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       )
                     })
+                  )}
+                  {project && project.controllers.filter((pc) => !controllers.some((lc) => lc.id === pc.id)).length > 0 && (
+                    <>
+                      <div className="section-label" style={{ marginTop: 10 }}>Offline / Taken-Down Scene Boxes</div>
+                      {project.controllers
+                        .filter((pc) => !controllers.some((lc) => lc.id === pc.id))
+                        .map((pc) => (
+                          <div key={pc.id} className="wled-card">
+                            <div className="wled-card-top">
+                              <div>
+                                <strong>{pc.name}</strong>
+                                <div className="muted tiny">{pc.ip} · {pc.led_count} LEDs · offline</div>
+                              </div>
+                              <button
+                                className="mini-btn danger"
+                                disabled={scanning || sceneLocked}
+                                onClick={async () => {
+                                  if (!window.confirm(`Remove offline box "${pc.name}" from scene "${project.name}"?`)) return
+                                  const r = await fetch(`/api/projects/controllers/${encodeURIComponent(pc.id)}`, { method: 'DELETE' })
+                                  const d = await r.json().catch(() => ({}))
+                                  if (!r.ok) {
+                                    notify('error', d.detail || `Remove failed (${r.status})`)
+                                    return
+                                  }
+                                  projectRevRef.current = -1
+                                  notify('info', d.summary_text || `Removed ${pc.name} from scene.`)
+                                  await refreshAll()
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                    </>
                   )}
                 </div>
               </>
@@ -1840,6 +1944,14 @@ export default function App() {
                         onClick={() => void handleToggleLockScene(sc.name, !sc.locked)}
                       >
                         {sc.locked ? '🔓 Unlock' : '🔒 Lock'}
+                      </button>
+                      <button
+                        className="mini-btn"
+                        disabled={sceneBusy || scanning}
+                        title="Create an unlocked backup copy of this scene"
+                        onClick={() => void handleDuplicateScene(sc.name)}
+                      >
+                        Duplicate
                       </button>
                       <button
                         className="mini-btn"

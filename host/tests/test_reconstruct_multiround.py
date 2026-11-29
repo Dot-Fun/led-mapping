@@ -370,3 +370,97 @@ def test_strip_jump_spike_filter_bus_aware_endpoints_and_isolated_singletons():
     # Legitimate pin-boundary endpoints (led 9 on Bus 0, led 10 on Bus 1) are preserved!
     assert 9 in pts_3d and 10 in pts_3d
     assert 0 in pts_3d and 18 in pts_3d
+
+
+def test_anchored_patch_auto_detects_moved_strand_and_new_controller():
+    """Verify Fast Anchored Patch Solve automatically detects a physically moved strand
+    (without manual flagging), maps a newly added controller, keeps untouched LEDs bit-for-bit
+    frozen, and emits valid_from_round epochs so a subsequent full re-solve agrees.
+    """
+    from ledmap.mapping.reconstruct import solve_anchored_patch_3d
+
+    rng = np.random.default_rng(77)
+
+    # Strip 1 (c1, 24 LEDs): untouched 3D helix/arch anchor
+    t1 = np.linspace(0.0, 1.0, 24)
+    s1 = np.column_stack([-0.8 + 1.6 * t1, -0.5 + 1.1 * t1 + 0.15 * np.sin(4 * t1), 0.12 * np.cos(3 * t1)])
+    # Strip 2 (c2, 14 LEDs): initially on the right side
+    t2 = np.linspace(0.0, 1.0, 14)
+    s2_old = np.column_stack([0.6 + 0.12 * np.sin(3 * t2), -0.4 + 0.9 * t2, 0.25 + 0.1 * t2])
+
+    xyz_initial = np.vstack([s1, s2_old])
+    table_initial = (
+        [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Tree", led_index=i) for i in range(24)]
+        + [LEDDescriptor(global_id=24 + i, controller_id="c2", controller_name="Fallen", led_index=i) for i in range(14)]
+    )
+    all_init_ids = list(range(38))
+    center = np.array([0.0, 0.0, 0.1])
+    v1 = _make_camera_view("r1:cA", "round_001", "cA", np.array([-1.4, 0.2, 2.8]), center, xyz_initial, all_init_ids, rng, noise_px=0.25)
+    v2 = _make_camera_view("r1:cB", "round_001", "cB", np.array([1.4, 0.3, 2.7]), center, xyz_initial, all_init_ids, rng, noise_px=0.25)
+    r1 = ScanRound(round_id="round_001", label="R1", mode="ternary_ecc", created_at=1.0, views=[v1, v2])
+    base_map = solve_multi_round_3d([r1], table_initial, interpolate_occluded=True)
+    assert base_map.measured_count >= 35
+
+    # Read solved base coordinates in the output leveled frame so we construct a physical move in the exact world frame
+    solved_base = {l.global_id: np.array([l.x, l.y, l.z]) for l in base_map.leds if l.source == "measured"}
+    s1_base = np.array([solved_base[i] for i in range(24)])
+    s2_base = np.array([solved_base[24 + i] for i in range(14)])
+
+    # Physically move Strip 2 by a clear offset (+0.45, +0.25, +0.20) AND add brand-new Strip 3 (12 LEDs)
+    move_vec = np.array([0.45, 0.25, 0.20])
+    s2_moved = s2_base + move_vec
+    t3 = np.linspace(0.0, 1.0, 12)
+    s3_new = np.column_stack([-0.6 + 0.4 * t3, 0.1 + 0.5 * t3, -0.25 + 0.15 * np.sin(3 * t3)])
+
+    xyz_after = np.vstack([s1_base, s2_moved, s3_new])
+    table_after = table_initial + [
+        LEDDescriptor(global_id=38 + i, controller_id="c3", controller_name="NewBox", led_index=i) for i in range(12)
+    ]
+    all_after_ids = list(range(50))
+    # Capture 1 Patch/Update round (2 cameras) seeing untouched Strip 1 + moved Strip 2 + new Strip 3
+    vp1 = _make_camera_view("r2:cA", "round_002", "cA", np.array([-1.3, 0.1, 2.9]), center, xyz_after, all_after_ids, rng, noise_px=0.25)
+    vp2 = _make_camera_view("r2:cB", "round_002", "cB", np.array([1.5, 0.2, 2.6]), center, xyz_after, all_after_ids, rng, noise_px=0.25)
+    r2 = ScanRound(round_id="round_002", label="R2 Patch", mode="patch_update", created_at=2.0, views=[vp1, vp2])
+
+    res = solve_anchored_patch_3d(
+        base_map,
+        [(2, r2)],
+        table_after,
+        valid_from_round={},
+        enforce_world_gravity=False,
+    )
+    assert res is not None, "Anchored patch solve should succeed with 2 anchored views"
+    patched_map, info = res
+    assert info["anchored_views"] == 2
+    assert info["newly_mapped"] >= 10, f"Expected >=10 newly mapped LEDs on c3, got {info}"
+    assert info["moved"] >= 10, f"Expected >=10 auto-detected moved LEDs on c2, got {info}"
+
+    by_gid = {l.global_id: l for l in patched_map.leds}
+    # 1. Untouched Strip 1 stayed bit-for-bit frozen (zero drift!)
+    for i in range(24):
+        p_after = np.array([by_gid[i].x, by_gid[i].y, by_gid[i].z])
+        assert np.linalg.norm(p_after - s1_base[i]) < 1e-9
+
+    # 2. Moved Strip 2 snapped to its new 3D position
+    moved_errs = [
+        float(np.linalg.norm(np.array([by_gid[24 + i].x, by_gid[24 + i].y, by_gid[24 + i].z]) - s2_moved[i]))
+        for i in range(14)
+        if by_gid[24 + i].source == "measured" and (24 + i) in info["valid_from_round_updates"]
+    ]
+    assert len(moved_errs) >= 10 and max(moved_errs) < 0.03
+
+    # 3. Newly added Strip 3 snapped into the exact world frame
+    new_errs = [
+        float(np.linalg.norm(np.array([by_gid[38 + i].x, by_gid[38 + i].y, by_gid[38 + i].z]) - s3_new[i]))
+        for i in range(12)
+        if by_gid[38 + i].source == "measured"
+    ]
+    assert len(new_errs) >= 10 and max(new_errs) < 0.03
+
+    # 4. Subsequent full re-solve honoring valid_from_round keeps Strip 2 at its NEW moved spot
+    full_map = solve_multi_round_3d([r1, r2], table_after, valid_from_round=info["valid_from_round_updates"])
+    full_by_gid = {l.global_id: l for l in full_map.leds if l.source == "measured"}
+    common = [g for g in range(50) if g in full_by_gid]
+    est_full = np.array([[full_by_gid[g].x, full_by_gid[g].y, full_by_gid[g].z] for g in common])
+    gt_full = np.array([xyz_after[g] for g in common])
+    assert _procrustes_rmse(est_full, gt_full) < 0.025

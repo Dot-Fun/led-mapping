@@ -601,6 +601,12 @@ def remap_project_for_pin_trims(
                     dropped_det_entries += 1
             view.detections = new_dets
 
+    # Remap per-LED valid_from_round epochs to the compacted global_ids
+    if project.valid_from_round:
+        project.valid_from_round = {
+            old_to_new_gid[g]: r for g, r in project.valid_from_round.items() if g in old_to_new_gid
+        }
+
     # Update project controllers' led_count, max_pin_leds, and bus_lengths
     for c in project.controllers:
         if c.id in trim_specs:
@@ -617,4 +623,212 @@ def remap_project_for_pin_trims(
         "removed_ghost_leds": old_total - len(new_table),
         "kept_detection_entries": kept_det_entries,
         "dropped_detection_entries": dropped_det_entries,
+    }
+
+
+def _recompute_map3d_counts(map_3d: Any) -> None:
+    """Refresh summary counts on an existing Map3DResult after in-place LED list edits."""
+    if map_3d is None:
+        return
+    measured = 0
+    interp = 0
+    single = 0
+    unmapped = 0
+    reprojs: list[float] = []
+    for l in map_3d.leds:
+        if l.source == "measured":
+            measured += 1
+            reprojs.append(float(l.reproj_error_px))
+        elif l.source == "interpolated":
+            interp += 1
+        else:
+            if l.views_count == 1:
+                single += 1
+            else:
+                unmapped += 1
+    map_3d.total_leds = len(map_3d.leds)
+    map_3d.measured_count = measured
+    map_3d.interpolated_count = interp
+    map_3d.single_view_count = single
+    map_3d.unmapped_count = unmapped
+    if reprojs:
+        import numpy as np
+        map_3d.median_reproj_px = round(float(np.median(reprojs)), 3)
+    else:
+        map_3d.median_reproj_px = 0.0
+
+
+def _compact_project_excluding(
+    project: ProjectData,
+    drop_gids: set[int],
+) -> dict[str, int]:
+    """Remove `drop_gids` from project.led_table and losslessly compact global_ids across
+    all ScanRound detections, valid_from_round epochs, and map_3d.leds.
+    """
+    from ledmap.models import LEDDescriptor
+
+    old_total = len(project.led_table)
+    new_table: list[LEDDescriptor] = []
+    old_to_new_gid: dict[int, int] = {}
+    for desc in project.led_table:
+        if desc.global_id in drop_gids:
+            continue
+        ngid = len(new_table)
+        new_table.append(
+            LEDDescriptor(
+                global_id=ngid,
+                controller_id=desc.controller_id,
+                controller_name=desc.controller_name,
+                led_index=desc.led_index,
+            )
+        )
+        old_to_new_gid[desc.global_id] = ngid
+
+    for rnd in project.rounds:
+        for view in rnd.views:
+            view.detections = {
+                old_to_new_gid[g]: cands for g, cands in view.detections.items() if g in old_to_new_gid
+            }
+
+    if project.valid_from_round:
+        project.valid_from_round = {
+            old_to_new_gid[g]: r for g, r in project.valid_from_round.items() if g in old_to_new_gid
+        }
+
+    if project.map_3d is not None:
+        new_leds = []
+        for l in project.map_3d.leds:
+            ngid = old_to_new_gid.get(l.global_id)
+            if ngid is not None:
+                l.global_id = ngid
+                new_leds.append(l)
+        project.map_3d.leds = new_leds
+        _recompute_map3d_counts(project.map_3d)
+
+    project.led_table = new_table
+    return {"old_total_leds": old_total, "new_total_leds": len(new_table), "removed_leds": old_total - len(new_table)}
+
+
+def sync_project_controllers_with_live(
+    project: ProjectData,
+    live_by_id: dict[str, WLEDController],
+    selected_live: list[WLEDController],
+) -> dict[str, Any]:
+    """Automatically reconcile project controllers & led_table with live WLED hardware:
+    - Shrunken controller (e.g. split a run onto a new box): drops vanished tail LEDs & compacts cleanly.
+    - Grown controller (e.g. plugged a new strand into a free pin): appends new LEDs at max(global_id)+1.
+    - Newly selected online controller: appends controller & its LEDs at max(global_id)+1.
+    """
+    from ledmap.models import LEDDescriptor, MappedLED3D
+
+    shrunk: list[dict[str, Any]] = []
+    grown: list[dict[str, Any]] = []
+    added: list[dict[str, Any]] = []
+    drop_gids: set[int] = set()
+    to_append_existing: list[tuple[WLEDController, int, int]] = []
+
+    existing_ids = {c.id for c in project.controllers}
+    for pc in project.controllers:
+        live = live_by_id.get(pc.id)
+        if not live:
+            continue
+        pc.ip = live.ip
+        pc.online = live.online
+        pc.bridge_only = live.bridge_only
+        if live.name:
+            pc.name = live.name
+        if live.version:
+            pc.version = live.version
+        if not live.online or live.led_count <= 0:
+            continue
+        if live.bus_lengths:
+            pc.bus_lengths = list(live.bus_lengths)
+        if live.max_pin_leds:
+            pc.max_pin_leds = live.max_pin_leds
+
+        ctrl_descs = [d for d in project.led_table if d.controller_id == pc.id]
+        cur_count = (max((d.led_index for d in ctrl_descs), default=-1) + 1) if ctrl_descs else 0
+        if live.led_count < cur_count:
+            for d in ctrl_descs:
+                if d.led_index >= live.led_count:
+                    drop_gids.add(d.global_id)
+            shrunk.append({"controller_id": pc.id, "name": pc.name, "old_count": cur_count, "new_count": live.led_count})
+            pc.led_count = live.led_count
+        elif live.led_count > cur_count:
+            to_append_existing.append((pc, cur_count, live.led_count))
+            grown.append({"controller_id": pc.id, "name": pc.name, "old_count": cur_count, "new_count": live.led_count})
+            pc.led_count = live.led_count
+        else:
+            pc.led_count = live.led_count
+
+    if drop_gids:
+        _compact_project_excluding(project, drop_gids)
+
+    # Append newly grown LEDs on existing controllers and newly selected controllers (append-only!)
+    next_gid = max((d.global_id for d in project.led_table), default=-1) + 1
+    appended_descs: list[LEDDescriptor] = []
+    for pc, old_c, new_c in to_append_existing:
+        for idx in range(old_c, new_c):
+            d = LEDDescriptor(global_id=next_gid, controller_id=pc.id, controller_name=pc.name, led_index=idx)
+            project.led_table.append(d)
+            appended_descs.append(d)
+            next_gid += 1
+
+    for sc in selected_live:
+        if sc.id in existing_ids or not sc.online or sc.led_count <= 0:
+            continue
+        project.controllers.append(sc.model_copy(deep=True))
+        existing_ids.add(sc.id)
+        added.append({"controller_id": sc.id, "name": sc.name, "led_count": sc.led_count})
+        for idx in range(sc.led_count):
+            d = LEDDescriptor(global_id=next_gid, controller_id=sc.id, controller_name=sc.name, led_index=idx)
+            project.led_table.append(d)
+            appended_descs.append(d)
+            next_gid += 1
+
+    # Sync newly appended LEDs into map_3d as unmapped (skipping temporary bridges) so Paint Unmapped lights them RED!
+    if appended_descs and project.map_3d is not None:
+        bridge_ids = {c.id for c in project.controllers if c.bridge_only}
+        existing_map_gids = {l.global_id for l in project.map_3d.leds}
+        for d in appended_descs:
+            if d.controller_id in bridge_ids or d.global_id in existing_map_gids:
+                continue
+            project.map_3d.leds.append(
+                MappedLED3D(
+                    global_id=d.global_id,
+                    controller_id=d.controller_id,
+                    controller_name=d.controller_name,
+                    led_index=d.led_index,
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    source="unmapped",
+                    views_count=0,
+                    confidence=0.0,
+                )
+            )
+        _recompute_map3d_counts(project.map_3d)
+
+    return {
+        "changed": bool(shrunk or grown or added),
+        "shrunk": shrunk,
+        "grown": grown,
+        "added": added,
+        "dropped_leds": len(drop_gids),
+        "appended_leds": len(appended_descs),
+    }
+
+
+def remove_controller_from_project(project: ProjectData, controller_id: str) -> dict[str, Any]:
+    """Cleanly remove a taken-down / retired controller from the project and compact global_ids."""
+    target = next((c for c in project.controllers if c.id == controller_id), None)
+    if target is None:
+        raise KeyError(f"Controller '{controller_id}' is not in this scene")
+    drop_gids = {d.global_id for d in project.led_table if d.controller_id == controller_id}
+    project.controllers = [c for c in project.controllers if c.id != controller_id]
+    compacted = _compact_project_excluding(project, drop_gids)
+    return {
+        "controller_id": controller_id,
+        "name": target.name,
+        **compacted,
     }

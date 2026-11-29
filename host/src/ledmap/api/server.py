@@ -30,19 +30,22 @@ from ledmap.cameras.manager import (
 )
 from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
-from ledmap.mapping.reconstruct import solve_multi_round_3d
+from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
 from ledmap.models import LEDDescriptor, ProjectData, SceneEffectSettings, StudioSettings, WLEDController
 from ledmap.storage import ProjectStore
 from ledmap.wled.ddp import DDPStreamer
 from ledmap.wled.discovery import WLEDRegistry
 from ledmap.wled.optimize import (
+    _recompute_map3d_counts,
     analyze_controller_pin_lengths,
     apply_controller_pin_trim,
     build_wled_2d_ledmap,
     inspect_wled_controller,
     optimize_wled_controller,
     remap_project_for_pin_trims,
+    remove_controller_from_project,
+    sync_project_controllers_with_live,
     upload_wled_2d_ledmap,
 )
 
@@ -312,6 +315,14 @@ class AppState:
                 detail=f"Scene '{self.project.name}' is locked — unlock it in the Scene Picker to {action}.",
             )
 
+    def backup_project_json(self) -> Path | None:
+        proj_path = self.store.project_path(self.project.name)
+        if proj_path.exists():
+            backup_path = proj_path.with_name(f"project.backup-{int(time.time())}.json")
+            backup_path.write_text(proj_path.read_text())
+            return backup_path
+        return None
+
     async def stop_paint_hold(self) -> None:
         self.paint_holding = False
         task = self._paint_hold_task
@@ -508,6 +519,14 @@ class ProjectLockRequest(BaseModel):
     locked: bool
 
 
+class ProjectDuplicateRequest(BaseModel):
+    new_name: str
+
+
+class ResetControllerRequest(BaseModel):
+    controller_id: str
+
+
 class StudioSettingsPatch(BaseModel):
     color_mode: str | None = None
     show_cameras: bool | None = None
@@ -645,6 +664,7 @@ async def set_controller_bridge(controller_id: str, req: BridgeRequest):
             prev_rot,
             state.bridge_controller_ids(),
             state.controller_bus_lengths(),
+            state.project.valid_from_round,
         )
         state.store.save(state.project)
     state.sync_engine_scene()
@@ -819,6 +839,7 @@ async def trim_controller_pins(req: TrimPinsRequest):
                     prev_rot,
                     state.bridge_controller_ids(),
                     state.controller_bus_lengths(),
+                    state.project.valid_from_round,
                 )
 
             state.store.save(state.project)
@@ -1187,7 +1208,7 @@ async def update_studio_settings(req: StudioSettingsPatch):
     patch = req.model_dump(exclude_none=True)
     if "color_mode" in patch and patch["color_mode"] not in ("live", "coverage", "controller"):
         raise HTTPException(status_code=400, detail="Invalid color_mode")
-    if "scan_mode" in patch and patch["scan_mode"] not in ("ternary_ecc", "delta_ternary", "sequential"):
+    if "scan_mode" in patch and patch["scan_mode"] not in ("ternary_ecc", "patch_update", "delta_ternary", "sequential"):
         raise HTTPException(status_code=400, detail="Invalid scan_mode")
     if "scan_brightness" in patch:
         patch["scan_brightness"] = max(40, min(255, int(patch["scan_brightness"])))
@@ -1300,6 +1321,135 @@ async def set_project_lock(name: str, req: ProjectLockRequest):
     return {"ok": True, "name": target.name, "locked": target.locked}
 
 
+@app.post("/api/projects/{name}/duplicate")
+async def duplicate_project_route(name: str, req: ProjectDuplicateRequest):
+    state.require_not_busy()
+    new_name = req.new_name.strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="New scene name cannot be empty")
+    try:
+        copied = state.store.duplicate_project(name, new_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not copied:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await state.notify_state_changed("project")
+    return {"ok": True, "name": copied.name, "locked": copied.locked}
+
+
+@app.post("/api/controllers/sync-scene")
+async def sync_controllers_to_scene():
+    """Sync live WLED hardware lengths & newly selected boxes into the active scene (shrinking,
+    growing, and appending automatically, with backup before any shrink).
+    """
+    state.require_not_busy()
+    state.require_unlocked("sync controller lengths")
+    await state.wled.refresh_all_online()
+    selected_ctrls = [c for c in state.wled.list_controllers() if c.selected and c.online]
+    if not state.project.led_table:
+        if not selected_ctrls:
+            raise HTTPException(status_code=400, detail="No online WLED controllers selected")
+        state.project.controllers = [c.model_copy(deep=True) for c in selected_ctrls]
+        state.project.led_table = state.wled.build_led_table(selected_only=True)
+        stats = {
+            "changed": True,
+            "shrunk": [],
+            "grown": [],
+            "added": [{"controller_id": c.id, "name": c.name, "led_count": c.led_count} for c in selected_ctrls],
+            "dropped_leds": 0,
+            "appended_leds": len(state.project.led_table),
+        }
+    else:
+        # Pre-backup if any online controller shrank
+        live_by_id = state.wled.controllers
+        will_shrink = any(
+            (live := live_by_id.get(pc.id)) is not None
+            and live.online
+            and 0 < live.led_count < (max((d.led_index for d in state.project.led_table if d.controller_id == pc.id), default=-1) + 1)
+            for pc in state.project.controllers
+        )
+        if will_shrink:
+            state.backup_project_json()
+        stats = sync_project_controllers_with_live(state.project, live_by_id, selected_ctrls)
+
+    if stats["changed"]:
+        if state.project.patch_start_round == 0 and state.project.map_3d is not None:
+            state.project.patch_start_round = len(state.project.rounds) + 1
+        state.store.save(state.project)
+        state.bump_project_rev()
+        state.sync_engine_scene()
+        await state.notify_state_changed("controllers")
+
+    parts = []
+    if stats["shrunk"]:
+        parts.append(f"{len(stats['shrunk'])} shrunk (-{stats['dropped_leds']} LEDs)")
+    if stats["grown"]:
+        parts.append(f"{len(stats['grown'])} grown")
+    if stats["added"]:
+        parts.append(f"+{len(stats['added'])} new box(es)")
+    summary = "Synced WLEDs: " + ", ".join(parts) if parts else "All WLED controller lengths already match this scene."
+    return {"ok": True, **stats, "summary_text": summary}
+
+
+@app.delete("/api/projects/controllers/{controller_id}")
+async def remove_controller_from_scene(controller_id: str):
+    """Remove a retired / taken-down WLED controller from the active scene cleanly (0 scans)."""
+    state.require_not_busy()
+    state.require_unlocked("remove controllers from this scene")
+    if not any(c.id == controller_id for c in state.project.controllers):
+        raise HTTPException(status_code=404, detail="Controller not in active scene")
+    await state.stop_paint_hold()
+    state.backup_project_json()
+    res = remove_controller_from_project(state.project, controller_id)
+    live = state.wled.controllers.get(controller_id)
+    if live:
+        live.selected = False
+    state.store.save(state.project)
+    state.bump_project_rev()
+    state.sync_engine_scene()
+    await state.notify_state_changed("controllers")
+    summary = f"Removed {res['name']} (-{res['removed_leds']} LEDs) from scene."
+    return {"ok": True, **res, "summary_text": summary}
+
+
+@app.post("/api/map/reset-controller")
+async def reset_controller_for_remap(req: ResetControllerRequest):
+    """Mark one controller's LEDs as stale (valid_from_round = next round) and unmapped so
+    Paint Unmapped highlights it in RED and the next Patch/Update scan cleanly re-maps it.
+    """
+    state.require_not_busy()
+    state.require_unlocked("reset a controller for re-mapping")
+    ctrl = next((c for c in state.project.controllers if c.id == req.controller_id), None)
+    if ctrl is None:
+        raise HTTPException(status_code=404, detail="Controller not in active scene")
+    await state.stop_paint_hold()
+    state.backup_project_json()
+    next_round = len(state.project.rounds) + 1
+    target_gids = {d.global_id for d in state.project.led_table if d.controller_id == req.controller_id}
+    for g in target_gids:
+        state.project.valid_from_round[g] = next_round
+    if state.project.patch_start_round == 0:
+        state.project.patch_start_round = next_round
+    if state.project.map_3d is not None:
+        for l in state.project.map_3d.leds:
+            if l.global_id in target_gids:
+                l.source = "unmapped"
+                l.x = 0.0
+                l.y = 0.0
+                l.z = 0.0
+                l.views_count = 0
+                l.reproj_error_px = 0.0
+                l.confidence = 0.0
+                l.uncertainty = 0.0
+        _recompute_map3d_counts(state.project.map_3d)
+    state.store.save(state.project)
+    state.bump_project_rev()
+    state.sync_engine_scene()
+    await state.notify_state_changed("map")
+    summary = f"Marked {ctrl.name} ({len(target_gids)} LEDs) for re-mapping — run 1–2 Update/Patch scans."
+    return {"ok": True, "controller_id": ctrl.id, "invalidated_count": len(target_gids), "summary_text": summary}
+
+
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):
     state.require_not_busy()
@@ -1368,46 +1518,35 @@ async def start_scan_round(req: ScanStartRequest):
             await state.stop_paint_hold()
             await state.engine.stop(blackout=False)
 
-            # Dynamically append any newly selected WLED controllers to the project WITHOUT renumbering
-            # existing global_ids — so you can expand to more rooms/ESP32s mid-project seamlessly!
+            # Automatically sync live WLED controllers (shrink vanished tails with backup, grow expanded
+            # pins, and append newly selected boxes at max(global_id)+1 without renumbering existing LEDs!)
             selected_ctrls = [c for c in state.wled.list_controllers() if c.selected and c.online]
             if not state.project.led_table:
                 if not selected_ctrls:
                     raise HTTPException(status_code=400, detail="No online WLED controllers selected")
-                state.project.controllers = list(selected_ctrls)
+                state.project.controllers = [c.model_copy(deep=True) for c in selected_ctrls]
                 state.project.led_table = state.wled.build_led_table(selected_only=True)
             else:
-                existing_ids = {c.id for c in state.project.controllers}
-                # Update live IPs/status/bridge settings for existing project controllers
-                for pc in state.project.controllers:
-                    live = state.wled.controllers.get(pc.id)
-                    if live:
-                        pc.ip = live.ip
-                        pc.online = live.online
-                        pc.bridge_only = live.bridge_only
-                # Append any newly selected controllers not yet in project.led_table
-                next_gid = (max((d.global_id for d in state.project.led_table), default=-1) + 1)
-                for sc in selected_ctrls:
-                    if sc.id not in existing_ids:
-                        state.project.controllers.append(sc)
-                        for idx in range(sc.led_count):
-                            state.project.led_table.append(
-                                LEDDescriptor(
-                                    global_id=next_gid,
-                                    controller_id=sc.id,
-                                    controller_name=sc.name,
-                                    led_index=idx,
-                                )
-                            )
-                            next_gid += 1
+                live_by_id = state.wled.controllers
+                will_shrink = any(
+                    (live := live_by_id.get(pc.id)) is not None
+                    and live.online
+                    and 0 < live.led_count < (max((d.led_index for d in state.project.led_table if d.controller_id == pc.id), default=-1) + 1)
+                    for pc in state.project.controllers
+                )
+                if will_shrink:
+                    state.backup_project_json()
+                sync_project_controllers_with_live(state.project, live_by_id, selected_ctrls)
 
             active_ids: list[int] | None = None
             if req.mode == "delta_ternary" and state.project.map_3d:
-                measured = [l.global_id for l in state.project.map_3d.leds if l.source == "measured"]
-                unmapped = [l.global_id for l in state.project.map_3d.leds if l.source != "measured"]
+                measured_ids = [l.global_id for l in state.project.map_3d.leds if l.source == "measured"]
+                measured_set = set(measured_ids)
+                # Scan led_table (not just map_3d.leds) so newly added & newly grown boxes are ALWAYS flashed!
+                unmapped = [d.global_id for d in state.project.led_table if d.global_id not in measured_set]
                 # Keep ~15% evenly spaced anchor LEDs for PnP lock-on + all unmapped LEDs
-                stride = max(1, len(measured) // max(24, len(measured) // 7))
-                anchors = measured[::stride]
+                stride = max(1, len(measured_ids) // max(24, len(measured_ids) // 7))
+                anchors = measured_ids[::stride]
                 active_ids = sorted(set(anchors + unmapped))
                 if not active_ids:
                     active_ids = None
@@ -1427,6 +1566,66 @@ async def start_scan_round(req: ScanStartRequest):
             )
             state.project.rounds.append(rnd)
 
+            want_patch = (
+                req.mode in ("patch_update", "delta_ternary")
+                and state.project.map_3d is not None
+                and state.project.map_3d.measured_count >= 20
+            )
+            patch_res = None
+            if want_patch:
+                if state.project.patch_start_round <= 0 or state.project.patch_start_round > round_num:
+                    state.project.patch_start_round = round_num
+                patch_rounds = [
+                    (idx, r)
+                    for idx, r in enumerate(state.project.rounds, start=1)
+                    if idx >= state.project.patch_start_round and r.enabled
+                ]
+                await state.emit_scan_progress(
+                    {
+                        "round_id": round_id,
+                        "stage": "solving",
+                        "step": 95,
+                        "total": 100,
+                        "message": f"Fast Patch Solve across {len(patch_rounds)} recent round(s) (untouched lights frozen)...",
+                    }
+                )
+                has_prior_gravity = any(
+                    bool(v.gravity_cam) for r in state.project.rounds[: max(0, state.project.patch_start_round - 1)] for v in r.views
+                )
+                patch_res = await asyncio.to_thread(
+                    solve_anchored_patch_3d,
+                    state.project.map_3d,
+                    patch_rounds,
+                    state.project.led_table,
+                    state.project.valid_from_round,
+                    state.bridge_controller_ids(),
+                    state.controller_bus_lengths(),
+                    True,
+                    8,
+                    has_prior_gravity,
+                )
+
+            if patch_res is not None:
+                patched_map, patch_info = patch_res
+                state.project.map_3d = patched_map
+                for g_m, r_m in patch_info.get("valid_from_round_updates", {}).items():
+                    state.project.valid_from_round[int(g_m)] = int(r_m)
+                state.store.save(state.project)
+                state.sync_engine_scene()
+                state.scanning = False
+                state.scan_progress = None
+                m = state.project.map_3d
+                moved_n = int(patch_info.get("moved", 0))
+                new_n = int(patch_info.get("newly_mapped", 0))
+                moved_str = f" · {moved_n} moved" if moved_n else ""
+                summary_text = (
+                    f"Patch R{round_num} ({rnd.duration_sec}s): +{new_n} new{moved_str} · "
+                    f"{m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · {m.median_reproj_px}px ({m.solve_time_sec}s)"
+                )
+                state.finish_work("ok", summary_text)
+                await state.broadcast({"type": "scan_complete", "round_id": round_id, "summary_text": summary_text})
+                return {"round": rnd.model_dump(), "map_3d": m.model_dump(), "summary_text": summary_text, "patch_info": patch_info}
+
             await state.emit_scan_progress(
                 {
                     "round_id": round_id,
@@ -1437,7 +1636,7 @@ async def start_scan_round(req: ScanStartRequest):
                 }
             )
 
-            # Automatically solve global 3D map across all rounds!
+            # Full global 3D solve across all rounds (or automatic fallback when patch couldn't anchor >=2 views)
             prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
             prev_rot = state.project.map_3d.rotation_euler_deg if state.project.map_3d else [0.0, 0.0, 0.0]
             state.project.map_3d = await asyncio.to_thread(
@@ -1450,7 +1649,9 @@ async def start_scan_round(req: ScanStartRequest):
                 prev_rot,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             state.scanning = False
@@ -1516,7 +1717,9 @@ async def undo_last_round():
                 None,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             m = state.project.map_3d
@@ -1586,7 +1789,9 @@ async def delete_round_view(round_id: str, camera_id: str):
                 prev_rot,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             m = state.project.map_3d
@@ -1622,7 +1827,9 @@ async def delete_round(round_id: str):
                 None,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             m = state.project.map_3d
@@ -1652,7 +1859,9 @@ async def solve_map(req: SolveRequest):
                 req.rotation_euler_deg,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             m = state.project.map_3d
@@ -1686,6 +1895,7 @@ async def auto_level_map():
                 [0.0, 0.0, 0.0],
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
             pts = np.array(
                 [[l.x, l.y, l.z] for l in base_map.leds if l.source == "measured" and l.component_id == 0],
@@ -1742,7 +1952,9 @@ async def auto_level_map():
                 rot_deg,
                 state.bridge_controller_ids(),
                 state.controller_bus_lengths(),
+                state.project.valid_from_round,
             )
+            state.project.patch_start_round = 0
             state.store.save(state.project)
             state.sync_engine_scene()
             state.finish_work("ok", f"Auto-leveled ({rot_deg[0]}°, {rot_deg[1]}°)")

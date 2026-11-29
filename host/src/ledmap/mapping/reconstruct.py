@@ -957,6 +957,7 @@ def solve_multi_round_3d(
     rotation_euler_deg: list[float] | None = None,
     bridge_controller_ids: set[str] | None = None,
     controller_bus_lengths: dict[str, list[int]] | None = None,
+    valid_from_round: dict[int, int] | None = None,
 ) -> Map3DResult:
     """Solve unified 3D LED coordinates + camera poses across all enabled scan rounds.
 
@@ -965,10 +966,15 @@ def solve_multi_round_3d(
     completely different location between rounds never creates false cross-round matches),
     participate fully in pose estimation and Bundle Adjustment within each round, and are
     excluded from the fused `Map3DResult.leds`, coverage stats, and 3D FX.
+
+    `valid_from_round` optionally maps `global_id -> min_1based_round_idx`, ignoring stale
+    pre-move detections of moved/re-hung LEDs while keeping all untouched LEDs in older
+    rounds active as world tie-points.
     """
     t0 = time.monotonic()
     rot_deg = rotation_euler_deg or [0.0, 0.0, 0.0]
     bridge_cids = set(bridge_controller_ids or ())
+    vfr = valid_from_round or {}
     bus_bounds_by_ctrl = _build_bus_bounds(controller_bus_lengths)
     desc_by_gid = {d.global_id: d for d in led_table}
     real_led_table = [d for d in led_table if d.controller_id not in bridge_cids]
@@ -982,12 +988,14 @@ def solve_multi_round_3d(
     for round_idx, rnd in enumerate(rounds, start=1):
         if not rnd.enabled:
             continue
-        if not bridge_gids:
+        if not bridge_gids and not vfr:
             views.extend(rnd.views)
             continue
         for v in rnd.views:
             remapped: dict[int, list[Candidate2D]] = {}
             for gid, cands in v.detections.items():
+                if gid in vfr and round_idx < vfr[gid]:
+                    continue
                 if gid in bridge_gids:
                     d = desc_by_gid[gid]
                     # Automatically scope every temporary bridge controller per scan round so
@@ -2026,3 +2034,648 @@ def solve_multi_round_3d(
         scale_meters_per_unit=scale_meters_per_unit,
         rotation_euler_deg=rot_deg,
     )
+
+
+def _run_anchored_patch_ba(
+    anchored_views: list[int],
+    views: list[ViewObservations],
+    poses: dict[int, tuple[np.ndarray, np.ndarray]],
+    Ks: dict[int, np.ndarray],
+    dists: dict[int, np.ndarray],
+    frozen_anchors: dict[int, np.ndarray],
+    anchor_inliers_by_view: dict[int, list[tuple[int, int]]],
+    target_pts: dict[int, np.ndarray],
+    target_obs: dict[int, dict[int, int]],
+    max_nfev: int = 45,
+) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], dict[int, np.ndarray]]:
+    """Fast sparse Cauchy BA optimizing ONLY the newly anchored camera poses and target LED
+    3D coordinates while keeping all untouched existing 3D anchor LEDs strictly frozen.
+    """
+    cam_list = list(anchored_views)
+    cam_idx_map = {v: i for i, v in enumerate(cam_list)}
+    pt_list = sorted(target_pts.keys())
+    pt_idx_map = {g: i for i, g in enumerate(pt_list)}
+    n_cams = len(cam_list)
+    n_pts = len(pt_list)
+
+    # Collect (cam_idx, fixed_X, u, v) for anchor observations
+    anchor_res: list[tuple[int, np.ndarray, float, float]] = []
+    for v in cam_list:
+        ci_cam = cam_idx_map[v]
+        for g, cand_i in anchor_inliers_by_view.get(v, []):
+            cands = views[v].detections.get(g)
+            if cands and cand_i < len(cands) and g in frozen_anchors:
+                anchor_res.append((ci_cam, frozen_anchors[g], float(cands[cand_i].u), float(cands[cand_i].v)))
+
+    # Collect (cam_idx, pt_idx, u, v) for target LED observations
+    target_res: list[tuple[int, int, float, float]] = []
+    for g in pt_list:
+        pi = pt_idx_map[g]
+        for v, cand_i in target_obs.get(g, {}).items():
+            if v not in cam_idx_map:
+                continue
+            cands = views[v].detections.get(g)
+            if cands and cand_i < len(cands):
+                target_res.append((cam_idx_map[v], pi, float(cands[cand_i].u), float(cands[cand_i].v)))
+
+    if not target_res or not anchor_res:
+        return poses, target_pts
+
+    x0 = np.zeros(n_cams * 6 + n_pts * 3, dtype=np.float64)
+    for i, v in enumerate(cam_list):
+        x0[i * 6 : i * 6 + 3] = poses[v][0]
+        x0[i * 6 + 3 : i * 6 + 6] = poses[v][1]
+    for i, g in enumerate(pt_list):
+        x0[n_cams * 6 + i * 3 : n_cams * 6 + i * 3 + 3] = target_pts[g]
+
+    n_a = len(anchor_res)
+    n_t = len(target_res)
+    n_res = 2 * (n_a + n_t)
+    sparsity = lil_matrix((n_res, len(x0)), dtype=int)
+    for k, (ci_cam, _, _, _) in enumerate(anchor_res):
+        r0 = 2 * k
+        sparsity[r0 : r0 + 2, ci_cam * 6 : ci_cam * 6 + 6] = 1
+    for k, (ci_cam, pi, _, _) in enumerate(target_res):
+        r0 = 2 * (n_a + k)
+        sparsity[r0 : r0 + 2, ci_cam * 6 : ci_cam * 6 + 6] = 1
+        p0 = n_cams * 6 + pi * 3
+        sparsity[r0 : r0 + 2, p0 : p0 + 3] = 1
+
+    anchor_by_cam: dict[int, tuple[np.ndarray, np.ndarray, list[int]]] = {}
+    for k, (ci_cam, Xf, u, v_px) in enumerate(anchor_res):
+        anchor_by_cam.setdefault(ci_cam, ([], [], []))[0].append(Xf)  # type: ignore[arg-type]
+        anchor_by_cam[ci_cam][1].append((u, v_px))  # type: ignore[arg-type]
+        anchor_by_cam[ci_cam][2].append(k)
+    anchor_packed = {
+        ci_cam: (np.asarray(xs, dtype=np.float64), np.asarray(uvs, dtype=np.float64), idxs)
+        for ci_cam, (xs, uvs, idxs) in anchor_by_cam.items()
+    }
+
+    target_by_cam: dict[int, tuple[list[int], list[tuple[float, float]], list[int]]] = {}
+    for k, (ci_cam, pi, u, v_px) in enumerate(target_res):
+        target_by_cam.setdefault(ci_cam, ([], [], []))[0].append(pi)
+        target_by_cam[ci_cam][1].append((u, v_px))
+        target_by_cam[ci_cam][2].append(k)
+    target_packed = {
+        ci_cam: (np.asarray(pis, dtype=int), np.asarray(uvs, dtype=np.float64), idxs)
+        for ci_cam, (pis, uvs, idxs) in target_by_cam.items()
+    }
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        out = np.empty(n_res, dtype=np.float64)
+        pts_arr = x[n_cams * 6 :].reshape(n_pts, 3) if n_pts > 0 else np.zeros((0, 3), dtype=np.float64)
+        for ci_cam, v in enumerate(cam_list):
+            rv = x[ci_cam * 6 : ci_cam * 6 + 3].reshape(3, 1)
+            tv = x[ci_cam * 6 + 3 : ci_cam * 6 + 6].reshape(3, 1)
+            Kv = Ks[v]
+            dv = dists[v]
+            if ci_cam in anchor_packed:
+                xs, uvs, idxs = anchor_packed[ci_cam]
+                proj, _ = cv2.projectPoints(xs, rv, tv, Kv, dv)
+                diff = proj.reshape(-1, 2) - uvs
+                for row_i, k in enumerate(idxs):
+                    out[2 * k] = diff[row_i, 0]
+                    out[2 * k + 1] = diff[row_i, 1]
+            if ci_cam in target_packed:
+                pis, uvs, idxs = target_packed[ci_cam]
+                proj, _ = cv2.projectPoints(pts_arr[pis], rv, tv, Kv, dv)
+                diff = proj.reshape(-1, 2) - uvs
+                for row_i, k in enumerate(idxs):
+                    r0 = 2 * (n_a + k)
+                    out[r0] = diff[row_i, 0]
+                    out[r0 + 1] = diff[row_i, 1]
+        return out
+
+    try:
+        res = least_squares(
+            residuals,
+            x0,
+            method="trf",
+            loss="cauchy",
+            f_scale=2.0,
+            jac_sparsity=sparsity,
+            x_scale="jac",
+            max_nfev=max_nfev,
+        )
+        xf = res.x
+    except Exception:
+        return poses, target_pts
+
+    new_poses = dict(poses)
+    for i, v in enumerate(cam_list):
+        new_poses[v] = (xf[i * 6 : i * 6 + 3].copy(), xf[i * 6 + 3 : i * 6 + 6].copy())
+    new_pts = dict(target_pts)
+    for i, g in enumerate(pt_list):
+        new_pts[g] = xf[n_cams * 6 + i * 3 : n_cams * 6 + i * 3 + 3].copy()
+    return new_poses, new_pts
+
+
+def solve_anchored_patch_3d(
+    existing_map: Map3DResult,
+    patch_rounds: list[tuple[int, ScanRound]],
+    led_table: list[LEDDescriptor],
+    valid_from_round: dict[int, int] | None = None,
+    bridge_controller_ids: set[str] | None = None,
+    controller_bus_lengths: dict[str, list[int]] | None = None,
+    interpolate_occluded: bool = True,
+    max_interp_gap: int = 8,
+    enforce_world_gravity: bool = True,
+) -> tuple[Map3DResult, dict[str, Any]] | None:
+    """Fast (~1-2s) incremental 3D patch solver anchored to an existing Map3DResult.
+
+    - Freezes all untouched existing `measured` LEDs (component 0) as 3D PnP anchors.
+    - Localizes new patch camera views directly in the existing leveled 3D frame.
+    - Automatically identifies BOTH unmapped/new LEDs AND previously-mapped LEDs that
+      physically moved (>= 2 anchored views disagreeing with old 3D projection by > 15 px).
+    - Triangulates, Viterbi-filters, mini-BA polishes, and spike-filters ONLY the target
+      LEDs without shifting untouched LEDs; returns None if < 2 views anchor cleanly so
+      the caller can seamlessly fall back to full `solve_multi_round_3d`.
+    """
+    t0 = time.monotonic()
+    bridge_cids = set(bridge_controller_ids or ())
+    vfr = valid_from_round or {}
+    bus_bounds_by_ctrl = _build_bus_bounds(controller_bus_lengths)
+    real_led_table = [d for d in led_table if d.controller_id not in bridge_cids]
+    real_gids = {d.global_id for d in real_led_table}
+
+    # 1. Collect frozen anchor LEDs from primary component of existing_map
+    comp_counts: dict[int, int] = defaultdict(int)
+    for l in existing_map.leds:
+        if l.source == "measured" and l.global_id in real_gids:
+            comp_counts[l.component_id] += 1
+    if not comp_counts:
+        return None
+    primary_cid = max(comp_counts, key=lambda c: comp_counts[c])
+
+    existing_measured: dict[int, np.ndarray] = {}
+    existing_led_meta: dict[int, MappedLED3D] = {}
+    for l in existing_map.leds:
+        if l.global_id not in real_gids:
+            continue
+        existing_led_meta[l.global_id] = l
+        if l.source == "measured" and l.component_id == primary_cid:
+            existing_measured[l.global_id] = np.array([l.x, l.y, l.z], dtype=np.float64)
+
+    if len(existing_measured) < 12:
+        return None
+
+    # Compute scene span & median single-LED step for scale-invariant guards
+    anchor_arr = np.array(list(existing_measured.values()), dtype=np.float64)
+    scene_span = max(float(np.linalg.norm(anchor_arr.max(axis=0) - anchor_arr.min(axis=0))), 0.1)
+    step_samples: list[float] = []
+    by_bus_anc: dict[tuple[str, int], list[LEDDescriptor]] = defaultdict(list)
+    for d in real_led_table:
+        if d.global_id in existing_measured:
+            by_bus_anc[(d.controller_id, _bus_index(bus_bounds_by_ctrl, d.controller_id, d.led_index))].append(d)
+    for descs in by_bus_anc.values():
+        descs.sort(key=lambda d: d.led_index)
+        for a, b in zip(descs, descs[1:]):
+            g = b.led_index - a.led_index
+            if 1 <= g <= 4:
+                step_samples.append(
+                    float(np.linalg.norm(existing_measured[b.global_id] - existing_measured[a.global_id])) / g
+                )
+    global_med_step = max(float(np.median(step_samples)) if step_samples else 0.025, 1e-4)
+
+    # 2. Flatten enabled patch rounds (honoring valid_from_round)
+    patch_views: list[ViewObservations] = []
+    view_round_idx: list[int] = []
+    first_patch_round_idx = min((r_idx for r_idx, rnd in patch_rounds if rnd.enabled), default=1)
+    for r_idx, rnd in patch_rounds:
+        if not rnd.enabled:
+            continue
+        for v in rnd.views:
+            filtered = {
+                gid: cands
+                for gid, cands in v.detections.items()
+                if gid in real_gids and not (gid in vfr and r_idx < vfr[gid])
+            }
+            patch_views.append(v.model_copy(update={"detections": filtered}))
+            view_round_idx.append(r_idx)
+
+    if len(patch_views) < 2:
+        return None
+
+    # 3. Localize each patch view directly into the existing leveled 3D frame via RANSAC PnP
+    expected_g = (_euler_xyz_matrix(existing_map.rotation_euler_deg or [0.0, 0.0, 0.0]) @ np.array([0.0, -1.0, 0.0])).ravel()
+    anchored: list[int] = []
+    poses: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    Ks: dict[int, np.ndarray] = {}
+    dists: dict[int, np.ndarray] = {}
+    cam_centers: dict[int, np.ndarray] = {}
+    anchor_inliers_by_view: dict[int, list[tuple[int, int]]] = {}
+
+    for vi, vo in enumerate(patch_views):
+        matches = [g for g in vo.detections if g in existing_measured and vo.detections[g]]
+        if len(matches) < 8:
+            continue
+        K = _K_from_intrinsics(vo.intrinsics)
+        dist = _dist_from_intrinsics(vo.intrinsics)
+        obj_p = np.array([existing_measured[g] for g in matches], dtype=np.float64)
+        img_p = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
+        thresh = 20.0 if vo.intrinsics.source == "estimated_fov" else 10.0
+        ok, rv, tv, inl = cv2.solvePnPRansac(
+            obj_p, img_p, K, dist, iterationsCount=400, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
+        )
+        if not ok or inl is None or len(inl) < 8:
+            continue
+        inl_idx = inl.ravel()
+        ok2, rv2, tv2 = cv2.solvePnP(
+            obj_p[inl_idx], img_p[inl_idx], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+        )
+        rv_f = rv2.ravel() if ok2 else rv.ravel()
+        tv_f = tv2.ravel() if ok2 else tv.ravel()
+        proj_chk, _ = cv2.projectPoints(obj_p[inl_idx], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+        errs = np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inl_idx], axis=1)
+        max_med = 10.0 if vo.intrinsics.source == "estimated_fov" else 6.5
+        if float(np.median(errs)) > max_med:
+            continue
+        R_f, _ = cv2.Rodrigues(rv_f)
+        if enforce_world_gravity and vo.gravity_cam and len(vo.gravity_cam) == 3:
+            gc = np.asarray(vo.gravity_cam, dtype=np.float64)
+            gcn = float(np.linalg.norm(gc))
+            if gcn > 0.1:
+                cand_gw = (R_f.T @ (gc / gcn)).ravel()
+                if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, expected_g), -1.0, 1.0)))) > 30.0:
+                    continue
+        anchored.append(vi)
+        poses[vi] = (rv_f, tv_f)
+        Ks[vi] = K
+        dists[vi] = dist
+        cam_centers[vi] = _cam_center(R_f, tv_f)
+        # Keep only tight inliers (<= 6.5 px calibrated / <= 12 px estimated_fov) as frozen anchors
+        inlier_cut = 12.0 if vo.intrinsics.source == "estimated_fov" else 6.5
+        anchor_inliers_by_view[vi] = [
+            (matches[int(idx_i)], 0) for idx_i, err_i in zip(inl_idx, errs) if float(err_i) <= inlier_cut
+        ]
+
+    if len(anchored) < 2:
+        return None
+
+    # Require real physical stereo baseline among anchored patch views (Invariant #2)
+    cam_pos_arr = np.array([cam_centers[v] for v in anchored], dtype=np.float64)
+    patch_cam_span = float(np.linalg.norm(cam_pos_arr.max(axis=0) - cam_pos_arr.min(axis=0)))
+    min_baseline = min(0.25, max(0.03, 0.04 * max(scene_span, patch_cam_span)))
+    max_pair_b = 0.0
+    for i in range(len(anchored)):
+        for j in range(i + 1, len(anchored)):
+            max_pair_b = max(max_pair_b, float(np.linalg.norm(cam_centers[anchored[i]] - cam_centers[anchored[j]])))
+    if max_pair_b < min_baseline:
+        return None
+
+    # 4. Identify target LEDs: (a) unmapped/new LEDs, and (b) auto-detected MOVED LEDs!
+    obs_views_by_gid: dict[int, list[int]] = defaultdict(list)
+    for vi in anchored:
+        for gid, cands in patch_views[vi].detections.items():
+            if cands:
+                obs_views_by_gid[gid].append(vi)
+
+    unmapped_targets: set[int] = set()
+    moved_candidates: set[int] = set()
+    for gid, vlist in obs_views_by_gid.items():
+        if len(vlist) < 2:
+            continue
+        if gid not in existing_measured:
+            unmapped_targets.add(gid)
+            continue
+        # Check whether >= 2 anchored views with stereo parallax strongly disagree with old 3D position (> 15 px)
+        X_old = existing_measured[gid]
+        disagree_views: list[int] = []
+        for vi in vlist:
+            pr = _project_point(X_old, poses[vi][0], poses[vi][1], Ks[vi], dists[vi])
+            min_e = min(float(np.hypot(pr[0] - c.u, pr[1] - c.v)) for c in patch_views[vi].detections[gid])
+            if min_e > 15.0:
+                disagree_views.append(vi)
+        if len(disagree_views) >= 2:
+            ang_dis = _triangulation_angle_deg(X_old, [cam_centers[v] for v in disagree_views])
+            if ang_dis >= 5.0:
+                moved_candidates.add(gid)
+
+    target_gids = unmapped_targets | moved_candidates
+
+    # Remove moved_candidates from anchor_inliers_by_view so BA never pulls cameras toward stale spots
+    if moved_candidates:
+        for vi in anchored:
+            anchor_inliers_by_view[vi] = [
+                (g, ci) for g, ci in anchor_inliers_by_view[vi] if g not in moved_candidates
+            ]
+
+    # 5. Triangulate, Viterbi-select, mini-BA polish, and spike-filter ONLY target LEDs
+    target_pts: dict[int, np.ndarray] = {}
+    target_obs: dict[int, dict[int, int]] = {}
+    if target_gids:
+        hyps: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]] = {}
+        for gid in sorted(target_gids):
+            hs = _enumerate_led_hypotheses(
+                gid,
+                anchored,
+                patch_views,
+                poses,
+                Ks,
+                dists,
+                max_reproj_px=12.0,
+                min_parallax_deg=5.0,
+                min_baseline=min_baseline,
+            )
+            if hs:
+                hyps[gid] = hs
+        viterbi_sel = _viterbi_select_strip_hypotheses(real_led_table, hyps)
+        target_pts = {g: val[0] for g, val in viterbi_sel.items()}
+        target_obs = {g: val[1] for g, val in viterbi_sel.items()}
+
+        if target_pts:
+            poses, target_pts = _run_anchored_patch_ba(
+                anchored,
+                patch_views,
+                poses,
+                Ks,
+                dists,
+                existing_measured,
+                anchor_inliers_by_view,
+                target_pts,
+                target_obs,
+                max_nfev=45,
+            )
+            # Refresh camera centers after mini-BA
+            for vi in anchored:
+                Rv, _ = cv2.Rodrigues(poses[vi][0])
+                cam_centers[vi] = _cam_center(Rv, poses[vi][1])
+
+            # Per-observation outlier pruning (>6 px) on target LEDs
+            pruned_any = False
+            for gid in list(target_pts.keys()):
+                obs_map = target_obs.get(gid, {})
+                if len(obs_map) <= 2:
+                    continue
+                X = target_pts[gid]
+                scored = []
+                for v, ci in obs_map.items():
+                    cand = patch_views[v].detections[gid][ci]
+                    pr = _project_point(X, poses[v][0], poses[v][1], Ks[v], dists[v])
+                    scored.append((float(np.hypot(pr[0] - cand.u, pr[1] - cand.v)), v, ci))
+                good = [(e, v, ci) for e, v, ci in scored if e <= 6.0]
+                if len(good) >= 2 and len(good) < len(scored):
+                    if _triangulation_angle_deg(X, [cam_centers[v] for _, v, _ in good]) >= 5.0:
+                        target_obs[gid] = {v: ci for _, v, ci in good}
+                        pruned_any = True
+            if pruned_any:
+                poses, target_pts = _run_anchored_patch_ba(
+                    anchored,
+                    patch_views,
+                    poses,
+                    Ks,
+                    dists,
+                    existing_measured,
+                    anchor_inliers_by_view,
+                    target_pts,
+                    target_obs,
+                    max_nfev=30,
+                )
+
+            # Confirm moved candidates strictly (clean reproj <= 5 px, parallax >= 5 deg, real physical move)
+            move_thresh = max(4.0 * global_med_step, 0.08 * existing_map.scale_meters_per_unit)
+            confirmed_moved: set[int] = set()
+            for gid in list(target_pts.keys()):
+                obs_map = target_obs.get(gid, {})
+                if len(obs_map) < 2:
+                    target_pts.pop(gid, None)
+                    target_obs.pop(gid, None)
+                    continue
+                X = target_pts[gid]
+                errs = [
+                    float(np.hypot(*(_project_point(X, poses[v][0], poses[v][1], Ks[v], dists[v]) - np.array([patch_views[v].detections[gid][ci].u, patch_views[v].detections[gid][ci].v]))))
+                    for v, ci in obs_map.items()
+                ]
+                mean_e = float(np.mean(errs))
+                ang = _triangulation_angle_deg(X, [cam_centers[v] for v in obs_map])
+                if gid in moved_candidates:
+                    disp = float(np.linalg.norm(X - existing_measured[gid]))
+                    if mean_e <= 5.0 and ang >= 5.0 and disp >= move_thresh:
+                        confirmed_moved.add(gid)
+                    else:
+                        target_pts.pop(gid, None)
+                        target_obs.pop(gid, None)
+                elif mean_e > 12.0 or ang < 3.0:
+                    target_pts.pop(gid, None)
+                    target_obs.pop(gid, None)
+
+            # Run bus-aware spike filter against combined (untouched anchors + new target points)
+            combined_pts = {g: X.copy() for g, X in existing_measured.items() if g not in confirmed_moved}
+            combined_obs: dict[int, dict[int, int]] = {g: {0: 0, 1: 0, 2: 0, 3: 0} for g in combined_pts}
+            for gid, X in target_pts.items():
+                combined_pts[gid] = X
+                combined_obs[gid] = target_obs[gid]
+            _filter_strip_jump_spikes(
+                real_led_table,
+                combined_pts,
+                combined_obs,
+                bus_bounds_by_ctrl,
+                registered_count=max(len(anchored), len(existing_map.cameras)),
+            )
+            for gid in list(target_pts.keys()):
+                if gid not in combined_pts:
+                    target_pts.pop(gid, None)
+                    target_obs.pop(gid, None)
+                    confirmed_moved.discard(gid)
+        else:
+            confirmed_moved = set()
+    else:
+        confirmed_moved = set()
+
+    newly_mapped = set(target_pts.keys()) - confirmed_moved
+    new_valid_from_round = {gid: first_patch_round_idx for gid in confirmed_moved}
+
+    # 6. Splice updated target LEDs into frozen existing_map and re-interpolate cleanly
+    all_solved_points: dict[int, tuple[np.ndarray, int, float, int, float]] = {}
+    for l in existing_map.leds:
+        if l.global_id in real_gids and l.source == "measured" and l.global_id not in target_pts:
+            all_solved_points[l.global_id] = (
+                np.array([l.x, l.y, l.z], dtype=np.float64),
+                l.views_count,
+                l.reproj_error_px,
+                l.component_id,
+                l.confidence,
+            )
+
+    for gid, X in target_pts.items():
+        obs_map = target_obs[gid]
+        errs = [
+            float(np.hypot(*(_project_point(X, poses[v][0], poses[v][1], Ks[v], dists[v]) - np.array([patch_views[v].detections[gid][ci].u, patch_views[v].detections[gid][ci].v]))))
+            for v, ci in obs_map.items()
+        ]
+        me = float(np.mean(errs)) if errs else 0.0
+        conf = float(np.clip(1.0 - me / 12.0, 0.1, 1.0)) * min(1.0, len(obs_map) / 3.0)
+        all_solved_points[gid] = (X, len(obs_map), me, primary_cid, conf)
+
+    # Re-run Stage 6 bus-aware interpolation cleanly across all real controllers
+    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
+    if interpolate_occluded and all_solved_points:
+        by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
+        for d in real_led_table:
+            by_ctrl[d.controller_id].append(d)
+        for cid, descs in by_ctrl.items():
+            descs.sort(key=lambda d: d.led_index)
+            measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
+            local_steps = []
+            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
+                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
+                    continue
+                g = pb - pa
+                if 1 <= g <= 4:
+                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
+                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
+                    if ca == cb:
+                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
+            med_step = float(np.median(local_steps)) if local_steps else 0.08
+            for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
+                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
+                    continue
+                gap = pos_b - pos_a
+                if 1 < gap <= max_interp_gap:
+                    Xa, _, _, comp_a, _ = all_solved_points[da.global_id]
+                    Xb, _, _, comp_b, _ = all_solved_points[db.global_id]
+                    if comp_a != comp_b:
+                        continue
+                    seg_len = float(np.linalg.norm(Xb - Xa))
+                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * existing_map.scale_meters_per_unit):
+                        continue
+                    for k in range(1, gap):
+                        t = k / float(gap)
+                        dk = descs[pos_a + k]
+                        Xk = (1.0 - t) * Xa + t * Xb
+                        unc = seg_len * min(t, 1.0 - t) * 0.5
+                        interpolated[dk.global_id] = (Xk, comp_a, unc)
+
+    # Assemble updated MappedLED3D list & camera poses
+    seen_in_patch: dict[int, int] = defaultdict(int)
+    for vo in patch_views:
+        for gid in vo.detections:
+            seen_in_patch[gid] += 1
+
+    mapped_leds: list[MappedLED3D] = []
+    measured_count = 0
+    interp_count = 0
+    single_view_count = 0
+    unmapped_count = 0
+    all_reproj: list[float] = []
+    for d in real_led_table:
+        gid = d.global_id
+        if gid in all_solved_points:
+            X, vc, me, comp_id, conf = all_solved_points[gid]
+            measured_count += 1
+            all_reproj.append(me)
+            mapped_leds.append(
+                MappedLED3D(
+                    global_id=gid,
+                    controller_id=d.controller_id,
+                    controller_name=d.controller_name,
+                    led_index=d.led_index,
+                    x=float(X[0]),
+                    y=float(X[1]),
+                    z=float(X[2]),
+                    source="measured",
+                    views_count=vc,
+                    reproj_error_px=round(me, 3),
+                    confidence=round(conf, 3),
+                    component_id=comp_id,
+                    uncertainty=0.0,
+                )
+            )
+        elif gid in interpolated:
+            X, comp_id, unc = interpolated[gid]
+            interp_count += 1
+            prev_vc = existing_led_meta[gid].views_count if gid in existing_led_meta else 0
+            mapped_leds.append(
+                MappedLED3D(
+                    global_id=gid,
+                    controller_id=d.controller_id,
+                    controller_name=d.controller_name,
+                    led_index=d.led_index,
+                    x=float(X[0]),
+                    y=float(X[1]),
+                    z=float(X[2]),
+                    source="interpolated",
+                    views_count=max(prev_vc, seen_in_patch.get(gid, 0)),
+                    reproj_error_px=0.0,
+                    confidence=0.35,
+                    component_id=comp_id,
+                    uncertainty=round(unc, 4),
+                )
+            )
+        else:
+            prev_vc = existing_led_meta[gid].views_count if gid in existing_led_meta else 0
+            vc = max(prev_vc, seen_in_patch.get(gid, 0))
+            if vc == 1:
+                single_view_count += 1
+            else:
+                unmapped_count += 1
+            mapped_leds.append(
+                MappedLED3D(
+                    global_id=gid,
+                    controller_id=d.controller_id,
+                    controller_name=d.controller_name,
+                    led_index=d.led_index,
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    source="unmapped",
+                    views_count=vc,
+                    confidence=0.0,
+                )
+            )
+
+    # Merge existing solved cameras + newly anchored patch cameras (dedup by view_id)
+    cam_by_vid = {c.view_id: c.model_copy(deep=True) for c in existing_map.cameras}
+    for vi in anchored:
+        rv, tv = poses[vi]
+        R, _ = cv2.Rodrigues(rv)
+        pos = _cam_center(R, tv)
+        look = (R.T @ np.array([0.0, 0.0, 1.0])).ravel()
+        up = (R.T @ np.array([0.0, -1.0, 0.0])).ravel()
+        vo = patch_views[vi]
+        inl_cnt = len(anchor_inliers_by_view.get(vi, [])) + sum(1 for obs_m in target_obs.values() if vi in obs_m)
+        cam_by_vid[vo.view_id] = SolvedCameraPose(
+            view_id=vo.view_id,
+            round_id=vo.round_id,
+            camera_id=vo.camera_id,
+            camera_name=vo.camera_name,
+            rvec=[float(x) for x in rv],
+            tvec=[float(x) for x in tv],
+            position=[float(x) for x in pos],
+            look_dir=[float(x) for x in look],
+            up_dir=[float(x) for x in up],
+            component_id=primary_cid,
+            inlier_count=inl_cnt,
+            median_reproj_px=0.0,
+        )
+
+    out_cams = list(cam_by_vid.values())
+    comp_summaries = [cs.model_copy(deep=True) for cs in existing_map.components]
+    for cs in comp_summaries:
+        if cs.component_id == primary_cid:
+            cs.led_count = sum(1 for val in all_solved_points.values() if val[3] == primary_cid)
+            cs.view_ids = [c.view_id for c in out_cams if c.component_id == primary_cid]
+            cs.median_reproj_px = round(float(np.median(all_reproj)), 3) if all_reproj else cs.median_reproj_px
+
+    updated_map = Map3DResult(
+        leds=mapped_leds,
+        cameras=out_cams,
+        components=comp_summaries,
+        total_leds=len(real_led_table),
+        measured_count=measured_count,
+        interpolated_count=interp_count,
+        single_view_count=single_view_count,
+        unmapped_count=unmapped_count,
+        bridge_led_count=existing_map.bridge_led_count,
+        median_reproj_px=round(float(np.median(all_reproj)), 3) if all_reproj else 0.0,
+        solve_time_sec=round(time.monotonic() - t0, 3),
+        scale_meters_per_unit=existing_map.scale_meters_per_unit,
+        rotation_euler_deg=list(existing_map.rotation_euler_deg),
+    )
+    info = {
+        "anchored_views": len(anchored),
+        "newly_mapped": len(newly_mapped),
+        "moved": len(confirmed_moved),
+        "valid_from_round_updates": new_valid_from_round,
+    }
+    return updated_map, info

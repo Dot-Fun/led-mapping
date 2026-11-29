@@ -114,6 +114,23 @@ class ProjectStore:
         self.save(proj)
         return proj
 
+    def duplicate_project(self, src_name: str, new_name: str) -> ProjectData | None:
+        src_safe = _safe_name(src_name)
+        new_safe = _safe_name(new_name)
+        if not (self.root / src_safe / "project.json").exists():
+            return None
+        if (self.root / new_safe / "project.json").exists():
+            raise ValueError(f"Scene '{new_safe}' already exists")
+        src = self.load(src_safe)
+        if src is None:
+            return None
+        copy_proj = src.model_copy(
+            deep=True,
+            update={"name": new_safe, "created_at": time.time(), "locked": False},
+        )
+        self.save(copy_proj)
+        return copy_proj
+
     def delete_project(self, name: str) -> bool:
         safe = _safe_name(name)
         target_dir = self.root / safe

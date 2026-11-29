@@ -87,7 +87,7 @@ class ViewObservations(BaseModel):
 class ScanRound(BaseModel):
     round_id: str
     label: str = ""
-    mode: Literal["ternary_ecc", "delta_ternary", "sequential"] = "ternary_ecc"
+    mode: Literal["ternary_ecc", "patch_update", "delta_ternary", "sequential"] = "ternary_ecc"
     created_at: float
     duration_sec: float = 0.0
     enabled: bool = True
@@ -170,7 +170,7 @@ class StudioSettings(BaseModel):
     show_cameras: bool = True
     show_pip: bool = True
     auto_pause_pip: bool = True
-    scan_mode: Literal["ternary_ecc", "delta_ternary", "sequential"] = "ternary_ecc"
+    scan_mode: Literal["ternary_ecc", "patch_update", "delta_ternary", "sequential"] = "ternary_ecc"
     scan_brightness: int = 140
     scan_settle_ms: int = 110
     walk_interval_sec: int = 8
@@ -185,3 +185,5 @@ class ProjectData(BaseModel):
     rounds: list[ScanRound] = Field(default_factory=list)
     map_3d: Map3DResult | None = None
     effect_settings: SceneEffectSettings | None = None
+    valid_from_round: dict[int, int] = Field(default_factory=dict)
+    patch_start_round: int = 0

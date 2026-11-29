@@ -160,7 +160,7 @@ export interface StudioSettings {
   show_cameras: boolean
   show_pip: boolean
   auto_pause_pip: boolean
-  scan_mode: 'ternary_ecc' | 'delta_ternary' | 'sequential'
+  scan_mode: 'ternary_ecc' | 'patch_update' | 'delta_ternary' | 'sequential'
   scan_brightness: number
   scan_settle_ms: number
   walk_interval_sec: number
