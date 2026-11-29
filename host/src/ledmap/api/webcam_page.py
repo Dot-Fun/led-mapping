@@ -143,10 +143,29 @@ def render_webcam_html() -> str:
   let frameCount = 0;
   let studioBusy = false;
   let localBusy = false;
+  let lastWorkSeq = null;
   let lastCompletionSeq = null;
   let audioCtx = null;
+  const audioBuffers = {};
+  let audioPreloading = false;
 
   const lockableButtons = [btnScan, btnMap, btnUndo, btnFx, btnFlip, btnReconnect];
+
+  function preloadVoiceClips() {
+    if (audioPreloading || !audioCtx) return;
+    audioPreloading = true;
+    ['scan_started', 'scan_complete'].forEach(function(name) {
+      fetch('/api/audio/' + name + '.mp3')
+        .then(function(r) { return r.ok ? r.arrayBuffer() : null; })
+        .then(function(ab) {
+          if (!ab || !audioCtx) return;
+          audioCtx.decodeAudioData(ab.slice(0), function(decoded) {
+            audioBuffers[name] = decoded;
+          }, function() {});
+        })
+        .catch(function() {});
+    });
+  }
 
   function unlockAudio() {
     try {
@@ -161,10 +180,31 @@ def render_webcam_html() -> str:
       src.buffer = buf;
       src.connect(audioCtx.destination);
       src.start(0);
+      preloadVoiceClips();
     } catch (_) {}
   }
 
-  function playDoneSound(isError) {
+  function playVoiceClip(name) {
+    try {
+      if (audioCtx && audioBuffers[name]) {
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(function() {});
+        }
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioBuffers[name];
+        src.connect(audioCtx.destination);
+        src.start(0);
+        return true;
+      }
+      const el = new Audio('/api/audio/' + name + '.mp3');
+      el.play().catch(function() {});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function playSynthTone(isError) {
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) {
@@ -191,6 +231,19 @@ def render_webcam_html() -> str:
         });
       }
     } catch (_) {}
+  }
+
+  function playScanStartedSound() {
+    if (!playVoiceClip('scan_started')) playSynthTone(false);
+    try { if (navigator.vibrate) navigator.vibrate([70]); } catch (_) {}
+  }
+
+  function playDoneSound(isError) {
+    if (isError) {
+      playSynthTone(true);
+    } else if (!playVoiceClip('scan_complete')) {
+      playSynthTone(false);
+    }
     try {
       if (navigator.vibrate) {
         navigator.vibrate(isError ? [180, 80, 180] : [90, 50, 140]);
@@ -208,10 +261,24 @@ def render_webcam_html() -> str:
     if (!st || typeof st !== 'object') return;
     studioBusy = !!st.busy;
     updateUiBusyState();
+    if (typeof st.work_seq === 'number') {
+      if (lastWorkSeq === null) {
+        lastWorkSeq = st.work_seq;
+      } else if (st.work_seq > lastWorkSeq) {
+        lastWorkSeq = st.work_seq;
+        if (studioBusy && (st.task === 'scan' || st.scanning)) {
+          playScanStartedSound();
+        }
+      }
+    }
     if (studioBusy) {
       const pct = typeof st.pct === 'number' && st.pct > 0 ? (' (' + st.pct + '%)') : '';
       busyBar.style.display = 'block';
-      busyBar.textContent = '⏳ Working' + pct + ': ' + (st.message || st.task || 'Studio busy...');
+      if (st.task === 'scan' || st.scanning) {
+        busyBar.textContent = '⚠ Scanning in progress — do not move cameras' + pct + (st.message ? (' · ' + st.message) : '');
+      } else {
+        busyBar.textContent = '⏳ Working' + pct + ': ' + (st.message || st.task || 'Studio busy...');
+      }
     } else {
       busyBar.style.display = 'none';
     }

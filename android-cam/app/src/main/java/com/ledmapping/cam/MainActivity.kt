@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.ToneGenerator
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -59,8 +60,11 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var localBusy: Boolean = false
     @Volatile
+    private var lastWorkSeq: Int? = null
+    @Volatile
     private var lastCompletionSeq: Int? = null
     private var statusPollJob: Job? = null
+    private var activePlayer: MediaPlayer? = null
 
     private var cameraController: CameraController? = null
     private var httpServer: CameraHttpServer? = null
@@ -240,7 +244,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun playDoneChime(isError: Boolean) {
+    private fun playRawVoiceClip(resId: Int, fallbackTone: Boolean = true) {
+        runOnUiThread {
+            try {
+                activePlayer?.let {
+                    try { it.stop() } catch (_: Throwable) {}
+                    try { it.release() } catch (_: Throwable) {}
+                }
+                activePlayer = null
+                val mp = MediaPlayer.create(this, resId)
+                if (mp != null) {
+                    activePlayer = mp
+                    mp.setOnCompletionListener { player ->
+                        try { player.release() } catch (_: Throwable) {}
+                        if (activePlayer === player) activePlayer = null
+                    }
+                    mp.setOnErrorListener { player, _, _ ->
+                        try { player.release() } catch (_: Throwable) {}
+                        if (activePlayer === player) activePlayer = null
+                        true
+                    }
+                    mp.start()
+                    txtRemote.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    return@runOnUiThread
+                }
+            } catch (_: Throwable) {
+            }
+            if (fallbackTone) {
+                playToneFallback(isError = false)
+            }
+        }
+    }
+
+    private fun playToneFallback(isError: Boolean) {
         uiScope.launch {
             try {
                 val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
@@ -265,6 +301,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun playDoneChime(isError: Boolean) {
+        if (isError) {
+            playToneFallback(isError = true)
+        } else {
+            playRawVoiceClip(R.raw.scan_complete, fallbackTone = true)
+        }
+    }
+
     private fun startStatusPolling(host: String) {
         statusPollJob?.cancel()
         statusPollJob = uiScope.launch {
@@ -280,9 +324,11 @@ class MainActivity : AppCompatActivity() {
                     if (code in 200..299 && text.isNotEmpty()) {
                         val obj = JSONObject(text)
                         val busy = obj.optBoolean("busy", false)
+                        val scanning = obj.optBoolean("scanning", false)
                         val pct = obj.optInt("pct", 0)
                         val msg = obj.optString("message", "")
                         val task = obj.optString("task", "")
+                        val workSeq = obj.optInt("work_seq", 0)
                         val seq = obj.optInt("completion_seq", 0)
                         val doneStatus = obj.optString("last_completion_status", "ok")
                         val doneMsg = obj.optString("last_completion_message", "")
@@ -290,12 +336,26 @@ class MainActivity : AppCompatActivity() {
                         studioBusy = busy
                         updateUiBusyState()
 
+                        val prevWork = lastWorkSeq
+                        if (prevWork == null) {
+                            lastWorkSeq = workSeq
+                        } else if (workSeq > prevWork) {
+                            lastWorkSeq = workSeq
+                            if (busy && (scanning || task == "scan")) {
+                                playRawVoiceClip(R.raw.scan_started, fallbackTone = false)
+                            }
+                        }
+
                         if (busy) {
                             val pctStr = if (pct > 0) " ($pct%)" else ""
-                            val label = msg.ifEmpty { task.ifEmpty { "Studio busy..." } }
+                            val label = if (scanning || task == "scan") {
+                                "⚠ Scanning in progress — do not move cameras$pctStr" + if (msg.isNotEmpty()) " · $msg" else ""
+                            } else {
+                                "⏳ Working$pctStr: " + msg.ifEmpty { task.ifEmpty { "Studio busy..." } }
+                            }
                             runOnUiThread {
                                 txtRemote.setTextColor(0xFFFDE68A.toInt())
-                                txtRemote.text = "⏳ Working$pctStr: $label"
+                                txtRemote.text = label
                             }
                         } else {
                             val prev = lastCompletionSeq
@@ -507,6 +567,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        statusPollJob?.cancel()
+        activePlayer?.let {
+            try { it.stop() } catch (_: Throwable) {}
+            try { it.release() } catch (_: Throwable) {}
+        }
+        activePlayer = null
         uiScope.cancel()
         beacon?.stop()
         httpServer?.stop()

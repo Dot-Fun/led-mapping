@@ -28,8 +28,10 @@ final class MainViewController: UIViewController {
     private var studioHostUrl: String?
     private var studioBusy = false
     private var localBusy = false
+    private var lastWorkSeq: Int?
     private var lastCompletionSeq: Int?
     private var statusPollTask: Task<Void, Never>?
+    private var audioPlayer: AVAudioPlayer?
     private var dimmed = false
     private var savedBrightness: CGFloat = UIScreen.main.brightness
 
@@ -358,8 +360,33 @@ final class MainViewController: UIViewController {
     }
 
     @MainActor
+    private func playVoiceClip(_ name: String, fallbackSystemSound: SystemSoundID? = nil) {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {}
+        if let url = Bundle.main.url(forResource: name, withExtension: "mp3")
+            ?? Bundle.main.url(forResource: name, withExtension: "mp3", subdirectory: "Sounds") {
+            do {
+                let player = try AVAudioPlayer(contentsOf: url)
+                player.prepareToPlay()
+                player.play()
+                self.audioPlayer = player
+                return
+            } catch {}
+        }
+        if let sid = fallbackSystemSound {
+            AudioServicesPlaySystemSound(sid)
+        }
+    }
+
+    @MainActor
     private func playDoneChime(isError: Bool) {
-        AudioServicesPlaySystemSound(isError ? 1053 : 1025)
+        if isError {
+            AudioServicesPlaySystemSound(1053)
+        } else {
+            playVoiceClip("scan_complete", fallbackSystemSound: 1025)
+        }
         notifyHaptic.notificationOccurred(isError ? .error : .success)
     }
 
@@ -388,9 +415,11 @@ final class MainViewController: UIViewController {
     @MainActor
     private func applyStudioStatus(_ obj: [String: Any]) {
         let busy = (obj["busy"] as? Bool) ?? false
+        let scanning = (obj["scanning"] as? Bool) ?? false
         let pct = (obj["pct"] as? Int) ?? 0
         let msg = (obj["message"] as? String) ?? ""
         let task = (obj["task"] as? String) ?? ""
+        let workSeq = (obj["work_seq"] as? Int) ?? 0
         let seq = (obj["completion_seq"] as? Int) ?? 0
         let doneStatus = (obj["last_completion_status"] as? String) ?? "ok"
         let doneMsg = (obj["last_completion_message"] as? String) ?? ""
@@ -398,11 +427,27 @@ final class MainViewController: UIViewController {
         studioBusy = busy
         updateUiBusyState()
 
+        if let prevWork = lastWorkSeq {
+            if workSeq > prevWork {
+                lastWorkSeq = workSeq
+                if busy && (scanning || task == "scan") {
+                    playVoiceClip("scan_started")
+                }
+            }
+        } else {
+            lastWorkSeq = workSeq
+        }
+
         if busy {
             let pctStr = pct > 0 ? " (\(pct)%)" : ""
-            let label = !msg.isEmpty ? msg : (!task.isEmpty ? task : "Studio busy...")
             lblRemote.textColor = UIColor(hex: 0xFDE68A)
-            lblRemote.text = "⏳ Working\(pctStr): \(label)"
+            if scanning || task == "scan" {
+                let tail = !msg.isEmpty ? " · \(msg)" : ""
+                lblRemote.text = "⚠ Scanning in progress — do not move cameras\(pctStr)\(tail)"
+            } else {
+                let label = !msg.isEmpty ? msg : (!task.isEmpty ? task : "Studio busy...")
+                lblRemote.text = "⏳ Working\(pctStr): \(label)"
+            }
         } else {
             if let prev = lastCompletionSeq {
                 if seq > prev {

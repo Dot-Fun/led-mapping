@@ -13,20 +13,33 @@
 		30181C119C5BF8A943465E5A /* CameraHttpServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3150E5DB8EBE3AC7EF6CEB92 /* CameraHttpServer.swift */; };
 		7406422C87B496C77E6FD834 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 627E246E8D7D97D8BDDEB3E0 /* Assets.xcassets */; };
 		77AC8A245868A754CCAEB4EE /* DiscoveryBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0DC70EFB88801F8A7FFD454 /* DiscoveryBeacon.swift */; };
+		B5B5FC9D027939059BC3D1A2 /* scan_complete.mp3 in Resources */ = {isa = PBXBuildFile; fileRef = B91304C315D75E48CB8F35D9 /* scan_complete.mp3 */; };
+		F78A3BA25956BD2E80D5FFE2 /* scan_started.mp3 in Resources */ = {isa = PBXBuildFile; fileRef = 1FA757A5D8075DC6EF69B107 /* scan_started.mp3 */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		0151BA4AC211AD76776BFA17 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		0D6AA33D5AE17E36FCECF132 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		1FA757A5D8075DC6EF69B107 /* scan_started.mp3 */ = {isa = PBXFileReference; lastKnownFileType = audio.mp3; path = scan_started.mp3; sourceTree = "<group>"; };
 		3150E5DB8EBE3AC7EF6CEB92 /* CameraHttpServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraHttpServer.swift; sourceTree = "<group>"; };
 		627E246E8D7D97D8BDDEB3E0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B0DC70EFB88801F8A7FFD454 /* DiscoveryBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryBeacon.swift; sourceTree = "<group>"; };
+		B91304C315D75E48CB8F35D9 /* scan_complete.mp3 */ = {isa = PBXFileReference; lastKnownFileType = audio.mp3; path = scan_complete.mp3; sourceTree = "<group>"; };
 		D4F8A385BBD590F8A0BFD4EE /* CameraController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraController.swift; sourceTree = "<group>"; };
 		D7D4BF41CB2BFCD9F2B6A952 /* MainViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
-		E610A21B89508B4D64A45F31 /* LEDMapCam.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LEDMapCam.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E610A21B89508B4D64A45F31 /* LEDMapCam.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = LEDMapCam.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+		051810B3EEEE047405592FD0 /* Sounds */ = {
+			isa = PBXGroup;
+			children = (
+				B91304C315D75E48CB8F35D9 /* scan_complete.mp3 */,
+				1FA757A5D8075DC6EF69B107 /* scan_started.mp3 */,
+			);
+			path = Sounds;
+			sourceTree = "<group>";
+		};
 		442AC77A384895266B71C56B = {
 			isa = PBXGroup;
 			children = (
@@ -53,6 +66,7 @@
 				B0DC70EFB88801F8A7FFD454 /* DiscoveryBeacon.swift */,
 				0D6AA33D5AE17E36FCECF132 /* Info.plist */,
 				D7D4BF41CB2BFCD9F2B6A952 /* MainViewController.swift */,
+				051810B3EEEE047405592FD0 /* Sounds */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -117,6 +131,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				7406422C87B496C77E6FD834 /* Assets.xcassets in Resources */,
+				B5B5FC9D027939059BC3D1A2 /* scan_complete.mp3 in Resources */,
+				F78A3BA25956BD2E80D5FFE2 /* scan_started.mp3 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -271,7 +287,6 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = V87NW7PQ48;
 				INFOPLIST_FILE = Sources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -292,7 +307,6 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = V87NW7PQ48;
 				INFOPLIST_FILE = Sources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (

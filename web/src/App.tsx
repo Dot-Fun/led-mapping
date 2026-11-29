@@ -11,7 +11,7 @@ import type {
   WLEDController,
   WLEDDiagnostics,
 } from './types'
-import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete } from './utils/sound'
+import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanStarted } from './utils/sound'
 
 type DrawerMode = 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed'
 
@@ -219,6 +219,9 @@ export default function App() {
               }
             }
           } else if (msg.type === 'scan_progress') {
+            if (msg.stage === 'starting') {
+              playScanStarted(sfxRef.current)
+            }
             applyProgress(msg)
           } else if (msg.type === 'scan_complete') {
             setScanMsg(`Round ${msg.round_id} stitched`)

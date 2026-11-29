@@ -269,10 +269,18 @@ def test_studio_busy_status_and_phone_completion_chime():
     assert sd["last_completion_status"] == "ok"
     assert sd["last_completion_message"] == "R99: 500/500 LEDs"
 
-    # /cam page includes busy lock + Web Audio completion chime
+    # /cam page includes busy lock + Terran advisor voice playback
     r_cam = client.get("/cam")
     assert r_cam.status_code == 200
     assert "playDoneSound" in r_cam.text
+    assert "playScanStartedSound" in r_cam.text
     assert "applyStudioStatus" in r_cam.text
     assert "is-busy" in r_cam.text
+
+    # /api/audio serves both Terran advisor MP3 clips
+    for clip in ("scan_started.mp3", "scan_complete.mp3"):
+        ra = client.get(f"/api/audio/{clip}")
+        assert ra.status_code == 200
+        assert ra.headers["content-type"].startswith("audio/mpeg")
+        assert len(ra.content) > 5000
 

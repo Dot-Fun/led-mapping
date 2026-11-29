@@ -64,6 +64,7 @@ class AppState:
         self.busy_stage: str = ""
         self.busy_pct: int = 0
         self.busy_message: str = ""
+        self.work_seq: int = 0
         self.completion_seq: int = 0
         self.last_completion_status: str = ""
         self.last_completion_message: str = ""
@@ -194,6 +195,7 @@ class AppState:
         self.busy_stage = stage
         self.busy_pct = pct
         self.busy_message = message
+        self.work_seq += 1
 
     def finish_work(self, status: str = "ok", message: str = "") -> None:
         self.busy = False
@@ -213,6 +215,7 @@ class AppState:
             "stage": self.busy_stage,
             "pct": self.busy_pct,
             "message": self.busy_message,
+            "work_seq": self.work_seq,
             "completion_seq": self.completion_seq,
             "last_completion_status": self.last_completion_status,
             "last_completion_message": self.last_completion_message,
@@ -606,6 +609,24 @@ async def proxy_camera_preview(camera_id: str):
 @app.get("/cam", response_class=HTMLResponse)
 async def webcam_page():
     return render_webcam_html()
+
+
+AUDIO_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+@app.get("/api/audio/{clip_name}")
+async def get_audio_clip(clip_name: str):
+    allowed = {"scan_started.mp3", "scan_complete.mp3"}
+    if clip_name not in allowed:
+        raise HTTPException(status_code=404, detail="Unknown audio clip")
+    path = AUDIO_ASSETS_DIR / clip_name
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Audio clip missing")
+    return FileResponse(
+        path=str(path),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/api/status")

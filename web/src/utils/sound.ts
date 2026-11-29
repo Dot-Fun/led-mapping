@@ -32,17 +32,36 @@ function tone(freq: number, startOffset: number, duration: number, peakGain: num
   osc.stop(now + duration + 0.02)
 }
 
+function playVoiceClip(clip: 'scan_started' | 'scan_complete', onFallback?: () => void) {
+  if (typeof window === 'undefined') return
+  try {
+    const audio = new Audio(`/api/audio/${clip}.mp3`)
+    audio.play().catch(() => {
+      if (onFallback) onFallback()
+    })
+  } catch {
+    if (onFallback) onFallback()
+  }
+}
+
 export function playLedPing(enabled: boolean) {
   if (!enabled) return
   tone(880, 0, 0.11, 0.045, 'triangle')
   tone(1318.5, 0.03, 0.12, 0.03, 'sine')
 }
 
+export function playScanStarted(enabled: boolean) {
+  if (!enabled) return
+  playVoiceClip('scan_started')
+}
+
 export function playScanComplete(enabled: boolean) {
   if (!enabled) return
-  tone(523.25, 0, 0.16, 0.05, 'triangle')
-  tone(659.25, 0.08, 0.18, 0.05, 'triangle')
-  tone(783.99, 0.16, 0.28, 0.055, 'sine')
+  playVoiceClip('scan_complete', () => {
+    tone(523.25, 0, 0.16, 0.05, 'triangle')
+    tone(659.25, 0.08, 0.18, 0.05, 'triangle')
+    tone(783.99, 0.16, 0.28, 0.055, 'sine')
+  })
 }
 
 export function playLevelSnap(enabled: boolean) {
