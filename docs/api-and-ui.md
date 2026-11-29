@@ -31,7 +31,7 @@ Once `project.led_table` exists, `POST /api/scan/start` refreshes `ip`/`online` 
 
 ## 2. FastAPI REST & WebSocket Contract
 
-Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WLEDRegistry` + `CameraFleetManager` + `HttpsSidecar` (`:8443`, bound to `LEDMAP_BIND_HOST`, default `127.0.0.1`; disabled when `LEDMAP_DISABLE_HTTPS=1`), syncs the effect scene, and cleanly stops engine/fleet/DDP on shutdown. The browser API is same-origin: cross-origin writes (`403`) and WebSockets (`1008`) are rejected, while native camera clients without a browser `Origin` header remain supported. Forwarded `X-Forwarded-Proto`/`X-Forwarded-Host` headers are strictly validated (`400` on malformed values). Camera routes use `{camera_id:path}` so IDs containing colons or slashes route safely. Browser-camera JPEG uploads are capped at 20 MiB for captures and 4 MiB for previews (`413` on oversize).
+Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WLEDRegistry` + `CameraFleetManager` + `HttpsSidecar` (`:8443`, bound to `LEDMAP_BIND_HOST`, default `127.0.0.1`; disabled when `LEDMAP_DISABLE_HTTPS=1`), syncs the effect scene, and cleanly stops engine/fleet/DDP on shutdown. The browser API is same-origin (matching scheme and host): cross-origin writes (`403`) and WebSockets (`1008`) are rejected, while native camera clients without a browser `Origin` header remain supported. Forwarded `X-Forwarded-Proto`/`X-Forwarded-Host` headers are strictly validated (`400` on malformed values). Camera routes use `{camera_id:path}` so IDs containing colons or slashes route safely. Browser-camera JPEG uploads are capped at 20 MiB for captures and 4 MiB for previews (`413` on oversize).
 
 ### REST Endpoints
 
@@ -91,13 +91,13 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `GET /api/webcam/{camera_id:path}/poll` | Same-origin HTTPS long-poll (15 s) returning `capture`/`config`/`noop` commands (avoids iOS 15 `wss://` self-signed cert blocks). |
 | | `POST /api/webcam/{camera_id:path}/frame` | Uploads a fresh full-res JPEG frame (`req_id`, `ts_ns`, `w`, `h`) resolving `capture_single()`. |
 | | `POST /api/webcam/{camera_id:path}/preview-frame` | Uploads throttled ~480 px preview JPEG + optional `gx/gy/gz` gravity for Studio PIP & heartbeat. |
-| | `GET /install` | Auto-detecting mobile landing page (optional `?platform=ios\|android`): serves Android APK download on Android, or Instant iPhone Web Cam (`:8443/cam`) + optional iOS OTA (`itms-services://` over HTTPS) / `.ipa` download on iPhone & iPad. |
+| | `GET /install` | Auto-detecting mobile landing page (optional `?platform=ios\|android`): serves Android APK download on Android, or Instant iPhone Web Cam (same-origin `{origin}/cam` over HTTPS/Tailscale Serve, or `:8443/cam` over plain HTTP) + optional iOS OTA (`itms-services://` over HTTPS) / `.ipa` download on iPhone & iPad. |
 | | `GET /download/ledmap-cam.apk` | Serves `android-cam/app/build/outputs/apk/debug/app-debug.apk`. |
 | | `GET /download/ledmap-cam.ipa` | Serves `ios-cam/build/ledmap-cam.ipa` (exported via `scripts/install-ios.sh --export-ipa`). |
 | | `GET /download/ios-manifest.plist` | Dynamically generates Apple OTA `manifest.plist` pointing at `<origin>/download/ledmap-cam.ipa`. |
 | | `GET /api/apk-version` | Returns `{available, build_id (sha256[:12]), mtime, size_bytes, download_path}`. |
-| | `GET /api/install-urls` | Returns `{apk_available, size_mb, ipa_available, ipa_size_mb, https_port, https_active, urls: [{label, ip, url}]}` including `https://<lan-ip>:8443/cam` + LAN/Tailnet `/install`. |
-| | `GET /api/install-qr.png?url=...` | Generates PNG QR code for `url`. |
+| | `GET /api/install-urls` | Request- and Tailscale-Serve-aware URL list `{apk_available, size_mb, ipa_available, ipa_size_mb, https_port, https_active, urls: [{label, ip, url}]}`. Leads with the validated HTTPS request origin and/or active `tailscale serve status --json` HTTPS proxy (`{origin}/cam` and `{origin}/install`, 5s cache). Direct LAN `:8780/install` (and `:8443/cam` only when `https_active`) are included only when `LEDMAP_BIND_HOST` is non-loopback. |
+| | `GET /api/install-qr.png?url=...` | Generates PNG QR code for `url` (max 2048 chars, `400` if empty or oversized). |
 
 ### WebSocket `/ws` Messages (Server -> Client)
 

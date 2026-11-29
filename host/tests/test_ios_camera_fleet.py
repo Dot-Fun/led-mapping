@@ -101,6 +101,9 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     fake_apk.write_bytes(b"PK\x03\x04fake-apk-bytes")
     monkeypatch.setattr(srv, "IPA_PATH", fake_ipa)
     monkeypatch.setattr(srv, "APK_PATH", fake_apk)
+    monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.setattr(srv.state, "https_sidecar", None)
+    monkeypatch.setattr(srv, "_discover_tailscale_serve_origin", lambda port=8780: None)
 
     client = TestClient(srv.app)
 
@@ -117,7 +120,7 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     assert ":8443/cam" in r_ios_http.text
     assert "/download/ledmap-cam.ipa" in r_ios_http.text
 
-    # iPhone UA over HTTPS -> Instant Web Cam (/cam) + Apple 1-tap itms-services OTA link
+    # iPhone UA over HTTPS -> Instant Web Cam (same-origin https://.../cam, NOT :8443) + Apple 1-tap itms-services OTA link
     r_ios_https = client.get(
         "/install",
         headers={
@@ -127,7 +130,8 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
         },
     )
     assert r_ios_https.status_code == 200
-    assert 'href="/cam"' in r_ios_https.text
+    assert 'href="https://studio.example.ts.net/cam"' in r_ios_https.text
+    assert ":8443/cam" not in r_ios_https.text
     assert "itms-services://?action=download-manifest&url=" in r_ios_https.text
     assert "studio.example.ts.net" in r_ios_https.text
 
@@ -140,13 +144,28 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     assert "https://studio.example.ts.net/download/ledmap-cam.ipa" in r_plist.text
     assert "com.ledmapping.cam" in r_plist.text
 
-    # /api/install-urls advertises both APK and IPA availability plus HTTPS Web Cam URL
-    r_urls = client.get("/api/install-urls")
+    # /api/install-urls over forwarded HTTPS on loopback returns ONLY the validated HTTPS origin URLs
+    r_urls = client.get(
+        "/api/install-urls",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example.ts.net"},
+    )
     assert r_urls.status_code == 200
     payload = r_urls.json()
     assert payload["apk_available"] is True
     assert payload["ipa_available"] is True
-    assert any(u["url"].endswith(":8443/cam") for u in payload["urls"])
+    url_list = [u["url"] for u in payload["urls"]]
+    assert url_list == [
+        "https://studio.example.ts.net/cam",
+        "https://studio.example.ts.net/install",
+    ]
+    assert not any(":8443" in u or u.startswith("http://") for u in url_list)
+
+    # /api/install-qr.png generates PNG for valid URL and rejects oversized inputs
+    r_qr = client.get("/api/install-qr.png", params={"url": "https://studio.example.ts.net/cam"})
+    assert r_qr.status_code == 200
+    assert r_qr.headers["content-type"] == "image/png"
+    r_qr_huge = client.get("/api/install-qr.png", params={"url": "https://studio.example.ts.net/" + ("a" * 2100)})
+    assert r_qr_huge.status_code == 400
 
     # /cam serves standalone Safari Web Cam page
     r_cam = client.get("/cam")
@@ -221,14 +240,131 @@ def test_api_rejects_cross_origin_writes_and_oversized_webcam_frames():
     assert invalid_len.status_code == 400
 
     assert server._same_origin("https://studio.example.ts.net", "studio.example.ts.net")
+    assert server._same_origin("https://studio.example.ts.net", "studio.example.ts.net", expected_scheme="https")
+    assert not server._same_origin("http://studio.example.ts.net", "studio.example.ts.net", expected_scheme="https")
     assert not server._same_origin("https://attacker.example", "studio.example.ts.net")
     assert not server._same_origin("null", "studio.example.ts.net")
     assert not server._same_origin("https://", "")
+
+    # Scheme mismatch: HTTP Origin against HTTPS request (X-Forwarded-Proto: https) is rejected
+    downgraded_post = client.post(
+        "/api/webcam/register",
+        json={"id": "blocked-scheme", "name": "Blocked Scheme"},
+        headers={
+            "Origin": "http://studio.example.ts.net",
+            "Host": "studio.example.ts.net",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert downgraded_post.status_code == 403
+
+    matching_https_post = client.post(
+        "/api/webcam/register",
+        json={"id": "ios-web:httpsok", "name": "HTTPS OK"},
+        headers={
+            "Origin": "https://studio.example.ts.net",
+            "Host": "studio.example.ts.net",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert matching_https_post.status_code == 200
 
     with pytest.raises(WebSocketDisconnect) as closed:
         with client.websocket_connect("/ws", headers={"Origin": "https://attacker.example"}):
             pass
     assert closed.value.code == 1008
+
+    with pytest.raises(WebSocketDisconnect) as closed_scheme:
+        with client.websocket_connect(
+            "/ws",
+            headers={
+                "Origin": "http://studio.example.ts.net",
+                "Host": "studio.example.ts.net",
+                "X-Forwarded-Proto": "https",
+            },
+        ):
+            pass
+    assert closed_scheme.value.code == 1008
+
+    with client.websocket_connect(
+        "/ws",
+        headers={
+            "Origin": "https://studio.example.ts.net",
+            "Host": "studio.example.ts.net",
+            "X-Forwarded-Proto": "https",
+        },
+    ) as ws_ok:
+        first_msg = json.loads(ws_ok.receive_text())
+        assert first_msg["type"] == "sync_status"
+
+
+def test_install_urls_tailscale_serve_and_lan_opt_in(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    import ledmap.api.server as srv
+
+    client = TestClient(srv.app)
+
+    # 1. Local http://127.0.0.1:8780 request detects active Tailscale Serve HTTPS origin cleanly
+    ts_payload = json.dumps(
+        {
+            "TCP": {"443": {"HTTPS": True}},
+            "Web": {
+                "studio.example.ts.net:443": {
+                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8780"}}
+                }
+            },
+        }
+    )
+    monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.setattr(srv.state, "https_sidecar", None)
+    monkeypatch.setattr(srv, "_TAILSCALE_SERVE_CACHE", (0.0, 0, None))
+    monkeypatch.setattr(srv.shutil, "which", lambda name: "/usr/bin/tailscale" if name == "tailscale" else None)
+    monkeypatch.setattr(
+        srv.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=ts_payload,
+            stderr="Warning: client version mismatch\n",
+        ),
+    )
+
+    r_local = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+    assert r_local.status_code == 200
+    local_urls = [u["url"] for u in r_local.json()["urls"]]
+    assert local_urls == [
+        "https://studio.example.ts.net/cam",
+        "https://studio.example.ts.net/install",
+    ]
+    assert not any(":8443" in u or u.startswith("http://") for u in local_urls)
+
+    # 2. Trusted LAN opt-in (LEDMAP_BIND_HOST=0.0.0.0) with active sidecar advertises LAN :8443/cam + :8780/install
+    monkeypatch.setenv("LEDMAP_BIND_HOST", "0.0.0.0")
+    monkeypatch.setattr(srv, "_TAILSCALE_SERVE_CACHE", (0.0, 0, None))
+    monkeypatch.setattr(srv, "_discover_tailscale_serve_origin", lambda port=8780: None)
+    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=True))
+
+    r_lan = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+    assert r_lan.status_code == 200
+    lan_urls = [u["url"] for u in r_lan.json()["urls"]]
+    assert any(u.endswith(":8443/cam") for u in lan_urls)
+    assert any(u.endswith(":8780/install") for u in lan_urls)
+
+    # 3. Trusted LAN opt-in with HTTPS sidecar disabled omits dead :8443/cam URL
+    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=False))
+    r_lan_no_tls = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+    assert r_lan_no_tls.status_code == 200
+    lan_no_tls_urls = [u["url"] for u in r_lan_no_tls.json()["urls"]]
+    assert not any(":8443/cam" in u for u in lan_no_tls_urls)
+    assert any(u.endswith(":8780/install") for u in lan_no_tls_urls)
+
+    # 4. Poisoned X-Forwarded-Host on /api/install-urls is rejected with 400
+    r_bad = client.get(
+        "/api/install-urls",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example/<script>"},
+    )
+    assert r_bad.status_code == 400
 
 
 def test_https_sidecar_bind_host_defaults_and_env(tmp_path, monkeypatch):

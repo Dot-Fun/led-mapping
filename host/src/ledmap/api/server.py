@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import io
 import json
+import os
+import shutil
 import socket
 import subprocess
 import time
@@ -421,7 +423,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="3D WLED Mapping Studio", lifespan=lifespan)
 
 
-def _same_origin(origin: str, host: str) -> bool:
+def _same_origin(origin: str, host: str, expected_scheme: str | None = None) -> bool:
     host = host.strip()
     if not host:
         return False
@@ -429,9 +431,14 @@ def _same_origin(origin: str, host: str) -> bool:
         parsed = urlsplit(origin)
     except ValueError:
         return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if expected_scheme is not None:
+        exp = expected_scheme.strip().lower()
+        if exp not in {"http", "https"} or parsed.scheme != exp:
+            return False
     return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.netloc)
+        bool(parsed.netloc)
         and not parsed.path
         and not parsed.query
         and not parsed.fragment
@@ -443,10 +450,12 @@ def _same_origin(origin: str, host: str) -> bool:
 @app.middleware("http")
 async def reject_cross_origin_writes(request: Request, call_next):
     origin = request.headers.get("origin")
-    if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and not _same_origin(
-        origin, request.headers.get("host", "")
-    ):
-        return Response(status_code=403, content="Cross-origin request rejected")
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and origin:
+        req_scheme = (
+            request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+        ).split(",")[0].strip().lower()
+        if not _same_origin(origin, request.headers.get("host", ""), expected_scheme=req_scheme):
+            return Response(status_code=403, content="Cross-origin request rejected")
     return await call_next(request)
 
 
@@ -1818,7 +1827,136 @@ async def stop_effect(blackout: bool = False):
 
 # ── Wi-Fi / Tailnet Android APK Distribution & QR Codes ────────────────────
 
-def _discover_host_urls(port: int = 8780) -> list[dict[str, str]]:
+_TAILSCALE_SERVE_CACHE: tuple[float, int, str | None] = (0.0, 0, None)
+_TAILSCALE_SERVE_TTL_SEC = 5.0
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    return h in {"", "localhost", "::1"} or h.startswith("127.")
+
+
+def _is_loopback_bind(bind_host: str | None = None) -> bool:
+    raw = bind_host if bind_host is not None else os.environ.get("LEDMAP_BIND_HOST", "")
+    return _is_loopback_host(raw)
+
+
+def _validate_origin(proto: str, host: str) -> str | None:
+    proto = proto.strip().lower()
+    host = host.strip()
+    if not host or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]" for c in host):
+        return None
+    try:
+        parsed = urlsplit(f"//{host}")
+    except ValueError:
+        return None
+    if (
+        proto not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+    ):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if (proto == "https" and port == 443) or (proto == "http" and port == 80):
+        raw_host = parsed.hostname
+        host = f"[{raw_host}]" if ":" in raw_host else raw_host
+    return f"{proto}://{host}"
+
+
+def _parse_tailscale_serve_origin(raw_json: str, port: int = 8780) -> str | None:
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    tcp_map = data.get("TCP") if isinstance(data.get("TCP"), dict) else {}
+    web_map = data.get("Web") if isinstance(data.get("Web"), dict) else {}
+    for host_port, web_cfg in web_map.items():
+        if not isinstance(host_port, str) or not isinstance(web_cfg, dict):
+            continue
+        handlers = web_cfg.get("Handlers")
+        if not isinstance(handlers, dict):
+            continue
+        matches_target = False
+        for mount_path, handler in handlers.items():
+            if mount_path not in {"/", ""}:
+                continue
+            if not isinstance(handler, dict):
+                continue
+            proxy = handler.get("Proxy")
+            if not isinstance(proxy, str) or not proxy.strip():
+                continue
+            proxy_str = proxy.strip()
+            if "://" not in proxy_str:
+                proxy_str = f"http://{proxy_str}"
+            try:
+                p_url = urlsplit(proxy_str)
+                p_port = p_url.port
+            except ValueError:
+                continue
+            if _is_loopback_host(p_url.hostname) and p_port == port:
+                matches_target = True
+                break
+        if not matches_target:
+            continue
+        try:
+            parsed_hp = urlsplit(f"//{host_port.strip()}")
+            hp_port = parsed_hp.port
+            hp_host = parsed_hp.hostname
+        except ValueError:
+            continue
+        if not hp_host or _is_loopback_host(hp_host):
+            continue
+        port_str = str(hp_port) if hp_port is not None else "443"
+        tcp_entry = tcp_map.get(port_str) if isinstance(tcp_map.get(port_str), dict) else {}
+        is_https = bool(tcp_entry.get("HTTPS")) or (not tcp_entry and port_str == "443")
+        if not is_https:
+            continue
+        formatted_host = f"[{hp_host}]" if ":" in hp_host else hp_host
+        netloc = formatted_host if port_str == "443" else f"{formatted_host}:{port_str}"
+        validated = _validate_origin("https", netloc)
+        if validated:
+            return validated
+    return None
+
+
+def _discover_tailscale_serve_origin(port: int = 8780) -> str | None:
+    global _TAILSCALE_SERVE_CACHE
+    now = time.monotonic()
+    expires, cached_port, cached_origin = _TAILSCALE_SERVE_CACHE
+    if now < expires and cached_port == port:
+        return cached_origin
+    origin: str | None = None
+    ts_bin = shutil.which("tailscale")
+    if not ts_bin:
+        mac_ts = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        if mac_ts.is_file() and os.access(mac_ts, os.X_OK):
+            ts_bin = str(mac_ts)
+    if ts_bin:
+        try:
+            proc = subprocess.run(
+                [ts_bin, "serve", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                origin = _parse_tailscale_serve_origin(proc.stdout, port=port)
+        except Exception:
+            origin = None
+    _TAILSCALE_SERVE_CACHE = (now + _TAILSCALE_SERVE_TTL_SEC, port, origin)
+    return origin
+
+
+def _discover_host_urls(port: int = 8780, include_https_cam: bool = True) -> list[dict[str, str]]:
     ips: list[str] = []
     route_ip: str | None = None
     try:
@@ -1863,31 +2001,72 @@ def _discover_host_urls(port: int = 8780) -> list[dict[str, str]]:
     lan_ip = route_ip or next((ip for ip in ips if _is_rfc1918(ip)), None)
     ts_ip = next((ip for ip in ips if ip.startswith("100.")), None)
     if lan_ip:
-        urls.append({"label": "iPhone / Any Phone — Instant Web Cam (HTTPS)", "ip": lan_ip, "url": f"https://{lan_ip}:{state.https_port}/cam"})
+        if include_https_cam:
+            urls.append({"label": "iPhone / Any Phone — Instant Web Cam (HTTPS)", "ip": lan_ip, "url": f"https://{lan_ip}:{state.https_port}/cam"})
         urls.append({"label": "Android APK & Auto-Detect Install (Wi-Fi)", "ip": lan_ip, "url": f"http://{lan_ip}:{port}/install"})
     if ts_ip:
         urls.append({"label": "Tailnet (Any Subnet)", "ip": ts_ip, "url": f"http://{ts_ip}:{port}/install"})
     if not urls and ips:
-        urls.append({"label": "Instant Web Cam (HTTPS)", "ip": ips[0], "url": f"https://{ips[0]}:{state.https_port}/cam"})
+        if include_https_cam:
+            urls.append({"label": "Instant Web Cam (HTTPS)", "ip": ips[0], "url": f"https://{ips[0]}:{state.https_port}/cam"})
         urls.append({"label": "Host LAN Install", "ip": ips[0], "url": f"http://{ips[0]}:{port}/install"})
     return urls
 
 
 @app.get("/api/install-urls")
-async def get_install_urls():
+async def get_install_urls(request: Request):
+    req_origin, req_is_https = _request_origin(request)
+    try:
+        port = int(os.environ.get("LEDMAP_PORT", "8780") or "8780")
+    except ValueError:
+        port = 8780
+    https_active = bool(state.https_sidecar and state.https_sidecar.active)
+
+    urls: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add(label: str, ip: str, url: str) -> None:
+        if url not in seen_urls:
+            seen_urls.add(url)
+            urls.append({"label": label, "ip": ip, "url": url})
+
+    req_host = urlsplit(req_origin).hostname or ""
+    if req_is_https and req_host and not _is_loopback_host(req_host):
+        is_ts = req_host.endswith(".ts.net")
+        cam_label = (
+            "iPhone / Any Phone — Instant Web Cam (Tailnet HTTPS)"
+            if is_ts
+            else "iPhone / Any Phone — Instant Web Cam (HTTPS)"
+        )
+        install_label = "Mobile Install (Tailnet HTTPS)" if is_ts else "Mobile Install (HTTPS)"
+        _add(cam_label, req_host, f"{req_origin}/cam")
+        _add(install_label, req_host, f"{req_origin}/install")
+
+    ts_origin = await asyncio.to_thread(_discover_tailscale_serve_origin, port)
+    if ts_origin:
+        ts_host = urlsplit(ts_origin).hostname or ""
+        _add("iPhone / Any Phone — Instant Web Cam (Tailnet HTTPS)", ts_host, f"{ts_origin}/cam")
+        _add("Mobile Install (Tailnet HTTPS)", ts_host, f"{ts_origin}/install")
+
+    if not _is_loopback_bind():
+        for item in await asyncio.to_thread(_discover_host_urls, port, https_active):
+            _add(item["label"], item["ip"], item["url"])
+
     return {
         "apk_available": APK_PATH.exists(),
         "size_mb": round(APK_PATH.stat().st_size / (1024 * 1024), 2) if APK_PATH.exists() else 0,
         "ipa_available": IPA_PATH.exists(),
         "ipa_size_mb": round(IPA_PATH.stat().st_size / (1024 * 1024), 2) if IPA_PATH.exists() else 0,
         "https_port": state.https_port,
-        "https_active": bool(state.https_sidecar and state.https_sidecar.active),
-        "urls": _discover_host_urls(8780),
+        "https_active": https_active,
+        "urls": urls,
     }
 
 
 @app.get("/api/install-qr.png")
 async def get_install_qr(url: str):
+    if not url or len(url) > 2048:
+        raise HTTPException(status_code=400, detail="Invalid QR URL")
     qr = qrcode.QRCode(version=1, box_size=8, border=3)
     qr.add_data(url)
     qr.make(fit=True)
@@ -1940,19 +2119,10 @@ async def download_ios_ipa():
 def _request_origin(request: Request) -> tuple[str, bool]:
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
-    if not host or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]" for c in host):
+    validated = _validate_origin(proto, host)
+    if not validated:
         raise HTTPException(status_code=400, detail="Invalid forwarded origin")
-    try:
-        parsed = urlsplit(f"//{host}")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid forwarded origin") from None
-    if proto not in {"http", "https"} or not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username:
-        raise HTTPException(status_code=400, detail="Invalid forwarded origin")
-    try:
-        parsed.port
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid forwarded origin") from None
-    return f"{proto}://{host}", (proto == "https")
+    return validated, (proto == "https")
 
 
 @app.get("/download/ios-manifest.plist")
@@ -2013,7 +2183,7 @@ async def install_landing_page(request: Request, platform: str | None = None):
         parsed_origin = urlsplit(origin)
         raw_host = parsed_origin.hostname or "localhost"
         host_only = f"[{raw_host}]" if ":" in raw_host else raw_host
-        webcam_url = "/cam" if is_https else f"https://{host_only}:{state.https_port}/cam"
+        webcam_url = f"{origin}/cam" if is_https else f"https://{host_only}:{state.https_port}/cam"
         if ipa_avail and is_https:
             manifest_url = quote(f"{origin}/download/ios-manifest.plist", safe="")
             cta_html = (
@@ -2127,9 +2297,14 @@ async def install_landing_page(request: Request, platform: str | None = None):
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     origin = ws.headers.get("origin")
-    if origin and not _same_origin(origin, ws.headers.get("host", "")):
-        await ws.close(code=1008)
-        return
+    if origin:
+        ws_scheme = (
+            ws.headers.get("x-forwarded-proto")
+            or ("https" if ws.url.scheme == "wss" else "http")
+        ).split(",")[0].strip().lower()
+        if not _same_origin(origin, ws.headers.get("host", ""), expected_scheme=ws_scheme):
+            await ws.close(code=1008)
+            return
     await ws.accept()
     state.ws_clients.add(ws)
     try:
