@@ -188,3 +188,23 @@ Ignored when focus is in `INPUT`/`TEXTAREA`/`SELECT` or when `⌘K` is open:
 
 ### Vite Dev Proxy (`web/vite.config.ts`, port `5173`) & Built UI on `:8780`
 Dev mode binds to loopback (`127.0.0.1:5173`) by default and proxies `/api`, `/download`, `/install`, and `/ws` to `127.0.0.1:8780`. FastAPI also mounts `web/dist` at `/` on port `8780`. `scripts/serve-tailnet.sh` disables the self-signed `:8443` sidecar (`LEDMAP_DISABLE_HTTPS=1`), binds FastAPI to loopback (`127.0.0.1`), and publishes it through private Tailscale Serve HTTPS; tailnet grants remain the authorization boundary. For a trusted isolated LAN only, `LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh` restores direct LAN access across `:8780`, `:8443`, and `:5173`.
+
+### Tailscale Grants Authorization Boundary (No App Login)
+Because Studio has no application-level login, Tailnet `grants` (with Tailscale Funnel **disabled**) are the sole authorization boundary when serving over Tailscale HTTPS (`scripts/serve-tailnet.sh`):
+
+```json
+{
+  "tagOwners": {
+    "tag:ledmap-studio": ["autogroup:admin"],
+    "tag:ledmap-cam": ["autogroup:admin"]
+  },
+  "groups": {
+    "group:ledmap-operators": ["alvin@example.com"]
+  },
+  "grants": [
+    { "src": ["group:ledmap-operators"], "dst": ["tag:ledmap-studio"], "ip": ["tcp:443"] },
+    { "src": ["tag:ledmap-studio"], "dst": ["tag:ledmap-cam"], "ip": ["tcp:8781", "tcp:8788"] }
+  ]
+}
+```
+Notice `tcp:8781` covers remote `macos-cam` bridges (`deploy-macos-cam.sh --bind <tailscale-ip>`) and `tcp:8788` covers remote Android/iOS camera nodes; unauthorized tailnet identities are denied at the Tailnet ACL layer.
