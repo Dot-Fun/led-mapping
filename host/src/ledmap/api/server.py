@@ -194,6 +194,7 @@ class AppState:
         summary = {
             "name": p.name,
             "created_at": p.created_at,
+            "locked": bool(p.locked),
             "controllers": [c.model_dump() for c in p.controllers],
             "led_count": len(p.led_table),
             "rounds": rounds_out,
@@ -303,6 +304,13 @@ class AppState:
         if self.busy or self.scanning:
             detail = self.busy_message or f"Studio is busy ({self.busy_task or 'working'})"
             raise HTTPException(status_code=409, detail=detail)
+
+    def require_unlocked(self, action: str = "run scans or modify rounds") -> None:
+        if self.project.locked:
+            raise HTTPException(
+                status_code=423,
+                detail=f"Scene '{self.project.name}' is locked — unlock it in the Scene Picker to {action}.",
+            )
 
     async def stop_paint_hold(self) -> None:
         self.paint_holding = False
@@ -494,6 +502,10 @@ class ProjectCreateRequest(BaseModel):
 
 class ProjectRenameRequest(BaseModel):
     new_name: str
+
+
+class ProjectLockRequest(BaseModel):
+    locked: bool
 
 
 class StudioSettingsPatch(BaseModel):
@@ -1269,12 +1281,39 @@ async def rename_project(name: str, req: ProjectRenameRequest):
     return {"project": renamed.model_dump(), "active": state.project.name}
 
 
+@app.post("/api/projects/{name}/lock")
+async def set_project_lock(name: str, req: ProjectLockRequest):
+    state.require_not_busy()
+    if state.project.name == name:
+        state.project.locked = bool(req.locked)
+        state.store.save(state.project)
+        state.bump_project_rev()
+        target = state.project
+    else:
+        proj = state.store.load(name)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        proj.locked = bool(req.locked)
+        state.store.save(proj)
+        target = proj
+    await state.notify_state_changed("project")
+    return {"ok": True, "name": target.name, "locked": target.locked}
+
+
 @app.delete("/api/projects/{name}")
 async def delete_project(name: str):
     state.require_not_busy()
     existing = state.store.list_projects()
     if len(existing) <= 1:
         raise HTTPException(status_code=400, detail="Cannot delete the only remaining scene")
+    target = state.project if state.project.name == name else state.store.load(name)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if target.locked:
+        raise HTTPException(
+            status_code=423,
+            detail=f"Scene '{target.name}' is locked — unlock it in the Scene Picker before deleting.",
+        )
     was_active = state.project.name == name
     if was_active:
         await state.stop_paint_hold()
@@ -1309,6 +1348,7 @@ async def get_active_project(full: bool = False):
 @app.post("/api/scan/start")
 async def start_scan_round(req: ScanStartRequest):
     state.require_not_busy()
+    state.require_unlocked("run new scans")
 
     async with state.scan_lock:
         state.scanning = True
@@ -1445,6 +1485,7 @@ async def start_scan_round(req: ScanStartRequest):
 @app.post("/api/rounds/{round_id}/toggle")
 async def toggle_round(round_id: str, req: EnableRequest):
     state.require_not_busy()
+    state.require_unlocked("modify rounds")
     for r in state.project.rounds:
         if r.round_id == round_id:
             r.enabled = req.enabled
@@ -1458,6 +1499,7 @@ async def toggle_round(round_id: str, req: EnableRequest):
 @app.post("/api/rounds/undo-last")
 async def undo_last_round():
     state.require_not_busy()
+    state.require_unlocked("undo rounds")
     if not state.project.rounds:
         raise HTTPException(status_code=400, detail="No rounds to undo")
     async with state.scan_lock:
@@ -1515,6 +1557,7 @@ async def toggle_effect():
 async def delete_round_view(round_id: str, camera_id: str):
     """Delete a single camera shot (ViewObservations) from a round and re-solve the 3D map."""
     state.require_not_busy()
+    state.require_unlocked("delete camera views")
     target_round = next((r for r in state.project.rounds if r.round_id == round_id), None)
     if target_round is None:
         raise HTTPException(status_code=404, detail="Round not found")
@@ -1559,6 +1602,7 @@ async def delete_round_view(round_id: str, camera_id: str):
 @app.delete("/api/rounds/{round_id}")
 async def delete_round(round_id: str):
     state.require_not_busy()
+    state.require_unlocked("delete rounds")
     before = len(state.project.rounds)
     if not any(r.round_id == round_id for r in state.project.rounds):
         raise HTTPException(status_code=404, detail="Round not found")
@@ -1715,9 +1759,10 @@ async def auto_level_map():
 
 @app.post("/api/map/paint-coverage")
 async def paint_coverage():
-    """Paint unmapped physical LEDs bright RED and mapped LEDs BLACK (off), and hold via DDP keepalive:
-    - BLACK (0,0,0): mapped (measured or interpolated) + temporary bridges
-    - RED (255,0,0): unmapped (needs camera coverage)
+    """Paint physical LEDs by 3D coverage status and hold via DDP keepalive:
+    - BLACK (0,0,0): measured LEDs + temporary bridges (OFF)
+    - BLUE (0,0,255): interpolated LEDs (filled between neighbors)
+    - RED (255,0,0): unmapped LEDs (needs camera coverage)
     Holds continuously via 0.8s DDP refresh so WLED's live timeout never switches back off!
     """
     state.require_not_busy()
@@ -1729,8 +1774,11 @@ async def paint_coverage():
     rgb[:, 0] = 255  # default all LEDs to RED (unmapped)
     if state.project.map_3d:
         for led in state.project.map_3d.leds:
-            if 0 <= led.global_id < n and led.source in ("measured", "interpolated"):
-                rgb[led.global_id] = (0, 0, 0)  # mapped -> BLACK (off)
+            if 0 <= led.global_id < n:
+                if led.source == "measured":
+                    rgb[led.global_id] = (0, 0, 0)  # measured -> BLACK (off)
+                elif led.source == "interpolated":
+                    rgb[led.global_id] = (0, 0, 255)  # interpolated -> BLUE
     # Keep temporary bridge controllers dark during paint mode
     bridge_ids = state.bridge_controller_ids()
     for d in state.project.led_table:
@@ -1738,11 +1786,13 @@ async def paint_coverage():
             rgb[d.global_id] = (0, 0, 0)
     await state.start_paint_hold(state.project.controllers, state.project.led_table, rgb)
     unmapped_red = int(np.sum(rgb[:, 0] > 0))
+    interpolated_blue = int(np.sum(rgb[:, 2] > 0))
     return {
         "ok": True,
         "holding": True,
         "unmapped_red": unmapped_red,
-        "summary_text": f"Holding unmapped in RED ({unmapped_red} red, mapped OFF)",
+        "interpolated_blue": interpolated_blue,
+        "summary_text": f"Holding: {unmapped_red} RED unmapped · {interpolated_blue} BLUE interpolated · measured OFF",
     }
 
 

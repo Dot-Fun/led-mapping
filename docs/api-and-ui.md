@@ -61,11 +61,12 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `GET /api/cameras/{camera_id:path}/preview` | Proxies MJPEG (`multipart/x-mixed-replace; boundary=ledcamframe`). |
 | | `GET /api/calibration/charuco.png` | Renders printable/displayable ChArUco calibration PNG. |
 | | `POST /api/cameras/{camera_id:path}/calibrate` | `{num_frames=8, delay_ms=900}` (clamped 4–20); broadcasts `cal_progress`; saves intrinsics to `camera_profiles.json`; returns `{intrinsics, rms_px, usable_frames}`. |
-| **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}` (each item includes `rounds`, `total_leds`, `measured_count`, `interpolated_count`, `median_reproj_px`). |
+| **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}` (each item includes `locked`, `rounds`, `total_leds`, `measured_count`, `interpolated_count`, `median_reproj_px`). |
 | | `POST /api/projects` | `{name}` — Stops FX/paint hold, creates/activates scene, clears `bridge_only` & selects online WLEDs, persists `active_project`, syncs all browsers. |
 | | `POST /api/projects/{name}/load` | Stops FX/paint hold, loads saved scene, restores its saved `effect_settings`, syncs WLED selection, persists `active_project`, syncs all browsers. |
 | | `POST /api/projects/{name}/rename` | `{new_name}` — Safely renames scene folder & updates `active_project` if active. |
-| | `DELETE /api/projects/{name}` | Deletes scene folder (blocked if it's the sole remaining scene); switches cleanly if active. |
+| | `POST /api/projects/{name}/lock` | `{locked}` — Locks or unlocks a scene (`ProjectData.locked`, persisted in `project.json`). Locked scenes return `423 Locked` on scans, round edits/deletions, and scene deletion while still allowing playback, Paint Unmapped, and Re-Solve. |
+| | `DELETE /api/projects/{name}` | Deletes scene folder (blocked if locked (`423`) or if it's the sole remaining scene (`400`)); switches cleanly if active. |
 | | `GET /api/settings` | Returns shared persisted `StudioSettings`. |
 | | `POST /api/settings` | Partial update of shared `StudioSettings`; persists to `.studio_settings.json` and broadcasts `ui_settings` over `/ws` to all open browsers. |
 | | `GET /api/project` | Returns `{project, project_rev, scanning, scan_progress}` using a `project_rev`-cached lean UI summary (strips `led_table`, raw `detections` dicts in favor of `detection_count`, and `unmapped` LEDs; pass `?full=true` for raw `ProjectData`). |
@@ -76,7 +77,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `DELETE /api/rounds/{round_id}` | Removes round, re-solves, saves, syncs scene. |
 | **3D Map & Tools** | `POST /api/map/solve` | `{interpolate_occluded=true, max_interp_gap=8, scale_meters_per_unit=1.0, rotation_euler_deg=[0,0,0]}` — Re-solves, saves, syncs scene. |
 | | `POST /api/map/auto-level` | Re-solves base `[0,0,0]`, RANSAC-fits dominant vertical plane (`\|ny\| < 0.5`, >=10 measured LEDs in component 0), solves exact `Rx(pitch)` + `Ry(yaw)` Euler `[pitch, yaw, 0.0]` so wall faces `+Z`, re-solves, saves, syncs. |
-| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **mapped (`measured`/`interpolated`) + temporary bridges OFF `(0,0,0)`** and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. |
+| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **measured LEDs + temporary bridges OFF `(0,0,0)`**, **interpolated LEDs bright BLUE `(0,0,255)`**, and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. |
 | | `POST /api/map/blink-led` | `{global_id, duration_ms=1200}` (max 3s). Pauses engine if running, lights single LED white, restores engine or blackouts. |
 | | `GET /api/map/export` | Returns raw `Map3DResult` JSON. |
 | **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects, `sync_fps`, `sync_latch`, `recommended_fps`, `effective_fps`, `bottleneck_controller`, `max_bus_latch_ms`). |
@@ -164,7 +165,7 @@ Source: `web/src/App.tsx`, `web/src/components/Viewport3D.tsx`, `web/src/styles.
 - Full-viewport Three.js scene on warm dotfun obsidian (`#0d0b0a`, `OrbitControls` with damping, warm `GridHelper` at `y=-1.2`, `AxesHelper`, `ResizeObserver`).
 - Mapped LEDs (`source !== 'unmapped'`) render as crisp circular `THREE.Points` bulbs with a tight subtle halo (`CanvasTexture`, normal blending, `depthWrite: false`, `size: 0.045`, vertex colors). Solved camera poses render as dotfun vermilion `#ff3c00` `ArrowHelper` + gold `#e9cf77` origin spheres when `showCameras` is enabled.
 - Clicking a point raycasts (`threshold: 0.08`), attaches a pulsing vermilion selection halo ring, opens the floating LED inspector card, plays a subtle muteable Web Audio ping (`web/src/utils/sound.ts`), and calls `POST /api/map/blink-led` (`duration_ms: 900`).
-- Color modes: `live` (WS `live_rgb` with warm ember floor `>= (0.14, 0.11, 0.09)`), `coverage` (green `measured`, gold `interpolated`), `controller` (9-color warm-forward controller palette). Selected LED highlights warm cream `#fffbed`.
+- Color modes: `live` (WS `live_rgb` with warm ember floor `>= (0.14, 0.11, 0.09)`), `coverage` (emerald green `measured`, vivid blue `interpolated` with inline legend), `controller` (9-color warm-forward controller palette). Selected LED highlights warm cream `#fffbed`.
 
 ### HUD, Drawer & Live PIP Layout (`App.tsx`, `styles.css`, `DotfunLogo.tsx`)
 - **Brand System:** Bundled `Plus Jakarta Sans` (`web/public/fonts/plus-jakarta-sans-latin.woff2`), official inline `dotfun` SVG wordmark (`DotfunLogo.tsx`), warm obsidian surfaces (`#0d0b0a` / `#151211`), dotfun vermilion `#ff3c00`, gold `#e9cf77`, and cream `#fffbed`, with `@media (prefers-reduced-motion: reduce)` support.

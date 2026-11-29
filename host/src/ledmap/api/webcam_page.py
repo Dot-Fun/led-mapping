@@ -610,7 +610,7 @@ def render_webcam_html() -> str:
     txtRemote.textContent = 'Painting unmapped LEDs red...';
     try {
       const r = await postJson('/api/map/paint-coverage', {});
-      txtRemote.textContent = '✓ ' + (r.summary_text || 'Holding unmapped in RED (mapped OFF)');
+      txtRemote.textContent = '✓ ' + (r.summary_text || 'Holding: RED unmapped · BLUE interpolated · measured OFF');
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
     finally {
       localBusy = false;

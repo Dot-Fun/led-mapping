@@ -389,13 +389,14 @@ def test_paint_coverage_black_mapped_red_unmapped_and_holds(monkeypatch):
         assert body["ok"] is True
         assert body["holding"] is True
         assert body["unmapped_red"] == 2
+        assert body["interpolated_blue"] == 1
         assert server.state.paint_holding is True
         assert len(sent_frames) >= 1
 
         frame = sent_frames[0]
-        # Mapped (measured + interpolated) -> BLACK
+        # Measured -> BLACK (off), Interpolated -> BLUE
         assert tuple(frame[0]) == (0, 0, 0)
-        assert tuple(frame[1]) == (0, 0, 0)
+        assert tuple(frame[1]) == (0, 0, 255)
         # Unmapped (1-view or 0-view) -> RED
         assert tuple(frame[2]) == (255, 0, 0)
         assert tuple(frame[3]) == (255, 0, 0)
@@ -621,6 +622,65 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
         assert len(store.list_projects()) == 1
         # Guard against deleting the sole remaining scene
         assert client.delete("/api/projects/scene-a").status_code == 400
+    finally:
+        server.state.store = orig_store
+        server.state.project = orig_project
+        server.state.studio_settings = orig_settings
+
+
+def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path):
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.models import ProjectData, ScanRound, StudioSettings
+    from ledmap.storage import ProjectStore
+
+    orig_store = server.state.store
+    orig_project = server.state.project
+    orig_settings = server.state.studio_settings
+    try:
+        store = ProjectStore(tmp_path / "projects")
+        p1 = ProjectData(
+            name="locked-scene",
+            created_at=1.0,
+            rounds=[ScanRound(round_id="round_001", label="Round 1", mode="ternary_ecc", created_at=1.0)],
+        )
+        p2 = ProjectData(name="other-scene", created_at=2.0)
+        store.save(p1)
+        store.save(p2)
+        server.state.store = store
+        server.state.project = p1
+        server.state.studio_settings = StudioSettings(active_project="locked-scene")
+        server.state.busy = False
+        server.state.scanning = False
+        server.state.bump_project_rev()
+
+        client = TestClient(server.app)
+
+        # Lock active scene via API
+        r_lock = client.post("/api/projects/locked-scene/lock", json={"locked": True})
+        assert r_lock.status_code == 200
+        assert r_lock.json()["locked"] is True
+
+        # Persisted in both GET /api/project and GET /api/projects
+        assert client.get("/api/project").json()["project"]["locked"] is True
+        projs = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
+        assert projs["locked-scene"]["locked"] is True
+        assert projs["other-scene"]["locked"] is False
+
+        # Scans, round mutations, and deleting the locked scene all return 423 Locked
+        assert client.post("/api/scan/start", json={}).status_code == 423
+        assert client.post("/api/rounds/round_001/toggle", json={"enabled": False}).status_code == 423
+        assert client.post("/api/rounds/undo-last").status_code == 423
+        assert client.delete("/api/rounds/round_001").status_code == 423
+        assert client.delete("/api/rounds/round_001/views/cam1").status_code == 423
+        assert client.delete("/api/projects/locked-scene").status_code == 423
+
+        # Unlock restores normal round toggle & delete
+        r_unlock = client.post("/api/projects/locked-scene/lock", json={"locked": False})
+        assert r_unlock.status_code == 200
+        assert r_unlock.json()["locked"] is False
+        assert client.post("/api/rounds/round_001/toggle", json={"enabled": False}).status_code == 200
+        assert client.delete("/api/projects/locked-scene").status_code == 200
     finally:
         server.state.store = orig_store
         server.state.project = orig_project

@@ -129,6 +129,7 @@ export interface ScanRound {
 
 export interface ProjectData {
   name: string
+  locked?: boolean
   controllers: WLEDController[]
   rounds: ScanRound[]
   map_3d: Map3DResult | null
@@ -144,6 +145,7 @@ export interface EffectMeta {
 export interface ProjectSummary {
   name: string
   dir_name?: string
+  locked?: boolean
   rounds: number
   total_leds: number
   measured_count: number

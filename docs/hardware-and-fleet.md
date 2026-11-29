@@ -101,7 +101,7 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
 Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio directly from the field:
 
 - **`⚡ SCAN ROUND`:** `POST /api/cameras/lock-all` → `POST /api/scan/start` (`mode: "ternary_ecc"`, `brightness: 165`, `settle_ms: 140`, 45 s timeout) → `POST /api/map/paint-coverage`.
-- **`🎯 MAP`:** `POST /api/map/paint-coverage` (paints Green/Yellow/Red 3D coverage heatmap onto the physical LEDs).
+- **`🎯 MAP`:** `POST /api/map/paint-coverage` (paints Red = unmapped, Blue = interpolated, Off = measured onto the physical LEDs).
 - **`↩`:** `POST /api/rounds/undo-last`.
 - **`▶ FX`:** `POST /api/effects/toggle`.
 - **Local row:** `LED Lock` (`applyLedScanPreset`), `Auto AE` (`applyAutoPreset`), `Dim` (`screenBrightness = 0.02f`), `⬆ Update`.

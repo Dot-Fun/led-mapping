@@ -726,6 +726,228 @@ def _run_sparse_bundle_adjustment(
     return new_poses, new_pts, new_Ks, new_dists
 
 
+def _build_bus_bounds(controller_bus_lengths: dict[str, list[int]] | None) -> dict[str, list[int]]:
+    bus_bounds_by_ctrl: dict[str, list[int]] = {}
+    for cid_b, blens in (controller_bus_lengths or {}).items():
+        if len(blens) >= 2:
+            cum = 0
+            bounds: list[int] = []
+            for bl in blens:
+                cum += max(0, int(bl))
+                bounds.append(cum)
+            bus_bounds_by_ctrl[cid_b] = bounds
+    return bus_bounds_by_ctrl
+
+
+def _bus_index(bus_bounds_by_ctrl: dict[str, list[int]], cid_b: str, led_idx: int) -> int:
+    bounds = bus_bounds_by_ctrl.get(cid_b)
+    if not bounds:
+        return 0
+    for bi, hi in enumerate(bounds):
+        if led_idx < hi:
+            return bi
+    return len(bounds)
+
+
+def _prune_bad_observations(
+    registered: list[int],
+    comp_views: list[ViewObservations],
+    poses: dict[int, tuple[np.ndarray, np.ndarray]],
+    Ks: dict[int, np.ndarray],
+    dists: dict[int, np.ndarray],
+    pts_3d: dict[int, np.ndarray],
+    obs_by_gid: dict[int, dict[int, int]],
+    max_err_px: float = 6.0,
+    min_parallax_deg: float = 5.0,
+    ba_max_nfev: int = 35,
+) -> tuple[
+    dict[int, tuple[np.ndarray, np.ndarray]],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+    bool,
+]:
+    """Drop single noisy/shaken view observations (> max_err_px) whenever >= 2 well-separated
+    clean views remain (>= min_parallax_deg), then polish with a bounded Cauchy BA pass.
+    """
+    pruned_any = False
+    cam_centers: dict[int, np.ndarray] = {}
+    for v in registered:
+        Rv, _ = cv2.Rodrigues(poses[v][0])
+        cam_centers[v] = _cam_center(Rv, poses[v][1])
+    for gid in list(pts_3d.keys()):
+        X = pts_3d[gid]
+        obs_map = obs_by_gid.get(gid, {})
+        if len(obs_map) <= 2:
+            continue
+        scored: list[tuple[float, int, int]] = []
+        for v, ci in obs_map.items():
+            cands = comp_views[v].detections.get(gid)
+            if not cands or ci >= len(cands):
+                continue
+            cand = cands[ci]
+            proj = _project_point(X, poses[v][0], poses[v][1], Ks[v], dists[v])
+            scored.append((float(np.hypot(proj[0] - cand.u, proj[1] - cand.v)), v, ci))
+        good = [(e, v, ci) for e, v, ci in scored if e <= max_err_px]
+        if len(good) >= 2 and len(good) < len(scored):
+            g_views = [v for _, v, _ in good]
+            ang_g = _triangulation_angle_deg(X, [cam_centers[v] for v in g_views])
+            if ang_g >= min_parallax_deg:
+                obs_by_gid[gid] = {v: ci for _, v, ci in good}
+                pruned_any = True
+    if pruned_any:
+        poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
+            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=ba_max_nfev, loss="cauchy"
+        )
+    return poses, pts_3d, Ks, dists, pruned_any
+
+
+def _filter_strip_jump_spikes(
+    solver_led_table: list[LEDDescriptor],
+    pts_3d: dict[int, np.ndarray],
+    obs_by_gid: dict[int, dict[int, int]],
+    bus_bounds_by_ctrl: dict[str, list[int]],
+    registered_count: int = 0,
+) -> int:
+    """Drop physically impossible strip-jump spikes (interior and per-bus endpoints) and
+    uncorroborated isolated 2-view false-decode singletons in multi-round solves.
+
+    Partitions every controller by its physical WLED pin boundaries (`bus_bounds_by_ctrl`) so
+    legitimate jumps between separate pins are never mistaken for spikes.
+    """
+    by_bus: dict[tuple[str, int], list[LEDDescriptor]] = defaultdict(list)
+    for d in solver_led_table:
+        by_bus[(d.controller_id, _bus_index(bus_bounds_by_ctrl, d.controller_id, d.led_index))].append(d)
+
+    dropped = 0
+    global_steps: list[float] = []
+
+    for descs in by_bus.values():
+        descs.sort(key=lambda d: d.led_index)
+        for _pass in range(2):
+            meas_descs = [d for d in descs if d.global_id in pts_3d]
+            if len(meas_descs) < 5:
+                break
+            close_steps = [
+                float(np.linalg.norm(pts_3d[b.global_id] - pts_3d[a.global_id])) / max(1, b.led_index - a.led_index)
+                for a, b in zip(meas_descs, meas_descs[1:])
+                if 1 <= (b.led_index - a.led_index) <= 4
+            ]
+            steps = close_steps if len(close_steps) >= 3 else [
+                float(np.linalg.norm(pts_3d[b.global_id] - pts_3d[a.global_id])) / max(1, b.led_index - a.led_index)
+                for a, b in zip(meas_descs, meas_descs[1:])
+            ]
+            if not steps:
+                break
+            med_step = max(float(np.median(steps)), 1e-4)
+            to_drop: set[int] = set()
+
+            # Interior spikes: point leaps off the strip from BOTH measured neighbors while the
+            # chord skipping it stays much shorter than the detour.
+            for k in range(1, len(meas_descs) - 1):
+                dp, dc, dn = meas_descs[k - 1], meas_descs[k], meas_descs[k + 1]
+                g1 = max(1, dc.led_index - dp.led_index)
+                g2 = max(1, dn.led_index - dc.led_index)
+                d_prev = float(np.linalg.norm(pts_3d[dc.global_id] - pts_3d[dp.global_id]))
+                d_next = float(np.linalg.norm(pts_3d[dn.global_id] - pts_3d[dc.global_id]))
+                d_skip = float(np.linalg.norm(pts_3d[dn.global_id] - pts_3d[dp.global_id]))
+                if (
+                    d_prev > med_step * max(3.5, g1 * 2.0)
+                    and d_next > med_step * max(3.5, g2 * 2.0)
+                    and d_skip < 0.65 * (d_prev + d_next)
+                ):
+                    to_drop.add(dc.global_id)
+
+            # Per-bus endpoint spikes: first or last LED of a bus leaping far away while the
+            # adjacent interior segment is normal.
+            n_m = len(meas_descs)
+            if n_m >= 5:
+                d0, d1, d2 = meas_descs[0], meas_descs[1], meas_descs[2]
+                g01 = max(1, d1.led_index - d0.led_index)
+                g12 = max(1, d2.led_index - d1.led_index)
+                dist01 = float(np.linalg.norm(pts_3d[d1.global_id] - pts_3d[d0.global_id]))
+                dist12 = float(np.linalg.norm(pts_3d[d2.global_id] - pts_3d[d1.global_id]))
+                vc0 = len(obs_by_gid.get(d0.global_id, {}))
+                if (
+                    dist01 > med_step * max(5.0, g01 * 2.5)
+                    and dist12 <= med_step * max(3.5, g12 * 2.2)
+                    and (vc0 <= 3 or dist01 > med_step * 10.0)
+                ):
+                    to_drop.add(d0.global_id)
+
+                dn2, dn1, dn0 = meas_descs[-3], meas_descs[-2], meas_descs[-1]
+                gn10 = max(1, dn0.led_index - dn1.led_index)
+                gn21 = max(1, dn1.led_index - dn2.led_index)
+                dist_end = float(np.linalg.norm(pts_3d[dn0.global_id] - pts_3d[dn1.global_id]))
+                dist_prev = float(np.linalg.norm(pts_3d[dn1.global_id] - pts_3d[dn2.global_id]))
+                vcn = len(obs_by_gid.get(dn0.global_id, {}))
+                if (
+                    dist_end > med_step * max(5.0, gn10 * 2.5)
+                    and dist_prev <= med_step * max(3.5, gn21 * 2.2)
+                    and (vcn <= 3 or dist_end > med_step * 10.0)
+                ):
+                    to_drop.add(dn0.global_id)
+
+            if not to_drop:
+                break
+            for gid_drop in to_drop:
+                pts_3d.pop(gid_drop, None)
+                obs_by_gid.pop(gid_drop, None)
+                dropped += 1
+
+        # Accumulate clean per-LED steps for scene-wide scale reference
+        meas_clean = [d for d in descs if d.global_id in pts_3d]
+        if len(meas_clean) >= 5:
+            for a, b in zip(meas_clean, meas_clean[1:]):
+                if 1 <= (b.led_index - a.led_index) <= 4:
+                    global_steps.append(
+                        float(np.linalg.norm(pts_3d[b.global_id] - pts_3d[a.global_id])) / (b.led_index - a.led_index)
+                    )
+
+    # Multi-round isolated 2-view singleton guard: across many camera views, C(N,2) pairs can
+    # occasionally triangulate random 2-view false-decode collisions (e.g. off-camera controllers).
+    # Drop any 2-view point on a >=10-LED bus that has zero measured neighbors within 8 LEDs and
+    # max(6 * global_med_step, 0.04 * scene_span).
+    if registered_count >= 6 and len(global_steps) >= 8 and len(pts_3d) >= 10:
+        global_med_step = max(float(np.median(global_steps)), 1e-4)
+        all_arr = np.array(list(pts_3d.values()), dtype=np.float64)
+        scene_span = float(np.linalg.norm(all_arr.max(axis=0) - all_arr.min(axis=0)))
+        iso_thresh = max(6.0 * global_med_step, 0.04 * scene_span)
+        for descs in by_bus.values():
+            if len(descs) < 10:
+                continue
+            meas_descs = [d for d in descs if d.global_id in pts_3d]
+            if not meas_descs:
+                continue
+            iso_drop: list[int] = []
+            for i, d in enumerate(meas_descs):
+                if len(obs_by_gid.get(d.global_id, {})) > 2:
+                    continue
+                Xd = pts_3d[d.global_id]
+                has_neighbor = False
+                for j in range(i - 1, -1, -1):
+                    if d.led_index - meas_descs[j].led_index > 8:
+                        break
+                    if float(np.linalg.norm(pts_3d[meas_descs[j].global_id] - Xd)) <= iso_thresh:
+                        has_neighbor = True
+                        break
+                if not has_neighbor:
+                    for j in range(i + 1, len(meas_descs)):
+                        if meas_descs[j].led_index - d.led_index > 8:
+                            break
+                        if float(np.linalg.norm(pts_3d[meas_descs[j].global_id] - Xd)) <= iso_thresh:
+                            has_neighbor = True
+                            break
+                if not has_neighbor:
+                    iso_drop.append(d.global_id)
+            for gid_drop in iso_drop:
+                pts_3d.pop(gid_drop, None)
+                obs_by_gid.pop(gid_drop, None)
+                dropped += 1
+
+    return dropped
+
+
 def solve_multi_round_3d(
     rounds: list[ScanRound],
     led_table: list[LEDDescriptor],
@@ -747,6 +969,7 @@ def solve_multi_round_3d(
     t0 = time.monotonic()
     rot_deg = rotation_euler_deg or [0.0, 0.0, 0.0]
     bridge_cids = set(bridge_controller_ids or ())
+    bus_bounds_by_ctrl = _build_bus_bounds(controller_bus_lengths)
     desc_by_gid = {d.global_id: d for d in led_table}
     real_led_table = [d for d in led_table if d.controller_id not in bridge_cids]
     bridge_gids = {d.global_id for d in led_table if d.controller_id in bridge_cids}
@@ -1180,61 +1403,14 @@ def solve_multi_round_3d(
 
         # 4b. Post-BA per-observation outlier pruning: drop single noisy/shaken view observations (>6 px)
         #     whenever an LED still has >=2 well-separated clean views, then polish with a final BA pass!
-        pruned_any = False
-        cam_centers = {}
-        for v in registered:
-            Rv, _ = cv2.Rodrigues(poses[v][0])
-            cam_centers[v] = _cam_center(Rv, poses[v][1])
-        for gid in list(pts_3d.keys()):
-            X = pts_3d[gid]
-            obs_map = obs_by_gid.get(gid, {})
-            if len(obs_map) <= 2:
-                continue
-            scored = []
-            for v, ci in obs_map.items():
-                cand = comp_views[v].detections[gid][ci]
-                proj = _project_point(X, poses[v][0], poses[v][1], Ks[v], dists[v])
-                scored.append((float(np.hypot(proj[0] - cand.u, proj[1] - cand.v)), v, ci))
-            good = [(e, v, ci) for e, v, ci in scored if e <= 6.0]
-            if len(good) >= 2 and len(good) < len(scored):
-                # Ensure remaining clean views still span real stereo parallax (scale-invariant!)
-                g_views = [v for _, v, _ in good]
-                ang_g = _triangulation_angle_deg(X, [cam_centers[v] for v in g_views])
-                if ang_g >= 5.0:
-                    obs_by_gid[gid] = {v: ci for _, v, ci in good}
-                    pruned_any = True
-        if pruned_any:
-            poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-                registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=35
-            )
+        poses, pts_3d, Ks, dists, _ = _prune_bad_observations(
+            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid
+        )
 
-        # 4c. Strip-jump spike filter: drop isolated single-LED outliers jumping >5x typical step from BOTH neighbors
-        by_ctrl_chk: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in solver_led_table:
-            by_ctrl_chk[d.controller_id].append(d)
-        for descs in by_ctrl_chk.values():
-            descs.sort(key=lambda d: d.led_index)
-            meas_descs = [d for d in descs if d.global_id in pts_3d]
-            if len(meas_descs) < 5:
-                continue
-            steps = [
-                float(np.linalg.norm(pts_3d[b.global_id] - pts_3d[a.global_id])) / max(1, b.led_index - a.led_index)
-                for a, b in zip(meas_descs, meas_descs[1:])
-            ]
-            med_step = max(float(np.median(steps)), 1e-3)
-            to_drop: list[int] = []
-            for k in range(1, len(meas_descs) - 1):
-                dp, dc, dn = meas_descs[k - 1], meas_descs[k], meas_descs[k + 1]
-                g1 = max(1, dc.led_index - dp.led_index)
-                g2 = max(1, dn.led_index - dc.led_index)
-                d_prev = float(np.linalg.norm(pts_3d[dc.global_id] - pts_3d[dp.global_id]))
-                d_next = float(np.linalg.norm(pts_3d[dn.global_id] - pts_3d[dc.global_id]))
-                d_skip = float(np.linalg.norm(pts_3d[dn.global_id] - pts_3d[dp.global_id]))
-                if d_prev > med_step * max(5.0, g1 * 3.5) and d_next > med_step * max(5.0, g2 * 3.5) and d_skip < 0.6 * (d_prev + d_next):
-                    to_drop.append(dc.global_id)
-            for gid_drop in to_drop:
-                pts_3d.pop(gid_drop, None)
-                obs_by_gid.pop(gid_drop, None)
+        # 4c. Bus-aware strip-jump spike filter (interior + endpoint spikes + multi-round 2-view singletons)
+        _filter_strip_jump_spikes(
+            solver_led_table, pts_3d, obs_by_gid, bus_bounds_by_ctrl, registered_count=len(registered)
+        )
 
         if pts_3d and len(registered) >= 2:
             solved_comps.append(
@@ -1246,6 +1422,7 @@ def solve_multi_round_3d(
                     "dists": dists,
                     "pts_3d": pts_3d,
                     "obs_by_gid": obs_by_gid,
+                    "was_merged": False,
                 }
             )
 
@@ -1529,6 +1706,7 @@ def solve_multi_round_3d(
                     "dists": trial_dists,
                     "pts_3d": trial_pts,
                     "obs_by_gid": trial_obs,
+                    "was_merged": True,
                 }
                 err_post, good_post = _comp_median_err(trial_comp)
                 expected_good = max(1, good_a_pre + good_b_pre - len(set(ca["pts_3d"]) & set(cb["pts_3d"])))
@@ -1542,6 +1720,20 @@ def solve_multi_round_3d(
                 break
             if merged_any:
                 break
+
+    # 4.55 Post-merge Stage 4b/4c cleanup: any component created by Sim(3) merging had bridged
+    #      observations and cross-room LEDs combined after per-component pruning. Re-run outlier
+    #      pruning (>6 px) + polish BA and bus-aware strip-jump / isolated-singleton filtering so
+    #      merged multi-room maps get the exact same geometric cleanliness as single-room solves!
+    for sc in solved_comps:
+        if not sc.get("was_merged"):
+            continue
+        sc["poses"], sc["pts_3d"], sc["Ks"], sc["dists"], _ = _prune_bad_observations(
+            sc["registered"], sc["views"], sc["poses"], sc["Ks"], sc["dists"], sc["pts_3d"], sc["obs_by_gid"]
+        )
+        _filter_strip_jump_spikes(
+            solver_led_table, sc["pts_3d"], sc["obs_by_gid"], bus_bounds_by_ctrl, registered_count=len(sc["registered"])
+        )
 
     # 4.6 Drop tiny redundant duplicate mini-zones (e.g. a stationary webcam seeing 15 LEDs that are
     #     already cleanly mapped inside the main zone) so they never float off in "+X nowheresville"!
@@ -1707,25 +1899,6 @@ def solve_multi_round_3d(
 
     interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
     if interpolate_occluded and all_solved_points:
-        bus_bounds_by_ctrl: dict[str, list[int]] = {}
-        for cid_b, blens in (controller_bus_lengths or {}).items():
-            if len(blens) >= 2:
-                cum = 0
-                bounds = []
-                for bl in blens:
-                    cum += max(0, int(bl))
-                    bounds.append(cum)
-                bus_bounds_by_ctrl[cid_b] = bounds
-
-        def _bus_index(cid_b: str, led_idx: int) -> int:
-            bounds = bus_bounds_by_ctrl.get(cid_b)
-            if not bounds:
-                return 0
-            for bi, hi in enumerate(bounds):
-                if led_idx < hi:
-                    return bi
-            return len(bounds)
-
         by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
         for d in real_led_table:
             by_ctrl[d.controller_id].append(d)
@@ -1736,7 +1909,7 @@ def solve_multi_round_3d(
             # can never draw multi-meter interpolated dotted lines across empty rooms!
             local_steps = []
             for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(cid, da.led_index) != _bus_index(cid, db.led_index):
+                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
                     continue
                 g = pb - pa
                 if 1 <= g <= 4:
@@ -1746,7 +1919,7 @@ def solve_multi_round_3d(
                         local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
             med_step = float(np.median(local_steps)) if local_steps else 0.08
             for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(cid, da.led_index) != _bus_index(cid, db.led_index):
+                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
                     continue
                 gap = pos_b - pos_a
                 if 1 < gap <= max_interp_gap:
@@ -1755,7 +1928,7 @@ def solve_multi_round_3d(
                     if comp_a != comp_b:
                         continue
                     seg_len = float(np.linalg.norm(Xb - Xa))
-                    if local_steps and seg_len > max(med_step * gap * 3.0, 0.35 * scale_meters_per_unit):
+                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * scale_meters_per_unit):
                         continue
                     for k in range(1, gap):
                         t = k / float(gap)

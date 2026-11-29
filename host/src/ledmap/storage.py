@@ -53,6 +53,7 @@ class ProjectStore:
                     {
                         "name": raw.get("name", p.parent.name),
                         "dir_name": p.parent.name,
+                        "locked": bool(raw.get("locked", False)),
                         "rounds": len(raw.get("rounds", [])),
                         "total_leds": m3d.get("total_leds") or len(raw.get("led_table", [])),
                         "measured_count": m3d.get("measured_count", 0),

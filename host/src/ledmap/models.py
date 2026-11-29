@@ -179,6 +179,7 @@ class StudioSettings(BaseModel):
 class ProjectData(BaseModel):
     name: str
     created_at: float
+    locked: bool = False
     controllers: list[WLEDController] = Field(default_factory=list)
     led_table: list[LEDDescriptor] = Field(default_factory=list)
     rounds: list[ScanRound] = Field(default_factory=list)

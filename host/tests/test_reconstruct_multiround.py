@@ -319,3 +319,54 @@ def test_delete_single_camera_view_endpoint(monkeypatch):
         assert [v.camera_id for v in server.state.project.rounds[0].views] == ["cam_good"]
     finally:
         server.state.project = orig_proj
+
+
+def test_strip_jump_spike_filter_bus_aware_endpoints_and_isolated_singletons():
+    """Verify bus-aware interior & endpoint spike removal, pin-jump preservation, and
+    multi-round isolated 2-view singleton rejection without scene-specific hacks.
+    """
+    from ledmap.mapping.reconstruct import _build_bus_bounds, _filter_strip_jump_spikes
+
+    # Controller 1 has two physical pins: Bus 0 (0..9) along X at z=0, Bus 1 (10..19) along X at z=1.5
+    # (legitimate 1.5m jump between led 9 and led 10!)
+    # Plus an off-camera controller 2 (20..39) with 2 stray 2-view false-decode singletons floating in space.
+    table = (
+        [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Stairs", led_index=i) for i in range(20)]
+        + [LEDDescriptor(global_id=20 + i, controller_id="c2", controller_name="OffCam", led_index=i) for i in range(20)]
+    )
+    pts_3d: dict[int, np.ndarray] = {}
+    obs_by_gid: dict[int, dict[int, int]] = {}
+
+    for i in range(10):
+        pts_3d[i] = np.array([i * 0.03, 0.0, 0.0], dtype=np.float64)
+        obs_by_gid[i] = {0: 0, 1: 0, 2: 0, 3: 0}
+    for i in range(10, 20):
+        pts_3d[i] = np.array([(i - 10) * 0.03, 0.0, 1.5], dtype=np.float64)
+        obs_by_gid[i] = {0: 0, 1: 0, 2: 0, 3: 0}
+
+    # Inject interior spike on Bus 0 (led 4 jumps 0.8m off the line)
+    pts_3d[4] = np.array([0.12, 0.80, 0.0], dtype=np.float64)
+    obs_by_gid[4] = {0: 0, 1: 0}
+
+    # Inject endpoint spike on Bus 1 (last LED 19 jumps 1.2m back toward Bus 0)
+    pts_3d[19] = np.array([0.05, 0.0, 0.2], dtype=np.float64)
+    obs_by_gid[19] = {0: 0, 1: 0}
+
+    # Inject 2 uncorroborated 2-view false-decode singletons on off-camera controller c2
+    pts_3d[22] = np.array([0.5, 0.4, 0.7], dtype=np.float64)
+    obs_by_gid[22] = {0: 0, 1: 0}
+    pts_3d[27] = np.array([-0.4, -0.3, 1.1], dtype=np.float64)
+    obs_by_gid[27] = {2: 0, 3: 0}
+
+    bounds = _build_bus_bounds({"c1": [10, 10]})
+    dropped = _filter_strip_jump_spikes(table, pts_3d, obs_by_gid, bounds, registered_count=12)
+
+    assert dropped == 4
+    # Interior spike, endpoint spike, and both off-camera 2-view singletons are removed
+    assert 4 not in pts_3d
+    assert 19 not in pts_3d
+    assert 22 not in pts_3d
+    assert 27 not in pts_3d
+    # Legitimate pin-boundary endpoints (led 9 on Bus 0, led 10 on Bus 1) are preserved!
+    assert 9 in pts_3d and 10 in pts_3d
+    assert 0 in pts_3d and 18 in pts_3d

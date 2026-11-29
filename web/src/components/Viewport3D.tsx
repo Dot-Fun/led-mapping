@@ -409,9 +409,9 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
       } else if (colorMode === 'coverage') {
         if (led.source === 'measured') {
-          colAttr.setXYZ(i, 0.18, 0.9, 0.48)
+          colAttr.setXYZ(i, 0.18, 0.9, 0.48) // emerald green = measured
         } else {
-          colAttr.setXYZ(i, 0.91, 0.81, 0.47) // dotfun gold for interpolated
+          colAttr.setXYZ(i, 0.18, 0.56, 1.0) // vivid blue = interpolated
         }
       } else {
         if (!ctrlIndex.has(led.controller_id)) {

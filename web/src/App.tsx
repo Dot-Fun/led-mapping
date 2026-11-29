@@ -434,8 +434,14 @@ export default function App() {
     [apiPost]
   )
 
+  const sceneLocked = Boolean(project?.locked)
+
   const handleStartScan = useCallback(async () => {
     if (scanning) return
+    if (sceneLocked) {
+      notify('error', `Scene "${project?.name || 'default'}" is locked — unlock it in the Scene Picker before scanning.`)
+      return
+    }
     setScanning(true)
     setScanPct(4)
     setScanMsg('Flashing GF(3) ternary codebook across the fleet...')
@@ -449,7 +455,7 @@ export default function App() {
     } catch {
       setScanning(false)
     }
-  }, [apiPost, brightness, refreshAll, scanMode, scanning, settleMs])
+  }, [apiPost, brightness, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs])
 
   const togglePlay = useCallback(async () => {
     if (effState?.running) {
@@ -468,7 +474,7 @@ export default function App() {
   const handlePaintUnmapped = useCallback(async () => {
     const res = await apiPost('/api/map/paint-coverage')
     void patchStudioSettings({ color_mode: 'coverage' })
-    notify('info', res.summary_text || 'Holding unmapped LEDs in RED (mapped LEDs OFF).')
+    notify('info', res.summary_text || 'Holding: RED unmapped · BLUE interpolated · measured OFF.')
   }, [apiPost, notify, patchStudioSettings])
 
   const handleLoadScene = useCallback(
@@ -537,6 +543,25 @@ export default function App() {
     [apiPost, notify, refreshAll, scanning, sceneBusy]
   )
 
+  const handleToggleLockScene = useCallback(
+    async (name: string, nextLocked: boolean) => {
+      if (sceneBusy || scanning) return
+      setSceneBusy(true)
+      try {
+        await apiPost(`/api/projects/${encodeURIComponent(name)}/lock`, { locked: nextLocked })
+        projectRevRef.current = -1
+        if (nextLocked && name === project?.name) {
+          setWalkAround(false)
+        }
+        notify('info', nextLocked ? `Locked scene "${name}" (scans disabled).` : `Unlocked scene "${name}".`)
+        await refreshAll()
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [apiPost, notify, project?.name, refreshAll, scanning, sceneBusy]
+  )
+
   const handleDeleteScene = useCallback(
     async (name: string) => {
       if (sceneBusy || scanning || scenes.length <= 1) return
@@ -597,14 +622,15 @@ export default function App() {
 
   // Hands-Free Walk-Around Refine Loop: move a phone around -> auto-scans every N seconds & paints heatmap
   useEffect(() => {
-    if (!walkAround) {
+    if (!walkAround || sceneLocked) {
+      if (sceneLocked && walkAround) setWalkAround(false)
       setWalkCountdown(0)
       return
     }
     let remaining = walkIntervalSec
     setWalkCountdown(remaining)
     const tick = setInterval(async () => {
-      if (scanning) return
+      if (scanning || sceneLocked) return
       remaining -= 1
       setWalkCountdown(Math.max(0, remaining))
       if (remaining <= 0) {
@@ -619,7 +645,7 @@ export default function App() {
       }
     }, 1000)
     return () => clearInterval(tick)
-  }, [apiPost, handleStartScan, scanning, walkAround, walkIntervalSec])
+  }, [apiPost, handleStartScan, scanning, sceneLocked, walkAround, walkIntervalSec])
 
   const handleSelectCamera = useCallback((cam: SolvedCameraPose) => {
     setSelectedLed(null)
@@ -836,7 +862,7 @@ export default function App() {
     const base: CmdItem[] = [
       { id: 'qr', group: 'Fleet', label: 'Add Phone — iPhone or Android (Show Install QR Code)', action: openQrModal },
       { id: 'scan', group: 'Field Actions', label: 'Run Multi-Camera Scan Round', hint: 'S', action: handleStartScan },
-      { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Red = Unmapped, Mapped = Off)', hint: 'P', action: handlePaintUnmapped },
+      { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Red = Unmapped, Blue = Interpolated, Measured = Off)', hint: 'P', action: handlePaintUnmapped },
       { id: 'lock', group: 'Field Actions', label: 'Lock All Camera Exposures for LEDs', hint: 'L', action: handleLockAllCams },
       { id: 'play', group: 'Playback', label: effState?.running ? 'Stop DDP 3D Stream' : 'Start DDP 3D Stream', hint: 'Space', action: togglePlay },
       { id: 'pip', group: 'View', label: showPip ? 'Hide Live Camera PIP Tray' : 'Show Live Camera PIP Tray', action: () => setShowPip((v) => !v) },
@@ -958,11 +984,13 @@ export default function App() {
             onClick={() => setScenesOpen(true)}
           >
             <span className="scene-pill-name">
+              {sceneLocked && <span title="Scene locked — scans disabled" aria-label="Locked">🔒</span>}
               <span>{project?.name || 'default'}</span>
               <span style={{ opacity: 0.55, fontSize: 10 }}>▾</span>
             </span>
             <span className="scene-pill-meta">
               {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
+              {sceneLocked ? ' · Locked' : ''}
               {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
             </span>
           </button>
@@ -1283,6 +1311,13 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  {colorMode === 'coverage' && (
+                    <div className="coverage-legend">
+                      <span><i className="legend-dot measured" />Green: Measured</span>
+                      <span><i className="legend-dot interpolated" />Blue: Interpolated</span>
+                      <span><i className="legend-dot unmapped" />Red (physical): Unmapped</span>
+                    </div>
+                  )}
                   <label className="check-row">
                     <input type="checkbox" checked={showCameras} onChange={(e) => void patchStudioSettings({ show_cameras: e.target.checked })} />
                     <span>Show Solved Camera Frustums</span>
@@ -1363,12 +1398,18 @@ export default function App() {
                     <strong>{settleMs} ms</strong>
                     <input type="range" min={60} max={300} step={10} value={settleMs} onChange={(e) => void patchStudioSettings({ scan_settle_ms: parseInt(e.target.value, 10) })} />
                   </label>
-                  <button className="primary full-btn" disabled={scanning} onClick={handleStartScan}>
-                    {scanning ? 'Scanning Fleet...' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
+                  {sceneLocked && (
+                    <div className="warn-box">
+                      <strong>🔒 Scene Locked:</strong> Scanning and round edits are disabled for <b>{project?.name}</b>. Unlock it in the Scene Picker to add or edit rounds.
+                    </div>
+                  )}
+                  <button className="primary full-btn" disabled={scanning || sceneLocked} onClick={handleStartScan}>
+                    {scanning ? 'Scanning Fleet...' : sceneLocked ? '🔒 Scene Locked' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
                   </button>
                   <div className="inline-btns">
                     <button
                       className={`mini-btn ${walkAround ? 'primary' : ''}`}
+                      disabled={sceneLocked}
                       onClick={() => setWalkAround((v) => !v)}
                     >
                       {walkAround ? `Stop Walk-Around (${walkCountdown}s)` : `Walk-Around Loop (${walkIntervalSec}s)`}
@@ -1376,9 +1417,15 @@ export default function App() {
                     {project && project.rounds.length > 0 && (
                       <button
                         className="mini-btn"
+                        disabled={sceneLocked || scanning}
                         onClick={async () => {
                           const last = project.rounds[project.rounds.length - 1]
-                          await fetch(`/api/rounds/${last.round_id}`, { method: 'DELETE' })
+                          const r = await fetch(`/api/rounds/${last.round_id}`, { method: 'DELETE' })
+                          if (!r.ok) {
+                            const d = await r.json().catch(() => ({}))
+                            notify('error', d.detail || `Undo failed (${r.status})`)
+                            return
+                          }
                           notify('info', `Removed ${last.label} and re-solved the 3D map.`)
                           await refreshAll()
                         }}
@@ -1419,6 +1466,7 @@ export default function App() {
                         <div className="inline-btns">
                           <button
                             className="mini-btn"
+                            disabled={sceneLocked || scanning}
                             onClick={async () => {
                               await apiPost(`/api/rounds/${r.round_id}/toggle`, { enabled: !r.enabled })
                               await apiPost('/api/map/solve', { interpolate_occluded: true })
@@ -1429,8 +1477,14 @@ export default function App() {
                           </button>
                           <button
                             className="mini-btn"
+                            disabled={sceneLocked || scanning}
                             onClick={async () => {
-                              await fetch(`/api/rounds/${r.round_id}`, { method: 'DELETE' })
+                              const resp = await fetch(`/api/rounds/${r.round_id}`, { method: 'DELETE' })
+                              if (!resp.ok) {
+                                const d = await resp.json().catch(() => ({}))
+                                notify('error', d.detail || `Delete failed (${resp.status})`)
+                                return
+                              }
                               await refreshAll()
                             }}
                           >
@@ -1693,8 +1747,13 @@ export default function App() {
           <span>{effState?.running ? '■ Stop DDP' : '▶ Play DDP'}</span>
           <kbd>Space</kbd>
         </button>
-        <button className="dock-btn primary" disabled={scanning} onClick={handleStartScan} title="S">
-          <span>{scanning ? 'Scanning...' : 'Scan Round'}</span>
+        <button
+          className="dock-btn primary"
+          disabled={scanning || sceneLocked}
+          onClick={handleStartScan}
+          title={sceneLocked ? 'Scene is locked — unlock in Scene Picker to scan' : 'S'}
+        >
+          <span>{scanning ? 'Scanning...' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
           <kbd>S</kbd>
         </button>
         <button className="dock-btn" onClick={handlePaintUnmapped} title="P">
@@ -1754,6 +1813,7 @@ export default function App() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <strong>{sc.name}</strong>
                         {isActive && <span className="tag measured">Active</span>}
+                        {sc.locked && <span className="tag locked">🔒 Locked</span>}
                       </div>
                       <div className="muted tiny">
                         {sc.rounds} round{sc.rounds === 1 ? '' : 's'} · {mappedTot}/{sc.total_leds} LEDs
@@ -1776,6 +1836,14 @@ export default function App() {
                       <button
                         className="mini-btn"
                         disabled={sceneBusy || scanning}
+                        title={sc.locked ? 'Unlock scene to allow scans' : 'Lock scene to prevent accidental scans'}
+                        onClick={() => void handleToggleLockScene(sc.name, !sc.locked)}
+                      >
+                        {sc.locked ? '🔓 Unlock' : '🔒 Lock'}
+                      </button>
+                      <button
+                        className="mini-btn"
+                        disabled={sceneBusy || scanning}
                         onClick={() => void handleRenameScene(sc.name)}
                       >
                         Rename
@@ -1783,7 +1851,8 @@ export default function App() {
                       {scenes.length > 1 && (
                         <button
                           className="mini-btn danger"
-                          disabled={sceneBusy || scanning}
+                          disabled={sceneBusy || scanning || Boolean(sc.locked)}
+                          title={sc.locked ? 'Unlock scene before deleting' : 'Delete scene permanently'}
                           onClick={() => void handleDeleteScene(sc.name)}
                         >
                           Delete
