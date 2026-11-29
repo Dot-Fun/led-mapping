@@ -574,7 +574,12 @@ final class MainViewController: UIViewController {
             guard let self = self,
                   let raw = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !raw.isEmpty else { return }
-            let normalized = raw.hasPrefix("http") ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : "http://\(raw)"
+            let candidate = raw.contains("://") ? raw : "http://\(raw)"
+            guard let normalized = CameraHttpServer.normalizeStudioHostUrl(candidate) else {
+                self.lblRemote.textColor = UIColor(hex: 0xF87171)
+                self.lblRemote.text = "Invalid Studio URL (use https:// or a private LAN/Tailnet IP)"
+                return
+            }
             self.studioHostUrl = normalized
             self.startStatusPolling(host: normalized)
             self.lblRemote.text = "Registering with \(normalized)..."

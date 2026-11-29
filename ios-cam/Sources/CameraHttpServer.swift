@@ -1,7 +1,192 @@
+import Darwin
 import Foundation
 import Network
 
 final class CameraHttpServer {
+    // MARK: - Request Origin & X-Studio-Host Security Policy
+
+    private static let maxStudioHostUrlLength = 256
+
+    static func shouldRejectOrigin(_ originHeader: String?) -> Bool {
+        guard let origin = originHeader else { return false }
+        return !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func isValidStudioHostUrl(_ url: String) -> Bool {
+        return normalizeStudioHostUrl(url) != nil
+    }
+
+    static func normalizeStudioHostUrl(_ url: String) -> String? {
+        guard !url.isEmpty, url.count <= maxStudioHostUrlLength else { return nil }
+        for scalar in url.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return nil
+            }
+        }
+        guard !url.contains("?"), !url.contains("#") else { return nil }
+
+        guard let schemeRange = url.range(of: "://") else { return nil }
+        let afterScheme = url[schemeRange.upperBound...]
+        let authoritySlice = afterScheme.hasSuffix("/") ? afterScheme.dropLast() : afterScheme
+        guard !authoritySlice.isEmpty,
+              !authoritySlice.contains("@"),
+              !authoritySlice.contains("/"),
+              !authoritySlice.hasSuffix(":") else {
+            return nil
+        }
+
+        guard let comps = URLComponents(string: url),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        guard comps.user == nil,
+              comps.password == nil,
+              comps.percentEncodedUser == nil,
+              comps.percentEncodedPassword == nil,
+              comps.query == nil,
+              comps.percentEncodedQuery == nil,
+              comps.fragment == nil,
+              comps.percentEncodedFragment == nil else {
+            return nil
+        }
+
+        if let port = comps.port, !(1...65535).contains(port) {
+            return nil
+        }
+
+        let path = comps.percentEncodedPath
+        guard path.isEmpty || path == "/" else { return nil }
+
+        guard let rawHost = comps.host, !rawHost.isEmpty else { return nil }
+        let isBracketedIPv6 = authoritySlice.hasPrefix("[")
+        let unbracketedHost: String
+        if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") {
+            unbracketedHost = String(rawHost.dropFirst().dropLast())
+        } else {
+            unbracketedHost = rawHost
+        }
+        let lowerHost = unbracketedHost.lowercased()
+
+        let hostAllowed: Bool
+        if scheme == "https" {
+            hostAllowed = isValidHost(lowerHost, isIPv6: isBracketedIPv6 || lowerHost.contains(":"))
+        } else {
+            hostAllowed = isAllowedCleartextStudioHost(lowerHost, isIPv6: isBracketedIPv6 || lowerHost.contains(":"))
+        }
+        guard hostAllowed else { return nil }
+
+        return url.hasSuffix("/") ? String(url.dropLast()) : url
+    }
+
+    private static func isValidHost(_ lowerHost: String, isIPv6: Bool) -> Bool {
+        if isIPv6 {
+            return isValidIPv6Literal(lowerHost)
+        }
+        if parseStrictIPv4(lowerHost) != nil {
+            return true
+        }
+        let parts = lowerHost.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) {
+            return false
+        }
+        return isValidDnsHostname(lowerHost)
+    }
+
+    private static func isAllowedCleartextStudioHost(_ lowerHost: String, isIPv6: Bool) -> Bool {
+        if isIPv6 {
+            return isIPv6Loopback(lowerHost)
+        }
+        if lowerHost == "localhost" {
+            return true
+        }
+        if lowerHost.hasSuffix(".local"), lowerHost.count > ".local".count {
+            return isValidDnsHostname(lowerHost)
+        }
+        guard let octets = parseStrictIPv4(lowerHost) else { return false }
+        let a = octets[0]
+        let b = octets[1]
+        return a == 10 ||
+            (a == 172 && (16...31).contains(b)) ||
+            (a == 192 && b == 168) ||
+            (a == 100 && (64...127).contains(b)) ||
+            a == 127
+    }
+
+    private static func parseStrictIPv4(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(4)
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3 else { return nil }
+            if p.count > 1 && p.first == "0" { return nil }
+            guard p.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let v = Int(p),
+                  (0...255).contains(v) else {
+                return nil
+            }
+            out.append(v)
+        }
+        return out
+    }
+
+    private static func isValidDnsHostname(_ lowerHost: String) -> Bool {
+        guard !lowerHost.isEmpty, lowerHost.count <= 253 else { return false }
+        let labels = lowerHost.split(separator: ".", omittingEmptySubsequences: false)
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard let first = label.first, let last = label.last,
+                  first != "-", last != "-" else {
+                return false
+            }
+            for ch in label {
+                let isValidChar = ch.asciiValue.map {
+                    ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45
+                } ?? false
+                if !isValidChar { return false }
+            }
+        }
+        if labels.count > 1, let last = labels.last, last.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return false
+        }
+        if labels.count == 1, labels[0].allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidIPv6Literal(_ lowerHost: String) -> Bool {
+        guard lowerHost.contains(":") else { return false }
+        for ch in lowerHost {
+            let valid = ch.asciiValue.map {
+                ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || $0 == 58
+            } ?? false
+            if !valid { return false }
+        }
+        var addr = in6_addr()
+        return inet_pton(AF_INET6, lowerHost, &addr) == 1
+    }
+
+    private static func isIPv6Loopback(_ lowerHost: String) -> Bool {
+        guard lowerHost.contains(":") else { return false }
+        for ch in lowerHost {
+            let valid = ch.asciiValue.map {
+                ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || $0 == 58
+            } ?? false
+            if !valid { return false }
+        }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, lowerHost, &addr) == 1 else { return false }
+        return withUnsafeBytes(of: &addr) { raw in
+            guard raw.count == 16 else { return false }
+            for i in 0..<15 {
+                if raw[i] != 0 { return false }
+            }
+            return raw[15] == 1
+        }
+    }
     private let preferredPort: UInt16
     private let serviceName: String
     private let controller: CameraController
@@ -168,14 +353,30 @@ final class CameraHttpServer {
         let method = String(tokens[0])
         let fullPath = String(tokens[1])
 
-        // Inspect X-Studio-Host header to link field remote buttons
+        // Reject browser cross-origin requests and strictly validate X-Studio-Host
+        var rejectOrigin = false
+        var studioHostCandidate: String?
         for line in lines.dropFirst() {
             guard let idx = line.firstIndex(of: ":") else { continue }
             let hName = line[..<idx].trimmingCharacters(in: .whitespaces)
             let hVal = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-            if hName.caseInsensitiveCompare("X-Studio-Host") == .orderedSame && hVal.hasPrefix("http") {
-                onHostDiscovered(hVal)
+            if hName.caseInsensitiveCompare("Origin") == .orderedSame {
+                if Self.shouldRejectOrigin(hVal) {
+                    rejectOrigin = true
+                }
+            } else if hName.caseInsensitiveCompare("X-Studio-Host") == .orderedSame {
+                studioHostCandidate = hVal
             }
+        }
+
+        if rejectOrigin {
+            sendJSON(conn, status: 403, object: ["error": "Cross-origin requests are not allowed"])
+            return
+        }
+
+        if let rawHost = studioHostCandidate,
+           let normalized = Self.normalizeStudioHostUrl(rawHost) {
+            onHostDiscovered(normalized)
         }
 
         let comps = URLComponents(string: "http://localhost" + fullPath)
@@ -225,21 +426,34 @@ final class CameraHttpServer {
 
     // MARK: - HTTP Responses
 
+    private func reasonPhrase(for status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 204: return "No Content"
+        case 400: return "Bad Request"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 413: return "Payload Too Large"
+        case 503: return "Service Unavailable"
+        default: return "OK"
+        }
+    }
+
     private func sendEmpty(_ conn: NWConnection, status: Int) {
-        let header = "HTTP/1.1 \(status) OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status) \(reasonPhrase(for: status))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in conn.cancel() })
     }
 
     private func sendJSON(_ conn: NWConnection, status: Int, object: Any) {
         let body = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
-        let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status) \(reasonPhrase(for: status))\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(body)
         conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
     }
 
     private func sendJPEG(_ conn: NWConnection, data: Data, timestampNs: UInt64, width: Int, height: Int) {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nX-Capture-Timestamp-Ns: \(timestampNs)\r\nX-Frame-Width: \(width)\r\nX-Frame-Height: \(height)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nX-Capture-Timestamp-Ns: \(timestampNs)\r\nX-Frame-Width: \(width)\r\nX-Frame-Height: \(height)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(data)
         conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
@@ -247,7 +461,7 @@ final class CameraHttpServer {
 
     private func streamMJPEG(_ conn: NWConnection) {
         let boundary = "ledcamframe"
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\(boundary)\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\(boundary)\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         conn.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
             if err != nil {
                 conn.cancel()
