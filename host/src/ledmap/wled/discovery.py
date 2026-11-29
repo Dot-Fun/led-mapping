@@ -79,13 +79,17 @@ class WLEDRegistry:
                 if "leds" not in data:
                     return None
                 max_pin_leds = 0
+                bus_lengths: list[int] = []
                 try:
                     rcfg = await client.get(f"http://{ip}/json/cfg", timeout=2.0)
                     if rcfg.status_code == 200:
                         buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
                         for b in buses:
                             try:
-                                max_pin_leds = max(max_pin_leds, int(b.get("len", 0)))
+                                blen = int(b.get("len", 0))
+                                if blen > 0:
+                                    bus_lengths.append(blen)
+                                    max_pin_leds = max(max_pin_leds, blen)
                             except (TypeError, ValueError):
                                 pass
                 except Exception:
@@ -96,6 +100,8 @@ class WLEDRegistry:
             led_count = int(data.get("leds", {}).get("count", 0))
             if max_pin_leds <= 0 and prev is not None and prev.max_pin_leds > 0:
                 max_pin_leds = prev.max_pin_leds
+            if not bus_lengths and prev is not None and prev.bus_lengths:
+                bus_lengths = list(prev.bus_lengths)
             ctrl = WLEDController(
                 id=cid,
                 name=str(data.get("name", cid)),
@@ -108,6 +114,7 @@ class WLEDRegistry:
                 mac=mac,
                 bridge_only=prev.bridge_only if prev is not None else False,
                 max_pin_leds=max_pin_leds,
+                bus_lengths=bus_lengths,
             )
             self.controllers[cid] = ctrl
             return ctrl

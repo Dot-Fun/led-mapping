@@ -15,7 +15,7 @@ Files live under `projects/` at repo root (`host/src/ledmap/storage.py`, `models
 
 | Model | Key Fields |
 |---|---|
-| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only`, `max_pin_leds` |
+| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only`, `max_pin_leds`, `bus_lengths` |
 | `CameraNode` | `id`, `name`, `platform` (`macos\|android\|ios\|web\|http`), `transport` (`local\|wifi\|usb_adb\|browser\|manual`), `base_url`, `device_param`, `width`, `height`, `battery`, `online`, `enabled`, `config_locked_by_other_app`, `intrinsics`, `gravity_cam` |
 | `LEDDescriptor` | `global_id`, `controller_id`, `controller_name`, `led_index` |
 | `ScanRound` | `round_id` (`round_001`), `label`, `mode` (`ternary_ecc\|delta_ternary\|sequential`), `created_at`, `duration_sec`, `enabled`, `views: ViewObservations[]` |
@@ -46,6 +46,8 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `GET /api/controllers/diagnostics` | Parallel live probe of all WLEDs returning `optimized`, `issues`, `hw_max_fps`, `live_fps`, `fps_cap`, `rssi`, `wifi_sleep`, `no_gc`. |
 | | `POST /api/controllers/{controller_id}/optimize` | Patches single ESP32 `/json/cfg` (`wifi.sleep=false`, `hw.led.fps=0`, `if.live.no-gc=true`) preserving pins & Wi-Fi. |
 | | `POST /api/controllers/optimize-all` | Optimizes every reachable WLED flagged `Needs Tune`. |
+| | `GET /api/controllers/pin-trim-preview` | Probes project WLED `/json/cfg` vs mapped LEDs per GPIO pin to report oversized ghost LEDs and projected wire FPS / UDP packet savings. |
+| | `POST /api/controllers/trim-pins` | `{targets?: {controller_id: [bus0_len, ...]}}` — Backs up `project.json`, resizes WLED `hw.led.ins` safely, remaps shifted Bus 1 indices & contiguous `global_id`s across all saved scan rounds, and re-solves 3D map without re-scanning. |
 | | `GET /api/controllers/{controller_id}/ledmap2d.json` | Generates upright 2D WLED `ledmap.json` projection from solved 3D map. |
 | | `POST /api/controllers/{controller_id}/upload-ledmap2d` | Uploads non-locking `/ledmap.json` to WLED flash via `/upload` for native 2D fallback when Studio is stopped. |
 | **Cameras & Cal** | `GET /api/cameras` | List local macOS + Android + manual camera nodes. |

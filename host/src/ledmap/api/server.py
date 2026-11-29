@@ -29,14 +29,17 @@ from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
 from ledmap.mapping.reconstruct import solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
-from ledmap.models import LEDDescriptor, ProjectData
+from ledmap.models import LEDDescriptor, ProjectData, WLEDController
 from ledmap.storage import ProjectStore
 from ledmap.wled.ddp import DDPStreamer
 from ledmap.wled.discovery import WLEDRegistry
 from ledmap.wled.optimize import (
+    analyze_controller_pin_lengths,
+    apply_controller_pin_trim,
     build_wled_2d_ledmap,
     inspect_wled_controller,
     optimize_wled_controller,
+    remap_project_for_pin_trims,
     upload_wled_2d_ledmap,
 )
 
@@ -279,6 +282,16 @@ class AppState:
         ids |= {c.id for c in self.wled.controllers.values() if c.bridge_only}
         return ids
 
+    def controller_bus_lengths(self) -> dict[str, list[int]]:
+        out: dict[str, list[int]] = {}
+        for c in self.project.controllers:
+            if c.bus_lengths:
+                out[c.id] = list(c.bus_lengths)
+        for cid, c in self.wled.controllers.items():
+            if c.bus_lengths:
+                out[cid] = list(c.bus_lengths)
+        return out
+
     def sync_engine_scene(self) -> None:
         bridge_ids = self.bridge_controller_ids()
         live_by_id = self.wled.controllers
@@ -297,6 +310,8 @@ class AppState:
                     c.version = live.version
                 if live.max_pin_leds > 0:
                     c.max_pin_leds = live.max_pin_leds
+                if live.bus_lengths:
+                    c.bus_lengths = list(live.bus_lengths)
             elif not c.selected and live_by_id:
                 c = c.model_copy(update={"online": False})
             fx_ctrls.append(c)
@@ -348,6 +363,11 @@ class SelectRequest(BaseModel):
 
 class BridgeRequest(BaseModel):
     bridge_only: bool
+
+
+class TrimPinsRequest(BaseModel):
+    # Optional explicit map {controller_id: [bus0_len, bus1_len, ...]}; if omitted, auto-uses preview suggestions
+    targets: dict[str, list[int]] | None = None
 
 
 class EnableRequest(BaseModel):
@@ -468,6 +488,7 @@ async def set_controller_bridge(controller_id: str, req: BridgeRequest):
             prev_scale,
             prev_rot,
             state.bridge_controller_ids(),
+            state.controller_bus_lengths(),
         )
         state.store.save(state.project)
     state.sync_engine_scene()
@@ -504,6 +525,10 @@ async def controllers_diagnostics():
         if mp > 0 and c.max_pin_leds != mp:
             c.max_pin_leds = mp
             changed = True
+        bl = [int(x) for x in (d.get("bus_lengths") or []) if int(x) > 0]
+        if bl and c.bus_lengths != bl:
+            c.bus_lengths = bl
+            changed = True
     if changed:
         state.sync_engine_scene()
     opt_count = sum(1 for d in diags if d.get("optimized"))
@@ -513,6 +538,159 @@ async def controllers_diagnostics():
         "optimized_count": opt_count,
         "needs_tune_count": need_count,
     }
+
+
+@app.get("/api/controllers/pin-trim-preview")
+async def pin_trim_preview():
+    """Analyze every project WLED controller's per-pin mapped LEDs vs configured hw.led.ins lengths."""
+    ctrls = [c for c in state.project.controllers if c.selected and not c.bridge_only]
+    if not ctrls:
+        ctrls = [c for c in state.wled.list_controllers() if c.selected and not c.bridge_only]
+
+    async def _probe_one(c: WLEDController) -> dict[str, Any]:
+        live = state.wled.controllers.get(c.id)
+        ip = live.ip if live else c.ip
+        try:
+            r = await state._proxy_client.get(f"http://{ip}/json/cfg", timeout=3.0)
+            if r.status_code != 200:
+                return {"controller_id": c.id, "name": c.name, "ip": ip, "reachable": False, "can_trim": False}
+            rep = analyze_controller_pin_lengths(state.project, c, r.json())
+            rep["reachable"] = True
+            return rep
+        except Exception as exc:
+            return {
+                "controller_id": c.id,
+                "name": c.name,
+                "ip": ip,
+                "reachable": False,
+                "can_trim": False,
+                "error": str(exc),
+            }
+
+    reports = list(await asyncio.gather(*(_probe_one(c) for c in ctrls)))
+    total_ghost = sum(int(r.get("ghost_leds", 0)) for r in reports if r.get("can_trim"))
+    cur_pkts = sum(int(r.get("current_pkts", 0)) for r in reports if r.get("reachable"))
+    new_pkts = sum(int(r.get("suggested_pkts", 0)) for r in reports if r.get("reachable"))
+    return {
+        "controllers": reports,
+        "total_ghost_leds": total_ghost,
+        "current_total_pkts": cur_pkts,
+        "suggested_total_pkts": new_pkts,
+    }
+
+
+@app.post("/api/controllers/trim-pins")
+async def trim_controller_pins(req: TrimPinsRequest):
+    """Safely trim oversized WLED per-pin lengths, back up project.json, remap indices, and re-solve 3D map."""
+    state.require_not_busy()
+    if not state.project.led_table:
+        raise HTTPException(status_code=400, detail="No active project LED table to remap")
+
+    async with state.scan_lock:
+        state.begin_work("trim_pins", "Trimming WLED per-pin lengths & remapping project...", stage="trimming", pct=10)
+        try:
+            await state.stop_paint_hold()
+            await state.engine.stop(blackout=False)
+
+            ctrl_by_id = {c.id: c for c in state.project.controllers}
+            targets: dict[str, list[int]] = {}
+            if req.targets:
+                for cid, lens in req.targets.items():
+                    if cid not in ctrl_by_id:
+                        raise HTTPException(status_code=404, detail=f"Controller {cid} not in active project")
+                    targets[cid] = [int(x) for x in lens]
+            else:
+                preview = await pin_trim_preview()
+                for rep in preview["controllers"]:
+                    if rep.get("reachable") and rep.get("can_trim"):
+                        targets[rep["controller_id"]] = [int(b["suggested_len"]) for b in rep["buses"]]
+
+            if not targets:
+                state.finish_work("ok", "No controllers needed pin trimming")
+                return {"ok": True, "trimmed": [], "message": "No controllers needed pin trimming"}
+
+            # 1. Backup project.json BEFORE touching any WLED or project state
+            src_path = state.store.project_path(state.project.name)
+            backup_path: Path | None = None
+            if src_path.exists():
+                backup_path = src_path.with_name(f"project.backup-{int(time.time())}.json")
+                backup_path.write_text(src_path.read_text())
+
+            # 2. Apply WLED /json/cfg pin trims and verify live leds.count on each hardware box
+            applied_results: list[dict[str, Any]] = []
+            trim_specs: dict[str, tuple[list[tuple[int, int]], list[int]]] = {}
+            for idx, (cid, new_lens) in enumerate(targets.items(), start=1):
+                c = ctrl_by_id[cid]
+                live = state.wled.controllers.get(cid)
+                target_ctrl = c.model_copy(update={"ip": live.ip}) if live else c
+                state.busy_pct = 15 + int(40 * idx / max(1, len(targets)))
+                state.busy_message = f"Trimming {target_ctrl.name} ({'+'.join(map(str, new_lens))})..."
+                res = await apply_controller_pin_trim(target_ctrl, new_lens, state._proxy_client)
+                applied_results.append(res)
+                if not res.get("ok"):
+                    raise RuntimeError(
+                        f"{target_ctrl.name} reported leds.count={res.get('applied_count')} "
+                        f"(expected {res.get('new_total')}); aborting project remap — backup at {backup_path}"
+                    )
+                trim_specs[cid] = (res["old_buses"], res["new_lengths"])
+
+            # 3. Atomically remap project.led_table + all ScanRound detections + controller metadata
+            state.busy_pct = 62
+            state.busy_message = "Remapping project LED indices & scan rounds..."
+            remap_stats = remap_project_for_pin_trims(state.project, trim_specs)
+
+            # Sync WLEDRegistry live controller records immediately
+            for cid, (_, new_lens) in trim_specs.items():
+                live = state.wled.controllers.get(cid)
+                if live:
+                    live.led_count = sum(new_lens)
+                    live.max_pin_leds = max(new_lens)
+                    live.bus_lengths = list(new_lens)
+
+            # 4. Re-solve 3D map preserving existing scale & rotation (with pin-boundary-safe interpolation)
+            if state.project.rounds:
+                state.busy_pct = 75
+                state.busy_message = "Re-solving 3D map with trimmed pins..."
+                prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
+                prev_rot = state.project.map_3d.rotation_euler_deg if state.project.map_3d else [0.0, 0.0, 0.0]
+                state.project.map_3d = await asyncio.to_thread(
+                    solve_multi_round_3d,
+                    state.project.rounds,
+                    state.project.led_table,
+                    True,
+                    8,
+                    prev_scale,
+                    prev_rot,
+                    state.bridge_controller_ids(),
+                    state.controller_bus_lengths(),
+                )
+
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            summary = (
+                f"Trimmed {len(applied_results)} WLEDs (-{remap_stats['removed_ghost_leds']} ghost LEDs) · "
+                f"{m.measured_count}+{m.interpolated_count}/{m.total_leds} mapped"
+                if m
+                else f"Trimmed {len(applied_results)} WLEDs (-{remap_stats['removed_ghost_leds']} ghost LEDs)"
+            )
+            state.finish_work("ok", summary)
+            await state.notify_state_changed("controllers")
+            return {
+                "ok": True,
+                "backup_path": str(backup_path) if backup_path else None,
+                "trimmed": applied_results,
+                "remap": remap_stats,
+                "effect_state": state.engine.state_dict(),
+                "summary_text": summary,
+            }
+        except HTTPException:
+            if state.busy:
+                state.finish_work("error", "Pin trim failed")
+            raise
+        except Exception as exc:
+            state.finish_work("error", str(exc))
+            raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/controllers/optimize-all")
@@ -987,6 +1165,7 @@ async def start_scan_round(req: ScanStartRequest):
                 prev_scale,
                 prev_rot,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
@@ -1050,6 +1229,7 @@ async def undo_last_round():
                 1.0,
                 None,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
@@ -1112,6 +1292,7 @@ async def delete_round_view(round_id: str, camera_id: str):
                 prev_scale,
                 prev_rot,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
@@ -1146,6 +1327,7 @@ async def delete_round(round_id: str):
                 1.0,
                 None,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
@@ -1175,6 +1357,7 @@ async def solve_map(req: SolveRequest):
                 req.scale_meters_per_unit,
                 req.rotation_euler_deg,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
@@ -1208,6 +1391,7 @@ async def auto_level_map():
                 state.project.map_3d.scale_meters_per_unit,
                 [0.0, 0.0, 0.0],
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             pts = np.array(
                 [[l.x, l.y, l.z] for l in base_map.leds if l.source == "measured" and l.component_id == 0],
@@ -1263,6 +1447,7 @@ async def auto_level_map():
                 state.project.map_3d.scale_meters_per_unit,
                 rot_deg,
                 state.bridge_controller_ids(),
+                state.controller_bus_lengths(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()

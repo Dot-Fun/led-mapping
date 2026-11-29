@@ -21,9 +21,12 @@ from ledmap.wled.ddp import (
 )
 from ledmap.wled.optimize import (
     _supports_zero_fps_unlock,
+    analyze_controller_pin_lengths,
+    apply_controller_pin_trim,
     build_wled_2d_ledmap,
     evaluate_wled_issues,
     optimize_wled_controller,
+    remap_project_for_pin_trims,
 )
 
 
@@ -364,3 +367,135 @@ def test_paint_coverage_black_mapped_red_unmapped_and_holds(monkeypatch):
     finally:
         asyncio.run(server.state.stop_paint_hold())
         server.state.project = orig_project
+
+
+@pytest.mark.asyncio
+async def test_wled_pin_trim_analysis_apply_and_lossless_remap():
+    from ledmap.models import CameraIntrinsics, Candidate2D, ScanRound, ViewObservations
+
+    # Simulate AMMO6-like 2x1000 controller where Bus 0 physically ends at 198 (+ 2 stray noise hits at 956/964)
+    # and Bus 1 physically ends at 649 (+ 1 stray noise hit at 961)
+    c_big = WLEDController(
+        id="ammo6", name="AMMO6", ip="192.168.0.157", led_count=2000, arch="ESP32-C3", max_pin_leds=1000, online=True
+    )
+    c_small = WLEDController(
+        id="stairs", name="Stairs", ip="192.168.20.87", led_count=50, arch="esp32", max_pin_leds=50, online=True
+    )
+    table = [
+        LEDDescriptor(global_id=i, controller_id="ammo6", controller_name="AMMO6", led_index=i)
+        for i in range(2000)
+    ] + [
+        LEDDescriptor(global_id=2000 + i, controller_id="stairs", controller_name="Stairs", led_index=i)
+        for i in range(50)
+    ]
+
+    mapped_leds = [
+        MappedLED3D(global_id=i, controller_id="ammo6", controller_name="AMMO6", led_index=i, x=0.0, y=0.0, z=0.0, source="measured")
+        for i in list(range(199)) + [956, 964] + list(range(1000, 1650)) + [1961]
+    ]
+    # Include a ScanRound with detections on Bus 0 (idx 10), ghost Bus 0 (idx 956), Bus 1 (idx 1005 -> shifts to 205), and Stairs (idx 12)
+    intr = CameraIntrinsics(fx=1000, fy=1000, cx=500, cy=500)
+    rnd = ScanRound(
+        round_id="round_001",
+        created_at=1.0,
+        views=[
+            ViewObservations(
+                view_id="round_001:cam1",
+                round_id="round_001",
+                camera_id="cam1",
+                camera_name="Cam 1",
+                width=1000,
+                height=1000,
+                intrinsics=intr,
+                detections={
+                    10: [Candidate2D(u=100.0, v=100.0, score=0.9)],
+                    956: [Candidate2D(u=200.0, v=200.0, score=0.5)],
+                    1005: [Candidate2D(u=300.0, v=300.0, score=0.95)],
+                    2012: [Candidate2D(u=400.0, v=400.0, score=0.92)],
+                },
+            )
+        ],
+    )
+    proj = ProjectData(
+        name="trim_test",
+        created_at=1.0,
+        controllers=[c_big, c_small],
+        led_table=table,
+        rounds=[rnd],
+        map_3d=Map3DResult(leds=mapped_leds, total_leds=2050, measured_count=len(mapped_leds)),
+    )
+
+    cfg = {
+        "hw": {
+            "led": {
+                "total": 2000,
+                "ins": [
+                    {"start": 0, "len": 1000, "pin": [2], "type": 22, "order": 1},
+                    {"start": 1000, "len": 1000, "pin": [4], "type": 22, "order": 1},
+                ],
+            }
+        }
+    }
+    rep = analyze_controller_pin_lengths(proj, c_big, cfg)
+    assert rep["can_trim"] is True
+    assert [b["suggested_len"] for b in rep["buses"]] == [200, 650]
+    assert rep["current_pkts"] == 5 and rep["suggested_pkts"] == 2
+    assert rep["suggested_hw_max_fps"] >= 50
+
+    # Mock WLED client for apply_controller_pin_trim
+    class _FakeResp:
+        def __init__(self, data: dict):
+            self.status_code = 200
+            self._data = data
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self._data
+
+    class _FakeTrimClient:
+        def __init__(self):
+            self.cfg = cfg
+            self.live_count = 2000
+            self.seg_posts: list[dict] = []
+
+        async def get(self, url: str, timeout: float = 3.0):
+            if url.endswith("/json/cfg"):
+                return _FakeResp(self.cfg)
+            return _FakeResp({"leds": {"count": self.live_count}})
+
+        async def post(self, url: str, json: dict, timeout: float = 4.0):
+            if url.endswith("/json/cfg"):
+                self.cfg["hw"]["led"] = json["hw"]["led"]
+                self.live_count = int(json["hw"]["led"]["total"])
+            elif url.endswith("/json/state"):
+                self.seg_posts.append(json)
+            return _FakeResp({"success": True})
+
+    fake_client = _FakeTrimClient()
+    res = await apply_controller_pin_trim(c_big, [200, 650], fake_client)  # type: ignore[arg-type]
+    assert res["ok"] is True
+    assert res["new_total"] == 850
+    assert fake_client.cfg["hw"]["led"]["ins"][0]["start"] == 0
+    assert fake_client.cfg["hw"]["led"]["ins"][0]["len"] == 200
+    assert fake_client.cfg["hw"]["led"]["ins"][1]["start"] == 200
+    assert fake_client.cfg["hw"]["led"]["ins"][1]["len"] == 650
+    assert fake_client.cfg["hw"]["led"]["ins"][1]["pin"] == [4]  # preserved
+
+    # Lossless project remap: Bus 1 led_index 1005 -> 205, ghost 956 dropped, global_ids contiguous 0..899
+    stats = remap_project_for_pin_trims(proj, {"ammo6": (res["old_buses"], res["new_lengths"])})
+    assert stats["old_total_leds"] == 2050
+    assert stats["new_total_leds"] == 900
+    assert stats["removed_ghost_leds"] == 1150
+    assert [d.global_id for d in proj.led_table] == list(range(900))
+    assert proj.controllers[0].led_count == 850
+    assert proj.controllers[0].max_pin_leds == 650
+    assert proj.controllers[0].bus_lengths == [200, 650]
+    # Trimmed ESP32-C3 with 850 LEDs is no longer capped at 25 FPS
+    assert estimate_controller_sync_fps(proj.controllers[0]) >= 35.0
+
+    # Verify Bus 0 (10 -> gid 10), shifted Bus 1 (1005 -> new_idx 205 -> gid 205), Stairs (2012 -> gid 862)
+    dets = proj.rounds[0].views[0].detections
+    assert len(dets) == 3  # ghost 956 dropped
+    assert dets[10][0].u == 100.0
+    assert dets[205][0].u == 300.0 and proj.led_table[205].led_index == 205
+    assert dets[862][0].u == 400.0 and proj.led_table[862].controller_id == "stairs" and proj.led_table[862].led_index == 12

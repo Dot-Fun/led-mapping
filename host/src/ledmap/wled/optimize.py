@@ -13,17 +13,23 @@ import numpy as np
 from ledmap.models import ProjectData, WLEDController
 
 
-def _estimate_hw_max_fps(hw_led: dict[str, Any], led_count: int) -> tuple[int, int]:
-    """Compute longest GPIO bus length and physical 800 kHz WS2812B wire FPS ceiling."""
+def _extract_bus_lengths(hw_led: dict[str, Any]) -> list[int]:
     buses = hw_led.get("ins") or []
-    max_pin_leds = 0
+    lengths: list[int] = []
     for b in buses:
         try:
-            max_pin_leds = max(max_pin_leds, int(b.get("len", 0)))
+            blen = int(b.get("len", 0))
+            if blen > 0:
+                lengths.append(blen)
         except (TypeError, ValueError):
             pass
-    if max_pin_leds <= 0:
-        max_pin_leds = max(1, led_count)
+    return lengths
+
+
+def _estimate_hw_max_fps(hw_led: dict[str, Any], led_count: int) -> tuple[int, int]:
+    """Compute longest GPIO bus length and physical 800 kHz WS2812B wire FPS ceiling."""
+    lengths = _extract_bus_lengths(hw_led)
+    max_pin_leds = max(lengths) if lengths else max(1, led_count)
     # 30 us per WS2812B LED + ~300 us reset/overhead per frame
     frame_us = max_pin_leds * 30 + 300
     hw_max_fps = max(1, min(333, int(1_000_000 / frame_us)))
@@ -39,6 +45,7 @@ def evaluate_wled_issues(info: dict[str, Any], cfg: dict[str, Any]) -> tuple[boo
     live_cfg = (cfg.get("if") or {}).get("live") or {}
 
     led_count = int(leds.get("count", 0))
+    bus_lengths = _extract_bus_lengths(hw_led)
     max_pin_leds, hw_max_fps = _estimate_hw_max_fps(hw_led, led_count)
     fps_cap = int(hw_led.get("fps", 0) or 0)
     wifi_sleep = bool(wifi_cfg.get("sleep", False))
@@ -63,6 +70,7 @@ def evaluate_wled_issues(info: dict[str, Any], cfg: dict[str, Any]) -> tuple[boo
         "rssi": int(wifi_info.get("rssi", 0) or 0),
         "signal": int(wifi_info.get("signal", 0) or 0),
         "max_pin_leds": max_pin_leds,
+        "bus_lengths": bus_lengths,
         "hw_max_fps": hw_max_fps,
         "fps_cap": fps_cap,
         "wifi_sleep": wifi_sleep,
@@ -287,4 +295,298 @@ async def upload_wled_2d_ledmap(
         "height": payload["height"],
         "mapped_count": ledmap.get("mapped_count", 0),
         "bytes": len(raw),
+    }
+
+
+def _round_up_strand_length(last_real_rel: int, current_len: int) -> int:
+    """Round (last_real_rel + 1) up to a clean strand multiple (+1..+10 headroom), capped at current_len."""
+    if last_real_rel < 0:
+        return current_len
+    raw = last_real_rel + 1
+    # Snap up to nearest 10-LED increment (or 50 if within 6 LEDs of a 50-LED factory boundary)
+    next_50 = ((raw + 49) // 50) * 50
+    if 0 <= (next_50 - raw) <= 6:
+        snapped = next_50
+    else:
+        snapped = ((raw + 9) // 10) * 10
+    return max(1, min(current_len, snapped))
+
+
+def analyze_controller_pin_lengths(
+    project: ProjectData,
+    ctrl: WLEDController,
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect each WLED GPIO bus's true mapped physical LED extent while ignoring sparse tail noise."""
+    hw_led = (cfg.get("hw") or {}).get("led") or {}
+    ins = hw_led.get("ins") or []
+
+    mapped_rel_all: set[int] = set()
+    if project.map_3d:
+        for l in project.map_3d.leds:
+            if l.controller_id == ctrl.id and l.source in ("measured", "interpolated"):
+                mapped_rel_all.add(int(l.led_index))
+
+    buses_report: list[dict[str, Any]] = []
+    cur_total = 0
+    new_total = 0
+    cur_max_pin = 0
+    new_max_pin = 0
+
+    for bi, bus in enumerate(ins):
+        start = int(bus.get("start", 0))
+        length = int(bus.get("len", 0))
+        cur_total += length
+        cur_max_pin = max(cur_max_pin, length)
+        if length <= 0:
+            buses_report.append({
+                "bus_index": bi,
+                "pin": bus.get("pin"),
+                "start": start,
+                "current_len": length,
+                "mapped_count": 0,
+                "last_dense_rel": -1,
+                "suggested_len": length,
+                "savings": 0,
+            })
+            continue
+
+        rels = sorted(idx - start for idx in mapped_rel_all if start <= idx < start + length)
+        rel_set = set(rels)
+
+        # Walk forward tracking the last contiguous dense LED block (>=10 mapped in 20-LED window,
+        # OR >=6 mapped in the final 10 LEDs for short strips). Stops before isolated tail false positives!
+        dense_end = -1
+        for i in range(length):
+            w_lo = max(0, i - 19)
+            cnt = sum(1 for k in range(w_lo, i + 1) if k in rel_set)
+            if cnt >= min(10, max(3, (i - w_lo + 1) // 2)) and i in rel_set:
+                dense_end = i
+
+        # Extend up to +4 LEDs if tightly contiguous mapped pixels immediately follow dense_end
+        if dense_end >= 0:
+            for k in range(dense_end + 1, min(length, dense_end + 5)):
+                if k in rel_set:
+                    dense_end = k
+                else:
+                    break
+
+        if dense_end >= 0 and len(rels) >= 15:
+            suggested = _round_up_strand_length(dense_end, length)
+            # Only recommend trimming if we save at least 20 ghost LEDs on this bus
+            if (length - suggested) < 20:
+                suggested = length
+        else:
+            suggested = length
+
+        new_total += suggested
+        new_max_pin = max(new_max_pin, suggested)
+        buses_report.append({
+            "bus_index": bi,
+            "pin": bus.get("pin"),
+            "start": start,
+            "current_len": length,
+            "mapped_count": len(rels),
+            "last_dense_rel": dense_end,
+            "suggested_len": suggested,
+            "savings": length - suggested,
+            "current_wire_fps": int(1_000_000 / (length * 30 + 300)),
+            "suggested_wire_fps": int(1_000_000 / (suggested * 30 + 300)),
+        })
+
+    cur_pkts = math.ceil(cur_total / 480) if cur_total > 0 else 0
+    new_pkts = math.ceil(new_total / 480) if new_total > 0 else 0
+    return {
+        "controller_id": ctrl.id,
+        "name": ctrl.name,
+        "ip": ctrl.ip,
+        "arch": ctrl.arch,
+        "version": ctrl.version,
+        "current_total": cur_total,
+        "suggested_total": new_total,
+        "ghost_leds": max(0, cur_total - new_total),
+        "current_pkts": cur_pkts,
+        "suggested_pkts": new_pkts,
+        "current_hw_max_fps": int(1_000_000 / (max(1, cur_max_pin) * 30 + 300)),
+        "suggested_hw_max_fps": int(1_000_000 / (max(1, new_max_pin) * 30 + 300)),
+        "can_trim": (cur_total - new_total) >= 20,
+        "buses": buses_report,
+    }
+
+
+async def apply_controller_pin_trim(
+    ctrl: WLEDController,
+    new_lengths: list[int],
+    client: httpx.AsyncClient,
+) -> dict[str, Any]:
+    """Safely resize WLED hw.led.ins per-pin lengths while preserving pins, color order, and Wi-Fi."""
+    r_cfg = await client.get(f"http://{ctrl.ip}/json/cfg", timeout=3.5)
+    r_cfg.raise_for_status()
+    cfg = r_cfg.json()
+
+    hw_led = dict((cfg.get("hw") or {}).get("led") or {})
+    ins = [dict(b) for b in (hw_led.get("ins") or [])]
+    if len(new_lengths) != len(ins):
+        raise ValueError(
+            f"{ctrl.name}: expected {len(ins)} bus lengths, got {len(new_lengths)}"
+        )
+
+    old_buses: list[tuple[int, int]] = []
+    cum_start = 0
+    for bus, nlen in zip(ins, new_lengths):
+        old_start = int(bus.get("start", 0))
+        old_len = int(bus.get("len", 0))
+        old_buses.append((old_start, old_len))
+        clean_len = int(nlen)
+        if clean_len < 1:
+            raise ValueError(f"{ctrl.name}: bus length must be >= 1, got {clean_len}")
+        bus["start"] = cum_start
+        bus["len"] = clean_len
+        cum_start += clean_len
+
+    new_total = cum_start
+    hw_led["ins"] = ins
+    hw_led["total"] = new_total
+
+    r_post = await client.post(f"http://{ctrl.ip}/json/cfg", json={"hw": {"led": hw_led}}, timeout=4.5)
+    r_post.raise_for_status()
+    await asyncio.sleep(0.5)
+
+    # Check if WLED applied the new total immediately; reboot cleanly if 0.14.x requires restart for bus realloc
+    applied_count = -1
+    rebooted = False
+    try:
+        r_info = await client.get(f"http://{ctrl.ip}/json/info", timeout=3.0)
+        if r_info.status_code == 200:
+            applied_count = int((r_info.json().get("leds") or {}).get("count", -1))
+    except Exception:
+        pass
+
+    if applied_count != new_total:
+        try:
+            await client.post(f"http://{ctrl.ip}/json/state", json={"rb": True}, timeout=3.0)
+            rebooted = True
+        except Exception:
+            pass
+        for _ in range(16):
+            await asyncio.sleep(0.7)
+            try:
+                r_info = await client.get(f"http://{ctrl.ip}/json/info", timeout=2.5)
+                if r_info.status_code == 200:
+                    applied_count = int((r_info.json().get("leds") or {}).get("count", -1))
+                    if applied_count == new_total:
+                        break
+            except Exception:
+                continue
+
+    # Align primary segment stop so native onboard WLED effects match the new exact length
+    try:
+        await client.post(
+            f"http://{ctrl.ip}/json/state",
+            json={"seg": [{"id": 0, "start": 0, "stop": new_total}]},
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+    return {
+        "ok": applied_count == new_total,
+        "controller_id": ctrl.id,
+        "name": ctrl.name,
+        "ip": ctrl.ip,
+        "old_buses": old_buses,
+        "new_lengths": [int(x) for x in new_lengths],
+        "new_total": new_total,
+        "applied_count": applied_count,
+        "rebooted": rebooted,
+    }
+
+
+def remap_project_for_pin_trims(
+    project: ProjectData,
+    trim_specs: dict[str, tuple[list[tuple[int, int]], list[int]]],
+) -> dict[str, Any]:
+    """Losslessly remap project.led_table, all ScanRound detections, and controllers after WLED pin trims.
+
+    Because shrinking Bus 0 shifts Bus 1's local indices on the controller, this builds the exact
+    old_led_index -> new_led_index map per trimmed controller, drops ghost tail LEDs beyond new_len,
+    compacts project.led_table to contiguous global_id = 0..N-1, and rewrites every round view's
+    detections dict so zero re-scanning is needed.
+    """
+    from ledmap.models import LEDDescriptor
+
+    old_total = len(project.led_table)
+    idx_maps: dict[str, dict[int, int]] = {}
+    for cid, (old_buses, new_lengths) in trim_specs.items():
+        imap: dict[int, int] = {}
+        new_start = 0
+        for (old_start, old_len), new_len in zip(old_buses, new_lengths):
+            keep = min(int(old_len), int(new_len))
+            for rel in range(keep):
+                imap[int(old_start) + rel] = new_start + rel
+            new_start += int(new_len)
+        idx_maps[cid] = imap
+
+    new_table: list[LEDDescriptor] = []
+    old_to_new_gid: dict[int, int] = {}
+    kept_local_by_ctrl: dict[str, set[int]] = {cid: set() for cid in trim_specs}
+
+    for desc in project.led_table:
+        if desc.controller_id not in idx_maps:
+            new_gid = len(new_table)
+            new_table.append(
+                LEDDescriptor(
+                    global_id=new_gid,
+                    controller_id=desc.controller_id,
+                    controller_name=desc.controller_name,
+                    led_index=desc.led_index,
+                )
+            )
+            old_to_new_gid[desc.global_id] = new_gid
+        else:
+            new_idx = idx_maps[desc.controller_id].get(desc.led_index)
+            if new_idx is not None:
+                new_gid = len(new_table)
+                new_table.append(
+                    LEDDescriptor(
+                        global_id=new_gid,
+                        controller_id=desc.controller_id,
+                        controller_name=desc.controller_name,
+                        led_index=new_idx,
+                    )
+                )
+                old_to_new_gid[desc.global_id] = new_gid
+                kept_local_by_ctrl[desc.controller_id].add(new_idx)
+
+    # Remap all saved ScanRound detections to the compacted global_ids (purging dropped ghost LEDs)
+    kept_det_entries = 0
+    dropped_det_entries = 0
+    for rnd in project.rounds:
+        for view in rnd.views:
+            new_dets = {}
+            for gid, cands in view.detections.items():
+                ngid = old_to_new_gid.get(gid)
+                if ngid is not None:
+                    new_dets[ngid] = cands
+                    kept_det_entries += 1
+                else:
+                    dropped_det_entries += 1
+            view.detections = new_dets
+
+    # Update project controllers' led_count, max_pin_leds, and bus_lengths
+    for c in project.controllers:
+        if c.id in trim_specs:
+            _, new_lengths = trim_specs[c.id]
+            clean = [int(x) for x in new_lengths]
+            c.led_count = sum(clean)
+            c.max_pin_leds = max(clean) if clean else 0
+            c.bus_lengths = clean
+
+    project.led_table = new_table
+    return {
+        "old_total_leds": old_total,
+        "new_total_leds": len(new_table),
+        "removed_ghost_leds": old_total - len(new_table),
+        "kept_detection_entries": kept_det_entries,
+        "dropped_detection_entries": dropped_det_entries,
     }

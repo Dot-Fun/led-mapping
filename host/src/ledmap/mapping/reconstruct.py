@@ -734,6 +734,7 @@ def solve_multi_round_3d(
     scale_meters_per_unit: float = 1.0,
     rotation_euler_deg: list[float] | None = None,
     bridge_controller_ids: set[str] | None = None,
+    controller_bus_lengths: dict[str, list[int]] | None = None,
 ) -> Map3DResult:
     """Solve unified 3D LED coordinates + camera poses across all enabled scan rounds.
 
@@ -1706,6 +1707,25 @@ def solve_multi_round_3d(
 
     interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
     if interpolate_occluded and all_solved_points:
+        bus_bounds_by_ctrl: dict[str, list[int]] = {}
+        for cid_b, blens in (controller_bus_lengths or {}).items():
+            if len(blens) >= 2:
+                cum = 0
+                bounds = []
+                for bl in blens:
+                    cum += max(0, int(bl))
+                    bounds.append(cum)
+                bus_bounds_by_ctrl[cid_b] = bounds
+
+        def _bus_index(cid_b: str, led_idx: int) -> int:
+            bounds = bus_bounds_by_ctrl.get(cid_b)
+            if not bounds:
+                return 0
+            for bi, hi in enumerate(bounds):
+                if led_idx < hi:
+                    return bi
+            return len(bounds)
+
         by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
         for d in real_led_table:
             by_ctrl[d.controller_id].append(d)
@@ -1716,6 +1736,8 @@ def solve_multi_round_3d(
             # can never draw multi-meter interpolated dotted lines across empty rooms!
             local_steps = []
             for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
+                if _bus_index(cid, da.led_index) != _bus_index(cid, db.led_index):
+                    continue
                 g = pb - pa
                 if 1 <= g <= 4:
                     Xa, _, _, ca, _ = all_solved_points[da.global_id]
@@ -1724,6 +1746,8 @@ def solve_multi_round_3d(
                         local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
             med_step = float(np.median(local_steps)) if local_steps else 0.08
             for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
+                if _bus_index(cid, da.led_index) != _bus_index(cid, db.led_index):
+                    continue
                 gap = pos_b - pos_a
                 if 1 < gap <= max_interp_gap:
                     Xa, _, _, comp_a, _ = all_solved_points[da.global_id]

@@ -46,11 +46,14 @@ def estimate_controller_sync_fps(ctrl: WLEDController) -> float:
     # Leave ~12% headroom above physical WS2812B shift time for Wi-Fi RX + WLED main loop
     safe = min(60.0, hw_max_fps * 0.88)
     arch = (ctrl.arch or "").lower()
-    # Single-core ESP32-C3 / ESP8266 servicing large multi-packet strips (~4-5 UDP pkts/frame)
-    # cannot sustain >25 FPS alongside RMT interrupts without Wi-Fi bufferbloat
-    if ("c3" in arch or "8266" in arch) and ctrl.led_count >= 1000:
-        safe = min(safe, 25.0)
-    elif ctrl.led_count >= 1500:
+    # Single-core ESP32-C3 / ESP8266 servicing multi-packet strips needs extra CPU headroom
+    # alongside RMT interrupts to avoid Wi-Fi bufferbloat
+    if "c3" in arch or "8266" in arch:
+        if ctrl.led_count >= 1000:
+            safe = min(safe, 25.0)
+        elif ctrl.led_count >= 500:
+            safe = min(safe, 38.0)
+    elif ctrl.led_count >= 1800:
         safe = min(safe, 28.0)
     return max(15.0, float(int(round(safe))))
 

@@ -17,6 +17,7 @@ class WLEDController(BaseModel):
     mac: str = ""
     bridge_only: bool = False  # Temporary movable tie-point prop: scoped per-round during solve, excluded from fused map & FX
     max_pin_leds: int = 0  # Longest single WS2812B GPIO bus length (from /json/cfg hw.led.ins); 0 = fallback to led_count
+    bus_lengths: list[int] = Field(default_factory=list)  # Ordered per-GPIO pin LED counts (from /json/cfg hw.led.ins)
 
 
 class CameraIntrinsics(BaseModel):
