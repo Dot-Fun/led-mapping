@@ -317,6 +317,50 @@ def decode_camera_stack(
     return raw_candidates, M.tolist()
 
 
+def detect_unexplained_diffused_pixels(
+    dark_bgr: np.ndarray,
+    rgb_cal_bgrs: tuple[np.ndarray, np.ndarray, np.ndarray],
+    detections: dict[int, list[Candidate2D]],
+    cover_radius_px: int = 22,
+) -> tuple[int, int]:
+    """Detect bright RGB-switching LED regions that failed Pass-1 decoding (e.g. milky silicone diffusers).
+
+    During the R/G/B preamble, a diffused neon/COB strip lights up pure Red, Green, and Blue across
+    hundreds/thousands of pixels, whereas during full-density ternary coding adjacent R/G/B diodes
+    mix into white/gray inside the diffuser and fail decoding. Comparing the preamble RGB-lit mask
+    against decoded centroids automatically detects this without requiring any manual UI mode toggle.
+    """
+    dark = dark_bgr[:, :, ::-1].astype(np.float32)
+    r_diff = np.clip(rgb_cal_bgrs[0][:, :, ::-1].astype(np.float32) - dark, 0.0, 255.0)
+    g_diff = np.clip(rgb_cal_bgrs[1][:, :, ::-1].astype(np.float32) - dark, 0.0, 255.0)
+    b_diff = np.clip(rgb_cal_bgrs[2][:, :, ::-1].astype(np.float32) - dark, 0.0, 255.0)
+
+    r_dom = r_diff[:, :, 0] - np.maximum(r_diff[:, :, 1], r_diff[:, :, 2])
+    g_dom = g_diff[:, :, 1] - np.maximum(g_diff[:, :, 0], g_diff[:, :, 2])
+    b_dom = b_diff[:, :, 2] - np.maximum(b_diff[:, :, 0], b_diff[:, :, 1])
+
+    lit_mask = (
+        (r_diff[:, :, 0] >= 35.0)
+        & (g_diff[:, :, 1] >= 35.0)
+        & (b_diff[:, :, 2] >= 35.0)
+        & (r_dom >= 18.0)
+        & (g_dom >= 18.0)
+        & (b_dom >= 18.0)
+    )
+    total_lit = int(np.count_nonzero(lit_mask))
+    if total_lit == 0:
+        return 0, 0
+
+    h, w = dark.shape[:2]
+    covered = np.zeros((h, w), dtype=np.uint8)
+    for cands in detections.values():
+        for c in cands:
+            cv2.circle(covered, (int(round(c.u)), int(round(c.v))), cover_radius_px, 1, -1)
+
+    unexplained = int(np.count_nonzero(lit_mask & (covered == 0)))
+    return unexplained, total_lit
+
+
 async def run_scan_round(
     round_id: str,
     label: str,
@@ -518,6 +562,79 @@ async def run_scan_round(
 
         decoded = await asyncio.gather(*[asyncio.to_thread(_decode_one, cid) for cid in cam_ids])
         views = [v for v in decoded if v is not None]
+
+        # Automatic diffused / dense-strip recovery:
+        # Check if any camera saw a bright RGB-switching fixture in the preamble whose pixels went
+        # largely undecoded in Pass 1 (typical of milky silicone neon tubes / dense COB strips where
+        # adjacent R/G/B diodes blend into white). When detected, automatically run 3 spatially
+        # strided ternary passes (stride=6, offsets 0/2/4 -> 5 dark neighbors around every lit LED)
+        # reusing the already-captured dark + R/G/B calibration preamble!
+        view_by_cid = {v.camera_id: v for v in views}
+        recovery_cids: list[str] = []
+        for cid, view in view_by_cid.items():
+            if cid not in dark_frames or any(cid not in cap for cap in cal_captures):
+                continue
+            cal_t = (cal_captures[0][cid][0], cal_captures[1][cid][0], cal_captures[2][cid][0])
+            unexplained, total_lit = await asyncio.to_thread(
+                detect_unexplained_diffused_pixels,
+                dark_frames[cid][0],
+                cal_t,
+                view.detections,
+            )
+            if total_lit >= 250 and unexplained >= 250 and (unexplained / max(total_lit, 1)) >= 0.35:
+                recovery_cids.append(cid)
+
+        if recovery_cids:
+            desc_by_gid = {d.global_id: d for d in led_table}
+            stride = 6
+            offsets = (0, 2, 4)
+            phase_bri = max(75, int(round(brightness * 0.80)))
+            phase_lists = [
+                [gid for gid in target_ids if gid in desc_by_gid and (desc_by_gid[gid].led_index % stride) == off]
+                for off in offsets
+            ]
+            phase_cbs = [TernaryECCCodebook(len(pids)) if pids else None for pids in phase_lists]
+            extra_frames = sum(cb.n_frames for cb in phase_cbs if cb is not None)
+            rec_step = 0
+
+            for p_idx, (phase_ids, phase_cb) in enumerate(zip(phase_lists, phase_cbs)):
+                if not phase_ids or phase_cb is None:
+                    continue
+                phase_caps: list[dict[str, tuple[np.ndarray, int]]] = []
+                for f_idx in range(phase_cb.n_frames):
+                    frame_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
+                    pat = phase_cb.frame_rgb_pattern(f_idx, brightness=phase_bri)
+                    frame_rgb[phase_ids] = pat
+                    ddp.send_global_frame(controllers, led_table, frame_rgb)
+                    await asyncio.sleep(settle_sec)
+                    phase_caps.append(await fleet.capture_all_enabled())
+                    rec_step += 1
+                    await emit(
+                        "diffused_recovery",
+                        rec_step,
+                        max(1, extra_frames),
+                        f"Diffused strip detected — isolating LEDs (pass {p_idx + 1}/{len(offsets)}, {f_idx + 1}/{phase_cb.n_frames})",
+                    )
+
+                def _decode_recovery_one(cid: str, p_caps=phase_caps, p_cb=phase_cb, p_ids=phase_ids) -> tuple[str, dict[int, list[Candidate2D]]]:
+                    if any(cid not in cap for cap in p_caps):
+                        return cid, {}
+                    cal_t = (cal_captures[0][cid][0], cal_captures[1][cid][0], cal_captures[2][cid][0])
+                    code_l = [cap[cid][0] for cap in p_caps]
+                    dets, _ = decode_camera_stack(dark_frames[cid][0], cal_t, code_l, p_cb, p_ids)
+                    return cid, dets
+
+                rec_results = await asyncio.gather(*[asyncio.to_thread(_decode_recovery_one, cid) for cid in recovery_cids])
+                for cid, extra_dets in rec_results:
+                    target_dets = view_by_cid[cid].detections
+                    for gid, cands in extra_dets.items():
+                        if gid not in target_dets:
+                            target_dets[gid] = cands
+                        else:
+                            merged = sorted(target_dets[gid] + cands, key=lambda c: c.score, reverse=True)
+                            target_dets[gid] = merged[:3]
+
+            ddp.blackout(controllers)
 
     duration = time.monotonic() - t_start
     return ScanRound(

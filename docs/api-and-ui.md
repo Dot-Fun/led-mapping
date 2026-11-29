@@ -15,7 +15,7 @@ Files live under `projects/` at repo root (`host/src/ledmap/storage.py`, `models
 
 | Model | Key Fields |
 |---|---|
-| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac` |
+| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only` |
 | `CameraNode` | `id`, `name`, `platform` (`macos\|android\|http`), `transport` (`local\|wifi\|usb_adb\|manual`), `base_url`, `device_param`, `width`, `height`, `battery`, `online`, `enabled`, `config_locked_by_other_app`, `intrinsics`, `gravity_cam` |
 | `LEDDescriptor` | `global_id`, `controller_id`, `controller_name`, `led_index` |
 | `ScanRound` | `round_id` (`round_001`), `label`, `mode` (`ternary_ecc\|delta_ternary\|sequential`), `created_at`, `duration_sec`, `enabled`, `views: ViewObservations[]` |
@@ -41,6 +41,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/controllers/add` | `{ip}` — Probe IP and register (404 if unreachable). |
 | | `POST /api/controllers/{controller_id}/select` | `{selected}` — Toggle scan inclusion. |
 | | `POST /api/controllers/select-all` | `{selected}` — Bulk toggle all controllers. |
+| | `POST /api/controllers/{controller_id}/bridge` | `{bridge_only}` — Toggle movable temporary light bridge mode (flashes during scans as per-round tie points, excluded from fused 3D map, coverage stats, and 3D FX). |
 | | `POST /api/controllers/{controller_id}/identify` | Stops effect engine; flashes white/cyan/white/black via DDP. |
 | | `GET /api/controllers/diagnostics` | Parallel live probe of all WLEDs returning `optimized`, `issues`, `hw_max_fps`, `live_fps`, `fps_cap`, `rssi`, `wifi_sleep`, `no_gc`. |
 | | `POST /api/controllers/{controller_id}/optimize` | Patches single ESP32 `/json/cfg` (`wifi.sleep=false`, `hw.led.fps=0`, `if.live.no-gc=true`) preserving pins & Wi-Fi. |
@@ -53,14 +54,14 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/cameras/{camera_id:path}/enable` | `{enabled}` — Toggle scan participation. |
 | | `POST /api/cameras/{camera_id:path}/config` | Arbitrary camera config JSON (e.g. `led_preset`, `ae_lock`, `awb_lock`, `af_lock`). |
 | | `POST /api/cameras/lock-all` | Lock exposure, white balance, and focus for LEDs across enabled cameras. |
-| | `GET /api/cameras/{camera_id:path}/snapshot` | Proxies `/capture?fresh=0` as `image/jpeg`. |
+| | `GET /api/cameras/{camera_id:path}/snapshot` | Proxies `/capture?fresh=0` (2.0 s timeout) as `image/jpeg`. Used by `CameraPreview.tsx` (~2–3 FPS staggered short-lived fetches, auto-paused when hidden/scanning/disabled) so browsers never exhaust their 6-socket HTTP/1.1 pool with 6+ cameras. |
 | | `GET /api/cameras/{camera_id:path}/preview` | Proxies MJPEG (`multipart/x-mixed-replace; boundary=ledcamframe`). |
 | | `GET /api/calibration/charuco.png` | Renders printable/displayable ChArUco calibration PNG. |
 | | `POST /api/cameras/{camera_id:path}/calibrate` | `{num_frames=8, delay_ms=900}` (clamped 4–20); broadcasts `cal_progress`; saves intrinsics to `camera_profiles.json`; returns `{intrinsics, rms_px, usable_frames}`. |
 | **Projects & Scans** | `GET /api/projects` | Returns `{projects, active}`. |
 | | `POST /api/projects` | `{name}` — Creates, saves, activates project, syncs engine scene. |
 | | `POST /api/projects/{name}/load` | Loads saved project, activates, syncs WLED selection to project controllers (when non-empty), and syncs engine scene. |
-| | `GET /api/project` | Returns `{project, scanning}`. |
+| | `GET /api/project` | Returns `{project, project_rev, scanning, scan_progress}` using a `project_rev`-cached lean UI summary (strips `led_table`, raw `detections` dicts in favor of `detection_count`, and `unmapped` LEDs; pass `?full=true` for raw `ProjectData`). |
 | | `POST /api/scan/start` | `{mode="ternary_ecc", label="", brightness=140, settle_ms=110}`. Guards with `scan_lock` (409 if busy), stops engine, enforces append-only `led_table`. `delta_ternary` scans ~15% spaced measured anchors + all non-measured LEDs. Auto-solves 3D map preserving prior scale/rotation, saves, syncs engine, broadcasts `scan_complete`, returns `{round, map_3d, summary_text}`. |
 | | `POST /api/rounds/{round_id}/toggle` | `{enabled}` — Flips round flag and saves (caller invokes `/api/map/solve` to re-solve). |
 | | `POST /api/rounds/undo-last` | Pops last round, re-solves, saves, syncs scene. |
@@ -87,8 +88,11 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 
 | `type` | Fields | Emitted When |
 |---|---|---|
-| `scan_progress` | `round_id`, `stage` (`preamble\|coding\|decoding\|sequential`), `step`, `total`, `message` | Each step during `run_scan_round()`. |
+| `sync_status` | `scanning`, `scan_progress` | Sent immediately on `/ws` connect so new/reconnecting tabs hydrate mid-scan progress in real time. |
+| `scan_progress` | `round_id`, `stage` (`starting\|preamble\|coding\|decoding\|diffused_recovery\|solving\|sequential`), `step`, `total`, `pct`, `message` | Each stage/frame during `start_scan_round()` and `run_scan_round()`. |
 | `scan_complete` | `round_id` | After scan round solves & saves. |
+| `scan_failed` | `message` | When a scan raises an error so all tabs clear scanning state cleanly. |
+| `state_changed` | `reason` | After controller/project/round/map/effect mutations so all open tabs sync immediately. |
 | `cal_progress` | `camera_id`, `step`, `total`, `message` | Each frame during ChArUco capture. |
 | `live_rgb` | `rgb_b64` (base64 flat `uint8` `N*3` bytes), `count` (`N`) | ~20 FPS (`>= 0.05s` throttle) while `EffectEngine` runs. |
 

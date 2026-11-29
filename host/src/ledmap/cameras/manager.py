@@ -51,7 +51,9 @@ class _UdpBeaconProtocol(asyncio.DatagramProtocol):
             payload = json.loads(data.decode("utf-8"))
             msg_type = payload.get("type")
             if msg_type in ("ledcam_beacon", "ledcam_macos_host"):
-                ip = payload.get("ip") or addr[0]
+                # Prefer the actual UDP packet source IP over payload["ip"]: phones with
+                # VPN/cellular active can advertise an unreachable 10.x/100.x address in JSON.
+                ip = addr[0] or payload.get("ip")
                 port = int(payload.get("port", 8088 if msg_type == "ledcam_beacon" else 8781))
                 self._on_beacon(ip, port, payload)
         except Exception:

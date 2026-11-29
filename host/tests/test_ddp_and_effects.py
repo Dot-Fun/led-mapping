@@ -12,7 +12,12 @@ from ledmap.engine.effects import BUILTIN_EFFECTS
 from ledmap.engine.runner import EffectEngine
 from ledmap.models import LEDDescriptor, Map3DResult, MappedLED3D, ProjectData, WLEDController
 from ledmap.wled.ddp import DDP_PUSH, DDP_VER1, DDPStreamer, build_ddp_packets
-from ledmap.wled.optimize import build_wled_2d_ledmap, evaluate_wled_issues
+from ledmap.wled.optimize import (
+    _supports_zero_fps_unlock,
+    build_wled_2d_ledmap,
+    evaluate_wled_issues,
+    optimize_wled_controller,
+)
 
 
 def test_ddp_multi_packet_splitting_and_push_flag():
@@ -154,3 +159,64 @@ def test_wled_diagnostics_and_2d_ledmap_export():
     assert lm["width"] * lm["height"] == len(lm["map"])
     placed = sorted(v for v in lm["map"] if v >= 0)
     assert placed == list(range(50))
+
+
+@pytest.mark.asyncio
+async def test_wled_optimize_handles_v014_fps_cap_and_fallback():
+    assert not _supports_zero_fps_unlock("0.14.4")
+    assert not _supports_zero_fps_unlock("0.15.0")
+    assert _supports_zero_fps_unlock("0.15.1")
+    assert _supports_zero_fps_unlock("0.15.3")
+    assert _supports_zero_fps_unlock("16.0.1")
+
+    class _FakeResp:
+        def __init__(self, data: dict):
+            self.status_code = 200
+            self._data = data
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self._data
+
+    class _FakeWled014Client:
+        def __init__(self):
+            self.posted_fps: list[int] = []
+            self.cfg = {
+                "wifi": {"sleep": True},
+                "hw": {"led": {"fps": 42, "ins": [{"len": 400}]}},
+                "if": {"live": {"en": True, "no-gc": False, "timeout": 25}},
+            }
+            self.info = {"live": False, "leds": {"count": 400, "fps": 5}, "wifi": {"rssi": -60, "signal": 80}}
+
+        async def get(self, url: str, timeout: float = 3.0):
+            return _FakeResp(self.info if url.endswith("/json/info") else self.cfg)
+
+        async def post(self, url: str, json: dict, timeout: float = 4.0):
+            if "wifi" in json:
+                self.cfg["wifi"] = dict(json["wifi"])
+            if "if" in json and "live" in json["if"]:
+                self.cfg["if"]["live"] = dict(json["if"]["live"])
+            if "hw" in json and "led" in json["hw"]:
+                led = dict(json["hw"]["led"])
+                fps = int(led.get("fps", 42))
+                self.posted_fps.append(fps)
+                # WLED 0.14.x rejects fps=0 and clamps back to 42
+                led["fps"] = 42 if fps <= 0 else min(120, fps)
+                self.cfg["hw"]["led"] = led
+            return _FakeResp({"success": True})
+
+    # Known 0.14.4 sends 120 directly on first POST
+    c14 = WLEDController(id="w1", name="AMMO2", ip="192.168.0.163", led_count=400, version="0.14.4", online=True)
+    client1 = _FakeWled014Client()
+    res1 = await optimize_wled_controller(c14, client1)  # type: ignore[arg-type]
+    assert client1.posted_fps == [120]
+    assert res1["diagnostics"]["optimized"] is True
+    assert res1["diagnostics"]["fps_cap"] == 120
+
+    # Unknown version string tries 0, detects clamp to 42, and falls back to 120
+    c_unk = WLEDController(id="w2", name="Custom", ip="192.168.0.164", led_count=400, version="", online=True)
+    client2 = _FakeWled014Client()
+    res2 = await optimize_wled_controller(c_unk, client2)  # type: ignore[arg-type]
+    assert client2.posted_fps == [0, 120]
+    assert res2["diagnostics"]["optimized"] is True
+    assert res2["diagnostics"]["fps_cap"] == 120

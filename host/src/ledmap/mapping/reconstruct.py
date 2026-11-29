@@ -112,19 +112,33 @@ def _euler_xyz_matrix(deg: list[float]) -> np.ndarray:
 
 
 def _find_connected_components(
-    views: list[ViewObservations], min_shared: int = 8
+    views: list[ViewObservations], min_shared: int = 8, min_jaccard: float = 0.0
 ) -> list[list[ViewObservations]]:
-    """Partition camera views across all rounds into connected co-visibility components."""
+    """Partition camera views across all rounds into connected co-visibility components.
+
+    When `min_jaccard > 0`, thin doorway/window views peeking at a handful of LEDs across a
+    much larger room (low |A∩B|/|A∪B|) do NOT prematurely fuse separate rooms into one brittle
+    incremental tree; each room solves cleanly at close-up accuracy first, then merges via
+    strict 7-DOF Sim(3) in Stage 4.5!
+    """
     n = len(views)
     if n == 0:
         return []
     led_sets = [set(v.detections.keys()) for v in views]
     adj: dict[int, set[int]] = {i: set() for i in range(n)}
     for i in range(n):
+        si = led_sets[i]
         for j in range(i + 1, n):
-            if len(led_sets[i] & led_sets[j]) >= min_shared:
-                adj[i].add(j)
-                adj[j].add(i)
+            sj = led_sets[j]
+            shared = len(si & sj)
+            if shared < min_shared:
+                continue
+            if min_jaccard > 0.0:
+                union = len(si | sj)
+                if union == 0 or (shared / union) < min_jaccard:
+                    continue
+            adj[i].add(j)
+            adj[j].add(i)
 
     visited: set[int] = set()
     comps: list[list[ViewObservations]] = []
@@ -177,16 +191,21 @@ def _enumerate_led_hypotheses(
     hypotheses: list[tuple[np.ndarray, dict[int, int], float, float]] = []
     seen_sets: set[frozenset[tuple[int, int]]] = set()
 
-    # Select up to 12 seed views prioritizing DISTINCT 3D camera positions (>0.20 apart)
-    # so stationary desk cameras across 10+ rounds NEVER crowd out moved phone viewpoints!
+    # Select up to 12 seed views prioritizing DISTINCT 3D camera positions so stationary desk
+    # cameras across 10+ rounds NEVER crowd out moved phone viewpoints (scale-adaptive so indoor
+    # 1m baselines stay distinct even when merged into a 10m+ outdoor yard!).
+    all_c = np.array([centers[vi] for vi in obs_views], dtype=np.float64)
+    cam_span = float(np.linalg.norm(all_c.max(axis=0) - all_c.min(axis=0))) if len(all_c) >= 2 else 1.0
+    dedup_dist = min(0.20, max(0.03, 0.04 * cam_span))
     seed_views: list[int] = []
     for vi in obs_views:
-        if all(float(np.linalg.norm(centers[vi] - centers[sv])) >= 0.20 for sv in seed_views):
+        if all(float(np.linalg.norm(centers[vi] - centers[sv])) >= dedup_dist for sv in seed_views):
             seed_views.append(vi)
         if len(seed_views) >= 12:
             break
     if len(seed_views) < 2:
         seed_views = obs_views[:12]
+    eff_min_base = min(min_baseline, max(0.03, 0.04 * cam_span))
     for a_idx in range(len(seed_views)):
         va = seed_views[a_idx]
         cands_a = views[va].detections[gid][:3]
@@ -194,7 +213,7 @@ def _enumerate_led_hypotheses(
             vb = seed_views[b_idx]
             # Reject zero/tiny-baseline pairs (e.g. same stationary camera across Round 1 & Round 2!)
             pair_base = float(np.linalg.norm(centers[va] - centers[vb]))
-            if pair_base < min_baseline:
+            if pair_base < eff_min_base:
                 continue
             cands_b = views[vb].detections[gid][:3]
             for ca_i, ca in enumerate(cands_a):
@@ -503,10 +522,13 @@ def _run_sparse_bundle_adjustment(
     points_3d: dict[int, np.ndarray],
     obs_by_gid: dict[int, dict[int, int]],
     max_nfev: int = 50,
+    loss: str = "cauchy",
 ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
     """Global Robust Sparse Bundle Adjustment using SciPy TRF with explicit Jacobian sparsity.
 
-    Also jointly refines focal length + radial distortion (fx, k1) for estimated_fov cameras!
+    Jointly refines camera poses, 3D LED points, (fx, k1) for estimated_fov cameras, and
+    enforces a hardware IMU gravity prior across all Android cameras carrying gravity_cam so
+    narrow-angle room bridges can never twist or tilt a secondary fixture out of plumb!
     """
     if len(registered_views) < 2 or len(points_3d) < 4:
         return poses, points_3d, Ks, dists
@@ -561,7 +583,29 @@ def _run_sparse_bundle_adjustment(
         base = pt_offset + j * 3
         x0[base : base + 3] = points_3d[gid].ravel()
 
-    n_res = n_obs * 2 + 1
+    # Collect hardware IMU gravity vectors (unit down in OpenCV camera frame) for gravity prior
+    grav_unit_by_ci: dict[int, np.ndarray] = {}
+    for ci, vi in enumerate(cam_order):
+        gv = views[vi].gravity_cam
+        if gv and len(gv) == 3:
+            g_arr = np.asarray(gv, dtype=np.float64)
+            gn = float(np.linalg.norm(g_arr))
+            if gn > 0.1:
+                grav_unit_by_ci[ci] = g_arr / gn
+
+    grav_priors: list[tuple[int, np.ndarray]] = []
+    g_world_ref: np.ndarray | None = None
+    if len(grav_unit_by_ci) >= 2:
+        ref_ci = min(grav_unit_by_ci.keys())
+        R_ref, _ = cv2.Rodrigues(poses[cam_order[ref_ci]][0])
+        g_world_ref = (R_ref.T @ grav_unit_by_ci[ref_ci]).ravel()
+        g_world_ref = g_world_ref / max(float(np.linalg.norm(g_world_ref)), 1e-6)
+        for ci, g_u in grav_unit_by_ci.items():
+            if ci > 0 and ci != ref_ci:
+                grav_priors.append((ci, g_u))
+
+    grav_res_offset = n_obs * 2 + 1
+    n_res = grav_res_offset + len(grav_priors) * 3
     sparsity = lil_matrix((n_res, len(x0)), dtype=int)
     for k in range(n_obs):
         ci = obs_cam[k]
@@ -575,6 +619,9 @@ def _run_sparse_bundle_adjustment(
         p_base = pt_offset + pi * 3
         sparsity[2 * k : 2 * k + 2, p_base : p_base + 3] = 1
     sparsity[2 * n_obs, 3:6] = 1
+    for gk, (ci, _) in enumerate(grav_priors):
+        c_base = (ci - 1) * 6
+        sparsity[grav_res_offset + gk * 3 : grav_res_offset + (gk + 1) * 3, c_base : c_base + 3] = 1
 
     obs_cam_arr = np.asarray(obs_cam, dtype=np.int32)
     obs_pt_arr = np.asarray(obs_pt, dtype=np.int32)
@@ -617,6 +664,13 @@ def _run_sparse_bundle_adjustment(
 
         t1 = params[3:6]
         res[2 * n_obs] = 10.0 * (float(np.linalg.norm(t1)) - cam1_t_norm)
+        if g_world_ref is not None:
+            for gk, (ci, g_u) in enumerate(grav_priors):
+                b = (ci - 1) * 6
+                R_ci, _ = cv2.Rodrigues(params[b : b + 3])
+                g_est = (R_ci.T @ g_u).ravel()
+                # Soft hardware gravity constraint (~0.5 px per degree of tilt error)
+                res[grav_res_offset + gk * 3 : grav_res_offset + (gk + 1) * 3] = 28.0 * (g_est - g_world_ref)
         return res
 
     result = least_squares(
@@ -624,7 +678,7 @@ def _run_sparse_bundle_adjustment(
         x0,
         jac_sparsity=sparsity,
         method="trf",
-        loss="cauchy",
+        loss=loss,
         f_scale=2.0,
         x_scale="jac",
         max_nfev=max_nfev,
@@ -658,21 +712,62 @@ def solve_multi_round_3d(
     max_interp_gap: int = 8,
     scale_meters_per_unit: float = 1.0,
     rotation_euler_deg: list[float] | None = None,
+    bridge_controller_ids: set[str] | None = None,
 ) -> Map3DResult:
-    """Solve unified 3D LED coordinates + camera poses across all enabled scan rounds."""
+    """Solve unified 3D LED coordinates + camera poses across all enabled scan rounds.
+
+    Controllers listed in `bridge_controller_ids` act as temporary movable tie-point bridges:
+    their LEDs are automatically namespaced per scan round (so moving the bridge prop to a
+    completely different location between rounds never creates false cross-round matches),
+    participate fully in pose estimation and Bundle Adjustment within each round, and are
+    excluded from the fused `Map3DResult.leds`, coverage stats, and 3D FX.
+    """
     t0 = time.monotonic()
     rot_deg = rotation_euler_deg or [0.0, 0.0, 0.0]
-    views: list[ViewObservations] = []
-    for rnd in rounds:
-        if rnd.enabled:
-            views.extend(rnd.views)
-
+    bridge_cids = set(bridge_controller_ids or ())
     desc_by_gid = {d.global_id: d for d in led_table}
+    real_led_table = [d for d in led_table if d.controller_id not in bridge_cids]
+    bridge_gids = {d.global_id for d in led_table if d.controller_id in bridge_cids}
+
+    views: list[ViewObservations] = []
+    virtual_bridge_gids: set[int] = set()
+    virtual_descs: dict[int, LEDDescriptor] = {}
+    virtual_base = max((d.global_id for d in led_table), default=0) + 1000
+
+    for round_idx, rnd in enumerate(rounds, start=1):
+        if not rnd.enabled:
+            continue
+        if not bridge_gids:
+            views.extend(rnd.views)
+            continue
+        for v in rnd.views:
+            remapped: dict[int, list[Candidate2D]] = {}
+            for gid, cands in v.detections.items():
+                if gid in bridge_gids:
+                    d = desc_by_gid[gid]
+                    # Automatically scope every temporary bridge controller per scan round so
+                    # physically moving the bridge box between rounds is always safe.
+                    v_gid = virtual_base + round_idx * 1_000_000 + gid
+                    remapped[v_gid] = cands
+                    virtual_bridge_gids.add(v_gid)
+                    if v_gid not in virtual_descs:
+                        virtual_descs[v_gid] = LEDDescriptor(
+                            global_id=v_gid,
+                            controller_id=f"{d.controller_id}::bridge@{rnd.round_id}",
+                            controller_name=d.controller_name,
+                            led_index=d.led_index,
+                        )
+                else:
+                    remapped[gid] = cands
+            views.append(v.model_copy(update={"detections": remapped}))
+
+    solver_led_table = list(real_led_table) + list(virtual_descs.values()) if bridge_gids else led_table
+
     if len(views) < 2:
         # Report single-view coverage cleanly without crashing
         seen_once: set[int] = set()
         if len(views) == 1:
-            seen_once = set(views[0].detections.keys())
+            seen_once = {g for g in views[0].detections.keys() if g not in virtual_bridge_gids}
         leds = [
             MappedLED3D(
                 global_id=d.global_id,
@@ -686,35 +781,35 @@ def solve_multi_round_3d(
                 views_count=1 if d.global_id in seen_once else 0,
                 confidence=0.0,
             )
-            for d in led_table
+            for d in real_led_table
         ]
         return Map3DResult(
             leds=leds,
-            total_leds=len(led_table),
+            total_leds=len(real_led_table),
             single_view_count=len(seen_once),
-            unmapped_count=len(led_table) - len(seen_once),
+            unmapped_count=len(real_led_table) - len(seen_once),
             solve_time_sec=round(time.monotonic() - t0, 3),
         )
 
-    # Partition into connected co-visibility components (auto-handles disjoint forest zones!)
-    components = _find_connected_components(views, min_shared=8)
+    # Partition into strong co-visibility room clusters first (Jaccard >= 0.18 prevents a single
+    # narrow doorway/window shot from gluing an indoor room onto a 10x larger outdoor yard before
+    # each room solves cleanly at close-up precision; Stage 4.5 Sim(3) merges rooms safely afterward!).
+    components = _find_connected_components(views, min_shared=10, min_jaccard=0.18)
     if all(len(c) == 1 for c in components):
-        components = _find_connected_components(views, min_shared=5)
+        components = _find_connected_components(views, min_shared=8, min_jaccard=0.0)
+    if all(len(c) == 1 for c in components):
+        components = _find_connected_components(views, min_shared=5, min_jaccard=0.0)
 
     all_solved_points: dict[int, tuple[np.ndarray, int, float, int, float]] = {}
     # gid -> (xyz, views_count, reproj_err, component_id, confidence)
     all_solved_cameras: list[SolvedCameraPose] = []
     comp_summaries: list[ComponentSummary] = []
+    solved_comps: list[dict[str, Any]] = []
 
-    for comp_id, comp_views in enumerate(components):
+    pending_components: list[list[ViewObservations]] = list(components)
+    while pending_components:
+        comp_views = pending_components.pop(0)
         if len(comp_views) < 2:
-            comp_summaries.append(
-                ComponentSummary(
-                    component_id=comp_id,
-                    view_ids=[v.view_id for v in comp_views],
-                    led_count=0,
-                )
-            )
             continue
 
         Ks = {i: _K_from_intrinsics(v.intrinsics) for i, v in enumerate(comp_views)}
@@ -777,12 +872,18 @@ def solve_multi_round_3d(
             registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=30
         )
 
-        # 2. Incremental Spanning-Tree Registration for all remaining views in this component
+        # 2. Incremental Spanning-Tree Registration for all remaining views in this component.
+        #    Defer failed PnP views instead of discarding them immediately so newly triangulated
+        #    bridge LEDs from other views can unlock them; any views still unregistered at the end
+        #    get queued as their own component(s) so new rooms never silently vanish!
         unregistered = [i for i in range(len(comp_views)) if i not in poses]
+        failed_pnp: set[int] = set()
         while unregistered:
             best_v = None
             best_matches: list[int] = []
             for v in unregistered:
+                if v in failed_pnp:
+                    continue
                 matches = [g for g in comp_views[v].detections.keys() if g in pts_3d]
                 if len(matches) > len(best_matches):
                     best_matches = matches
@@ -804,10 +905,10 @@ def solve_multi_round_3d(
                 dists[best_v],
                 iterationsCount=400,
                 reprojectionError=pnp_thresh,
-                flags=cv2.SOLVEPNP_EPNP,
+                flags=cv2.SOLVEPNP_SQPNP,
             )
-            unregistered.remove(best_v)
             if not ok or inliers is None or len(inliers) < 4:
+                failed_pnp.add(best_v)
                 continue
             inlier_idx = inliers.ravel()
             ok2, rv2, tv2 = cv2.solvePnP(
@@ -820,7 +921,35 @@ def solve_multi_round_3d(
                 useExtrinsicGuess=True,
                 flags=cv2.SOLVEPNP_ITERATIVE,
             )
-            poses[best_v] = (rv2.ravel() if ok2 else rv.ravel(), tv2.ravel() if ok2 else tv.ravel())
+            rv_final = rv2.ravel() if ok2 else rv.ravel()
+            tv_final = tv2.ravel() if ok2 else tv.ravel()
+
+            # Hardware gravity sanity gate: reject grossly flipped planar-corner PnP poses (>25 deg off gravity)
+            gv_cand = comp_views[best_v].gravity_cam
+            if gv_cand and len(gv_cand) == 3:
+                g_c_arr = np.asarray(gv_cand, dtype=np.float64)
+                gn_c = float(np.linalg.norm(g_c_arr))
+                if gn_c > 0.1:
+                    ref_gw = None
+                    for rv_i in registered:
+                        gv_r = comp_views[rv_i].gravity_cam
+                        if gv_r and len(gv_r) == 3:
+                            gr_arr = np.asarray(gv_r, dtype=np.float64)
+                            gn_r = float(np.linalg.norm(gr_arr))
+                            if gn_r > 0.1:
+                                R_ref_p, _ = cv2.Rodrigues(poses[rv_i][0])
+                                ref_gw = (R_ref_p.T @ (gr_arr / gn_r)).ravel()
+                                break
+                    if ref_gw is not None:
+                        R_cand_p, _ = cv2.Rodrigues(rv_final)
+                        cand_gw = (R_cand_p.T @ (g_c_arr / gn_c)).ravel()
+                        tilt_deg = float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, ref_gw), -1.0, 1.0))))
+                        if tilt_deg > 25.0:
+                            failed_pnp.add(best_v)
+                            continue
+
+            unregistered.remove(best_v)
+            poses[best_v] = (rv_final, tv_final)
             registered.append(best_v)
 
             # Only run intermediate BA when adding an uncalibrated webcam (to solve its fx, k1)
@@ -833,6 +962,7 @@ def solve_multi_round_3d(
                 )
 
             # Triangulate newly co-visible LEDs with the expanded camera set
+            added_new_pts = 0
             all_seen = set().union(*(set(comp_views[v].detections.keys()) for v in registered))
             for gid in all_seen:
                 if gid in pts_3d:
@@ -843,6 +973,23 @@ def solve_multi_round_3d(
                 if hyps:
                     pts_3d[gid] = hyps[0][0]
                     obs_by_gid[gid] = hyps[0][1]
+                    added_new_pts += 1
+            if added_new_pts >= 12:
+                # Lock newly bridged room points & bridge camera pose with IMU-constrained BA before chaining further views!
+                poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
+                    registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=40, loss="soft_l1"
+                )
+            if added_new_pts > 0:
+                failed_pnp.clear()
+
+        # Re-queue any unregistered views (e.g., a second room loosely linked only by a few noisy LEDs)
+        # so they solve cleanly as their own 3D zone instead of being silently dropped.
+        leftover_views = [comp_views[i] for i in range(len(comp_views)) if i not in poses]
+        if len(leftover_views) >= 2 and len(registered) > 0:
+            sub_comps = _find_connected_components(leftover_views, min_shared=6)
+            for sc in sub_comps:
+                if len(sc) >= 2:
+                    pending_components.append(sc)
 
         # 3. Multi-Hypothesis Enumeration + Strip Viterbi DP Reflection Rejection!
         #    Use a generous pre-distortion-BA threshold (24px) so wide-angle edge LEDs (like upper stairs)
@@ -856,14 +1003,15 @@ def solve_multi_round_3d(
             if hyps:
                 hyps_by_gid[gid] = hyps
 
-        viterbi_sel = _viterbi_select_strip_hypotheses(led_table, hyps_by_gid)
+        viterbi_sel = _viterbi_select_strip_hypotheses(solver_led_table, hyps_by_gid)
         if viterbi_sel:
             pts_3d = {g: val[0] for g, val in viterbi_sel.items()}
             obs_by_gid = {g: val[1] for g, val in viterbi_sel.items()}
 
-        # 4. Global Robust Sparse Bundle Adjustment (refines all poses + (fx, k1) + 3D points)
+        # 4. Global Robust Sparse Bundle Adjustment (soft_l1 pulls bridged rooms out of local twists,
+        #    then cauchy polishes fine sub-pixel reprojection!)
         poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=60
+            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=60, loss="soft_l1"
         )
 
         # 4a. Post-calibration re-triangulation pass: now that lens distortion k1 & fx are solved,
@@ -875,7 +1023,7 @@ def solve_multi_round_3d(
             )
             if hyps:
                 hyps_post[gid] = hyps
-        viterbi_post = _viterbi_select_strip_hypotheses(led_table, hyps_post)
+        viterbi_post = _viterbi_select_strip_hypotheses(solver_led_table, hyps_post)
         if len(viterbi_post) >= max(4, int(0.8 * len(pts_3d))):
             pts_3d = {g: val[0] for g, val in viterbi_post.items()}
             obs_by_gid = {g: val[1] for g, val in viterbi_post.items()}
@@ -902,14 +1050,10 @@ def solve_multi_round_3d(
                 scored.append((float(np.hypot(proj[0] - cand.u, proj[1] - cand.v)), v, ci))
             good = [(e, v, ci) for e, v, ci in scored if e <= 6.0]
             if len(good) >= 2 and len(good) < len(scored):
-                # Ensure remaining clean views still span a real physical baseline!
+                # Ensure remaining clean views still span real stereo parallax (scale-invariant!)
                 g_views = [v for _, v, _ in good]
-                max_b = max(
-                    float(np.linalg.norm(cam_centers[va] - cam_centers[vb]))
-                    for i, va in enumerate(g_views)
-                    for vb in g_views[i + 1 :]
-                )
-                if max_b >= 0.25:
+                ang_g = _triangulation_angle_deg(X, [cam_centers[v] for v in g_views])
+                if ang_g >= 5.0:
                     obs_by_gid[gid] = {v: ci for _, v, ci in good}
                     pruned_any = True
         if pruned_any:
@@ -919,7 +1063,7 @@ def solve_multi_round_3d(
 
         # 4c. Strip-jump spike filter: drop isolated single-LED outliers jumping >5x typical step from BOTH neighbors
         by_ctrl_chk: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in led_table:
+        for d in solver_led_table:
             by_ctrl_chk[d.controller_id].append(d)
         for descs in by_ctrl_chk.values():
             descs.sort(key=lambda d: d.led_index)
@@ -945,7 +1089,226 @@ def solve_multi_round_3d(
                 pts_3d.pop(gid_drop, None)
                 obs_by_gid.pop(gid_drop, None)
 
-        # Compute final per-LED and per-camera reprojection errors
+        if pts_3d and len(registered) >= 2:
+            solved_comps.append(
+                {
+                    "views": comp_views,
+                    "registered": list(registered),
+                    "poses": poses,
+                    "Ks": Ks,
+                    "dists": dists,
+                    "pts_3d": pts_3d,
+                    "obs_by_gid": obs_by_gid,
+                }
+            )
+
+    # 4.5 Hierarchical 7-DOF Sim(3) Multi-Room Merger:
+    #     When two rooms solved cleanly in separate components (e.g., wide-room Stairs vs close-up
+    #     diffused Tuirya spiral), cameras registered in Room A that also observe >=6 3D LEDs of
+    #     Room B localize precisely in BOTH frames. Two+ bridge cameras uniquely determine exact
+    #     scale + rotation + translation Sim(3) mapping Room B -> Room A without leverage distortion,
+    #     followed by one global IMU-constrained Sparse BA polish!
+    solved_comps.sort(key=lambda sc: len(sc["pts_3d"]), reverse=True)
+    merged_any = True
+    while merged_any and len(solved_comps) >= 2:
+        merged_any = False
+        for ia in range(len(solved_comps)):
+            ca = solved_comps[ia]
+            for ib in range(ia + 1, len(solved_comps)):
+                cb = solved_comps[ib]
+                # Find cameras registered in A that see >=6 LEDs of B (or vice versa)
+                bridge_pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, str, list[int]]] = []
+                # Each entry: (R_A, C_A, R_B, C_B, view_idx_in_owner, owner 'A'|'B', inlier_gids)
+
+                def _try_pnp_into(
+                    vo: ViewObservations,
+                    K: np.ndarray,
+                    dist: np.ndarray,
+                    target_pts: dict[int, np.ndarray],
+                    target_views: list[ViewObservations],
+                    target_reg: list[int],
+                    target_poses: dict[int, tuple[np.ndarray, np.ndarray]],
+                ) -> tuple[np.ndarray, np.ndarray, list[int]] | None:
+                    matches = [g for g in vo.detections if g in target_pts]
+                    if len(matches) < 6:
+                        return None
+                    obj_p = np.array([target_pts[g] for g in matches], dtype=np.float64)
+                    img_p = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
+                    thresh = 20.0 if vo.intrinsics.source == "estimated_fov" else 10.0
+                    ok, rv, tv, inl = cv2.solvePnPRansac(
+                        obj_p, img_p, K, dist, iterationsCount=400, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
+                    )
+                    if not ok or inl is None or len(inl) < 8:
+                        return None
+                    inl_idx = inl.ravel()
+                    ok2, rv2, tv2 = cv2.solvePnP(
+                        obj_p[inl_idx], img_p[inl_idx], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+                    )
+                    rv_f = rv2.ravel() if ok2 else rv.ravel()
+                    tv_f = tv2.ravel() if ok2 else tv.ravel()
+                    # Reject sloppy doorway PnP poses before they can distort a Sim(3) merge
+                    proj_chk, _ = cv2.projectPoints(obj_p[inl_idx], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+                    pnp_errs = np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inl_idx], axis=1)
+                    if float(np.median(pnp_errs)) > 5.0:
+                        return None
+                    R_f, _ = cv2.Rodrigues(rv_f)
+                    # IMU gravity sanity check against target component's gravity
+                    if vo.gravity_cam and len(vo.gravity_cam) == 3:
+                        gc = np.asarray(vo.gravity_cam, dtype=np.float64)
+                        gcn = float(np.linalg.norm(gc))
+                        if gcn > 0.1:
+                            for rvi in target_reg:
+                                gvr = target_views[rvi].gravity_cam
+                                if gvr and len(gvr) == 3:
+                                    gr = np.asarray(gvr, dtype=np.float64)
+                                    grn = float(np.linalg.norm(gr))
+                                    if grn > 0.1:
+                                        Rr, _ = cv2.Rodrigues(target_poses[rvi][0])
+                                        ref_gw = (Rr.T @ (gr / grn)).ravel()
+                                        cand_gw = (R_f.T @ (gc / gcn)).ravel()
+                                        if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, ref_gw), -1.0, 1.0)))) > 25.0:
+                                            return None
+                                        break
+                    return R_f, _cam_center(R_f, tv_f), [matches[i] for i in inl_idx]
+
+                for va in ca["registered"]:
+                    vo = ca["views"][va]
+                    res_b = _try_pnp_into(vo, ca["Ks"][va], ca["dists"][va], cb["pts_3d"], cb["views"], cb["registered"], cb["poses"])
+                    if res_b is not None:
+                        Ra, _ = cv2.Rodrigues(ca["poses"][va][0])
+                        Ca = _cam_center(Ra, ca["poses"][va][1])
+                        bridge_pairs.append((Ra, Ca, res_b[0], res_b[1], va, "A", res_b[2]))
+
+                for vb in cb["registered"]:
+                    vo = cb["views"][vb]
+                    res_a = _try_pnp_into(vo, cb["Ks"][vb], cb["dists"][vb], ca["pts_3d"], ca["views"], ca["registered"], ca["poses"])
+                    if res_a is not None:
+                        Rb, _ = cv2.Rodrigues(cb["poses"][vb][0])
+                        Cb = _cam_center(Rb, cb["poses"][vb][1])
+                        bridge_pairs.append((res_a[0], res_a[1], Rb, Cb, vb, "B", res_a[2]))
+
+                if len(bridge_pairs) < 2:
+                    continue
+
+                scales: list[float] = []
+                for p1 in range(len(bridge_pairs)):
+                    for p2 in range(p1 + 1, len(bridge_pairs)):
+                        d_a = float(np.linalg.norm(bridge_pairs[p1][1] - bridge_pairs[p2][1]))
+                        d_b = float(np.linalg.norm(bridge_pairs[p1][3] - bridge_pairs[p2][3]))
+                        if d_a > 0.15 and d_b > 0.15:
+                            scales.append(d_a / d_b)
+                if not scales:
+                    continue
+                # Reject inconsistent scale estimates across bridge camera pairs (>1.4x disagreement)
+                if len(scales) >= 2 and (max(scales) / max(min(scales), 1e-6)) > 1.4:
+                    continue
+
+                s_sim = float(np.median(scales))
+                if not (0.05 < s_sim < 20.0):
+                    continue
+                M_rot = sum(bp[0].T @ bp[2] for bp in bridge_pairs)
+                U_s, _, Vt_s = np.linalg.svd(M_rot)
+                R_sim = U_s @ Vt_s
+                if np.linalg.det(R_sim) < 0:
+                    U_s[:, -1] *= -1
+                    R_sim = U_s @ Vt_s
+                t_sim = np.mean([bp[1] - s_sim * (R_sim @ bp[3]) for bp in bridge_pairs], axis=0)
+
+                # Snapshot component A before trial merge so a bad doorway bridge can NEVER corrupt it!
+                def _comp_median_err(sc_dict: dict[str, Any]) -> tuple[float, int]:
+                    errs_l = []
+                    good_n = 0
+                    for g_k, X_k in sc_dict["pts_3d"].items():
+                        pe = []
+                        for vi_k, ci_k in sc_dict["obs_by_gid"].get(g_k, {}).items():
+                            c_k = sc_dict["views"][vi_k].detections[g_k][ci_k]
+                            pr_k = _project_point(X_k, sc_dict["poses"][vi_k][0], sc_dict["poses"][vi_k][1], sc_dict["Ks"][vi_k], sc_dict["dists"][vi_k])
+                            pe.append(float(np.hypot(pr_k[0] - c_k.u, pr_k[1] - c_k.v)))
+                        if pe:
+                            me_k = float(np.mean(pe))
+                            errs_l.append(me_k)
+                            if me_k <= 10.0:
+                                good_n += 1
+                    return (float(np.median(errs_l)) if errs_l else 0.0), good_n
+
+                err_a_pre, good_a_pre = _comp_median_err(ca)
+                err_b_pre, good_b_pre = _comp_median_err(cb)
+
+                # Build trial merged component without mutating ca in-place until quality passes
+                trial_views = list(ca["views"]) + list(cb["views"])
+                trial_reg = list(ca["registered"])
+                trial_poses = {k: (v[0].copy(), v[1].copy()) for k, v in ca["poses"].items()}
+                trial_Ks = {k: v.copy() for k, v in ca["Ks"].items()}
+                trial_dists = {k: v.copy() for k, v in ca["dists"].items()}
+                trial_pts = {k: v.copy() for k, v in ca["pts_3d"].items()}
+                trial_obs = {k: dict(v) for k, v in ca["obs_by_gid"].items()}
+
+                v_offset = len(ca["views"])
+                for vb in cb["registered"]:
+                    new_v = v_offset + vb
+                    Rb, _ = cv2.Rodrigues(cb["poses"][vb][0])
+                    Cb = _cam_center(Rb, cb["poses"][vb][1])
+                    R_new = Rb @ R_sim.T
+                    C_new = s_sim * (R_sim @ Cb) + t_sim
+                    t_new = -(R_new @ C_new).ravel()
+                    rv_new, _ = cv2.Rodrigues(R_new)
+                    trial_poses[new_v] = (rv_new.ravel(), t_new)
+                    trial_Ks[new_v] = cb["Ks"][vb].copy()
+                    trial_dists[new_v] = cb["dists"][vb].copy()
+                    trial_reg.append(new_v)
+
+                for gid, Xb in cb["pts_3d"].items():
+                    Xa = s_sim * (R_sim @ Xb) + t_sim
+                    b_obs = {v_offset + vb: ci for vb, ci in cb["obs_by_gid"].get(gid, {}).items()}
+                    if gid not in trial_pts:
+                        trial_pts[gid] = Xa
+                        trial_obs[gid] = b_obs
+                    else:
+                        trial_obs[gid].update(b_obs)
+
+                for _, _, _, _, v_idx, owner, inl_gids in bridge_pairs:
+                    target_v = v_idx if owner == "A" else (v_offset + v_idx)
+                    for g in inl_gids:
+                        if g in trial_pts and g in trial_views[target_v].detections:
+                            trial_obs.setdefault(g, {})[target_v] = 0
+
+                trial_poses, trial_pts, trial_Ks, trial_dists = _run_sparse_bundle_adjustment(
+                    trial_reg, trial_views, trial_poses, trial_Ks, trial_dists, trial_pts, trial_obs,
+                    max_nfev=45, loss="cauchy",
+                )
+
+                trial_comp = {
+                    "views": trial_views,
+                    "registered": trial_reg,
+                    "poses": trial_poses,
+                    "Ks": trial_Ks,
+                    "dists": trial_dists,
+                    "pts_3d": trial_pts,
+                    "obs_by_gid": trial_obs,
+                }
+                err_post, good_post = _comp_median_err(trial_comp)
+                expected_good = max(1, good_a_pre + good_b_pre - len(set(ca["pts_3d"]) & set(cb["pts_3d"])))
+                if err_post > max(3.5, 2.2 * max(err_a_pre, err_b_pre, 0.5)) or good_post < int(0.85 * expected_good):
+                    # Roll back bad doorway merge — preserve both rooms at full sub-pixel accuracy!
+                    continue
+
+                solved_comps[ia] = trial_comp
+                solved_comps.pop(ib)
+                merged_any = True
+                break
+            if merged_any:
+                break
+
+    # Emit final solved points, cameras, and summaries from merged components
+    for comp_id, sc in enumerate(solved_comps):
+        comp_views = sc["views"]
+        registered = sc["registered"]
+        poses = sc["poses"]
+        Ks = sc["Ks"]
+        dists = sc["dists"]
+        pts_3d = sc["pts_3d"]
+        obs_by_gid = sc["obs_by_gid"]
+
         comp_errs: list[float] = []
         cam_errs: dict[int, list[float]] = {v: [] for v in registered}
         for gid, X in pts_3d.items():
@@ -957,19 +1320,17 @@ def solve_multi_round_3d(
                 errs.append(e)
                 cam_errs[v].append(e)
             mean_e = float(np.mean(errs)) if errs else 0.0
-            # Filter extreme post-BA outliers
             if mean_e > 15.0:
                 continue
             comp_errs.append(mean_e)
             conf = float(np.clip(1.0 - mean_e / 12.0, 0.1, 1.0)) * min(1.0, len(obs_by_gid[gid]) / 3.0)
-            all_solved_points[gid] = (X, len(obs_by_gid[gid]), mean_e, comp_id, conf)
+            if gid not in all_solved_points or conf > all_solved_points[gid][4]:
+                all_solved_points[gid] = (X, len(obs_by_gid[gid]), mean_e, comp_id, conf)
 
-        # Record solved camera poses
         for v in registered:
             rv, tv = poses[v]
             R, _ = cv2.Rodrigues(rv)
             pos = _cam_center(R, tv)
-            # In OpenCV camera coords, +Z is forward, -Y is up
             look = (R.T @ np.array([0.0, 0.0, 1.0])).ravel()
             up = (R.T @ np.array([0.0, -1.0, 0.0])).ravel()
             cv_obj = comp_views[v]
@@ -994,55 +1355,90 @@ def solve_multi_round_3d(
             ComponentSummary(
                 component_id=comp_id,
                 view_ids=[comp_views[v].view_id for v in registered],
-                led_count=sum(1 for val in all_solved_points.values() if val[3] == comp_id),
+                led_count=sum(1 for g, val in all_solved_points.items() if val[3] == comp_id and g not in virtual_bridge_gids),
                 median_reproj_px=float(np.median(comp_errs)) if comp_errs else 0.0,
             )
         )
 
-    # 5. Center primary component, auto-level to true gravity (if Android IMU gravity vectors exist),
-    #    and apply user alignment (scale & rotation)
+    # 5. Center & gravity-level EVERY solved component independently, and space unbridged
+    #    secondary rooms neatly side-by-side along +X (floor-aligned) so multiple rooms never
+    #    stack on top of each other before a bridge round merges them into component 0.
     if all_solved_points:
-        primary_pts = np.array([v[0] for v in all_solved_points.values() if v[3] == 0], dtype=np.float64)
-        if len(primary_pts) == 0:
-            primary_pts = np.array([v[0] for v in all_solved_points.values()], dtype=np.float64)
-        centroid = np.mean(primary_pts, axis=0)
-
-        # Compute consensus hardware gravity direction from any registered Android cameras!
         view_by_id = {v.view_id: v for v in views}
-        grav_world_vecs: list[np.ndarray] = []
-        for cam in all_solved_cameras:
-            if cam.component_id != 0:
-                continue
-            vo = view_by_id.get(cam.view_id)
-            if vo and vo.gravity_cam and len(vo.gravity_cam) == 3:
-                R_c, _ = cv2.Rodrigues(np.array(cam.rvec, dtype=np.float64))
-                g_c = np.array(vo.gravity_cam, dtype=np.float64)
-                gn = float(np.linalg.norm(g_c))
-                if gn > 0.1:
-                    grav_world_vecs.append((R_c.T @ (g_c / gn)).ravel())
-
         flip_y = np.diag([1.0, -1.0, -1.0])
-        if grav_world_vecs:
-            # Mean downward gravity in OpenCV world -> transform by flip_y -> align with Three.js -Y ([0, -1, 0])
-            g_mean = np.mean(grav_world_vecs, axis=0)
-            g_three = flip_y @ g_mean
-            R_level = _rotation_align_vectors(g_three, np.array([0.0, -1.0, 0.0], dtype=np.float64))
-        else:
-            R_level = np.eye(3, dtype=np.float64)
+        R_user_rot = _euler_xyz_matrix(rot_deg)
 
-        R_user = _euler_xyz_matrix(rot_deg) @ R_level @ flip_y
+        gids_by_comp: dict[int, list[int]] = defaultdict(list)
+        for gid, val in all_solved_points.items():
+            gids_by_comp[val[3]].append(gid)
 
-        def _xform_pt(p: np.ndarray) -> np.ndarray:
-            return (R_user @ (p - centroid)) * scale_meters_per_unit
+        solved_cids = sorted(gids_by_comp.keys())
+        primary_cid = solved_cids[0]
+        comp_xforms: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        cursor_x = 0.0
+        floor_y = 0.0
+
+        for cid in solved_cids:
+            real_gids_c = [g for g in gids_by_comp[cid] if g not in virtual_bridge_gids]
+            anchor_gids_c = real_gids_c if real_gids_c else gids_by_comp[cid]
+            pts_c = np.array([all_solved_points[g][0] for g in anchor_gids_c], dtype=np.float64)
+            centroid_c = np.mean(pts_c, axis=0)
+
+            grav_vecs: list[np.ndarray] = []
+            for cam in all_solved_cameras:
+                if cam.component_id != cid:
+                    continue
+                vo = view_by_id.get(cam.view_id)
+                if vo and vo.gravity_cam and len(vo.gravity_cam) == 3:
+                    R_cam, _ = cv2.Rodrigues(np.array(cam.rvec, dtype=np.float64))
+                    g_c = np.array(vo.gravity_cam, dtype=np.float64)
+                    gn = float(np.linalg.norm(g_c))
+                    if gn > 0.1:
+                        grav_vecs.append((R_cam.T @ (g_c / gn)).ravel())
+
+            if grav_vecs:
+                g_mean = np.mean(grav_vecs, axis=0)
+                g_three = flip_y @ g_mean
+                R_level_c = _rotation_align_vectors(g_three, np.array([0.0, -1.0, 0.0], dtype=np.float64))
+            else:
+                R_level_c = np.eye(3, dtype=np.float64)
+
+            R_c = (R_user_rot if cid == primary_cid else np.eye(3, dtype=np.float64)) @ R_level_c @ flip_y
+            local_pts = ((pts_c - centroid_c) @ R_c.T) * scale_meters_per_unit
+
+            if cid == primary_cid:
+                offset_c = np.zeros(3, dtype=np.float64)
+                cursor_x = float(np.max(local_pts[:, 0]))
+                floor_y = float(np.min(local_pts[:, 1]))
+            else:
+                gap = 0.8 * scale_meters_per_unit
+                dx = (cursor_x + gap) - float(np.min(local_pts[:, 0]))
+                dy = floor_y - float(np.min(local_pts[:, 1]))
+                offset_c = np.array([dx, dy, 0.0], dtype=np.float64)
+                cursor_x = float(np.max(local_pts[:, 0])) + dx
+
+            comp_xforms[cid] = (R_c, centroid_c, offset_c)
 
         for gid in list(all_solved_points.keys()):
             X, vc, me, cid, conf = all_solved_points[gid]
-            all_solved_points[gid] = (_xform_pt(X), vc, me, cid, conf)
+            R_c, centroid_c, offset_c = comp_xforms[cid]
+            X_out = (R_c @ (X - centroid_c)) * scale_meters_per_unit + offset_c
+            all_solved_points[gid] = (X_out, vc, me, cid, conf)
 
         for cam in all_solved_cameras:
-            cam.position = [float(x) for x in _xform_pt(np.array(cam.position, dtype=np.float64))]
-            cam.look_dir = [float(x) for x in (R_user @ np.array(cam.look_dir, dtype=np.float64))]
-            cam.up_dir = [float(x) for x in (R_user @ np.array(cam.up_dir, dtype=np.float64))]
+            xform = comp_xforms.get(cam.component_id)
+            if xform is None:
+                continue
+            R_c, centroid_c, offset_c = xform
+            pos_out = (R_c @ (np.array(cam.position, dtype=np.float64) - centroid_c)) * scale_meters_per_unit + offset_c
+            cam.position = [float(x) for x in pos_out]
+            cam.look_dir = [float(x) for x in (R_c @ np.array(cam.look_dir, dtype=np.float64))]
+            cam.up_dir = [float(x) for x in (R_c @ np.array(cam.up_dir, dtype=np.float64))]
+
+        # Drop empty 0-LED singleton summaries so dead views don't clutter multi-zone warnings
+        non_empty_summaries = [cs for cs in comp_summaries if cs.led_count > 0]
+        if non_empty_summaries:
+            comp_summaries = non_empty_summaries
 
     # 6. Strip interpolation for occluded LEDs (explicitly tagged source="interpolated")
     seen_view_counts: dict[int, int] = defaultdict(int)
@@ -1053,11 +1449,22 @@ def solve_multi_round_3d(
     interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
     if interpolate_occluded and all_solved_points:
         by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in led_table:
+        for d in real_led_table:
             by_ctrl[d.controller_id].append(d)
         for cid, descs in by_ctrl.items():
             descs.sort(key=lambda d: d.led_index)
             measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
+            # Estimate typical per-LED physical step for this strip so stray outlier points
+            # can never draw multi-meter interpolated dotted lines across empty rooms!
+            local_steps = []
+            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
+                g = pb - pa
+                if 1 <= g <= 4:
+                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
+                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
+                    if ca == cb:
+                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
+            med_step = float(np.median(local_steps)) if local_steps else 0.08
             for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
                 gap = pos_b - pos_a
                 if 1 < gap <= max_interp_gap:
@@ -1066,6 +1473,8 @@ def solve_multi_round_3d(
                     if comp_a != comp_b:
                         continue
                     seg_len = float(np.linalg.norm(Xb - Xa))
+                    if local_steps and seg_len > max(med_step * gap * 3.0, 0.35 * scale_meters_per_unit):
+                        continue
                     for k in range(1, gap):
                         t = k / float(gap)
                         dk = descs[pos_a + k]
@@ -1074,15 +1483,16 @@ def solve_multi_round_3d(
                         unc = seg_len * min(t, 1.0 - t) * 0.5
                         interpolated[dk.global_id] = (Xk, comp_a, unc)
 
-    # Assemble final MappedLED3D list
+    # Assemble final MappedLED3D list (strictly excluding temporary bridge_only controllers!)
     mapped_leds: list[MappedLED3D] = []
     measured_count = 0
     interp_count = 0
     single_view_count = 0
     unmapped_count = 0
     all_reproj: list[float] = []
+    bridge_led_count = sum(1 for g in all_solved_points if g in virtual_bridge_gids)
 
-    for d in led_table:
+    for d in real_led_table:
         gid = d.global_id
         if gid in all_solved_points:
             X, vc, me, comp_id, conf = all_solved_points[gid]
@@ -1150,11 +1560,12 @@ def solve_multi_round_3d(
         leds=mapped_leds,
         cameras=all_solved_cameras,
         components=comp_summaries,
-        total_leds=len(led_table),
+        total_leds=len(real_led_table),
         measured_count=measured_count,
         interpolated_count=interp_count,
         single_view_count=single_view_count,
         unmapped_count=unmapped_count,
+        bridge_led_count=bridge_led_count,
         median_reproj_px=round(float(np.median(all_reproj)), 3) if all_reproj else 0.0,
         solve_time_sec=round(time.monotonic() - t0, 3),
         scale_meters_per_unit=scale_meters_per_unit,

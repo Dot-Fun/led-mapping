@@ -15,6 +15,7 @@ class WLEDController(BaseModel):
     online: bool = True
     selected: bool = True
     mac: str = ""
+    bridge_only: bool = False  # Temporary movable tie-point prop: scoped per-round during solve, excluded from fused map & FX
 
 
 class CameraIntrinsics(BaseModel):
@@ -145,6 +146,7 @@ class Map3DResult(BaseModel):
     interpolated_count: int = 0
     single_view_count: int = 0
     unmapped_count: int = 0
+    bridge_led_count: int = 0
     median_reproj_px: float = 0.0
     solve_time_sec: float = 0.0
     scale_meters_per_unit: float = 1.0

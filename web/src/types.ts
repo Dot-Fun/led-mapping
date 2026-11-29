@@ -7,6 +7,7 @@ export interface WLEDController {
   arch: string
   online: boolean
   selected: boolean
+  bridge_only?: boolean
 }
 
 export interface WLEDDiagnostics {
@@ -103,6 +104,7 @@ export interface Map3DResult {
   interpolated_count: number
   single_view_count: number
   unmapped_count: number
+  bridge_led_count?: number
   median_reproj_px: number
   solve_time_sec: number
   scale_meters_per_unit: number
@@ -120,7 +122,8 @@ export interface ScanRound {
     view_id: string
     camera_id: string
     camera_name: string
-    detections: Record<string, unknown[]>
+    detection_count?: number
+    detections?: Record<string, unknown[]>
   }>
 }
 

@@ -35,7 +35,7 @@ All Android (`android-cam/`) and macOS (`macos-cam/`) camera nodes expose the sa
 
 1. **Local macOS bridge (`local`):** On startup, spawns `macos-cam/.build/{release,debug}/macos-cam --port 8781` if nothing is bound on `:8781`, waits up to 2 s, and polls `GET /devices`.
 2. **mDNS (`wifi`):** Browses `_ledcam._tcp.local.` (registered by Android `DiscoveryBeacon` via `NsdManager`).
-3. **UDP `:8089` broadcast beacons (`wifi`):** Listens on `0.0.0.0:8089` (`SO_REUSEADDR` + `SO_REUSEPORT`) for broadcasts to `255.255.255.255:8089`:
+3. **UDP `:8089` broadcast beacons (`wifi`):** Listens on `0.0.0.0:8089` (`SO_REUSEADDR` + `SO_REUSEPORT`) for broadcasts to `255.255.255.255:8089` (preferring the actual UDP packet source IP `addr[0]` over self-reported `payload["ip"]`, since phones with VPN/cellular can advertise unreachable addresses):
    - `type: "ledcam_beacon"` (Android, every 2.0 s) → `register_http_camera("http://<ip>:<port>", transport="wifi")`.
    - `type: "ledcam_macos_host"` (macOS, every 2.5 s) → `poll_macos_cameras(..., host_label, transport="wifi")`, ignoring local host IPs to prevent duplicating the local bridge, and namespacing IDs as `macos:<host_label>:<unique_id>`.
 4. **USB ADB forwarding (`usb_adb`):** Every 5 s (`_periodic_refresh`), scans authorized `adb devices`, forwards `adb -s <serial> forward tcp:<18088+n> tcp:8788`, and registers `http://127.0.0.1:<local_port>`. If the same camera ID was seen on `wifi` within 8 s, `wifi` wins. `wifi` nodes flip `online=False` after 20 s without refresh.
@@ -99,7 +99,7 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 ## 3. macOS Camera Bridge (`macos-cam/`)
 
 - **Build:** SwiftPM (`swift-tools-version: 5.9`, macOS 13+). Run `cd macos-cam && swift build -c release` → `macos-cam/.build/release/macos-cam`.
-- **Capture pipeline (`Sources/main.swift`):** `AVCaptureSession` + `AVCaptureVideoDataOutput` (`32BGRA`, `alwaysDiscardsLateVideoFrames = true`), GPU `CIContext` → JPEG. Estimates ~68° horizontal FOV intrinsics (`fx = fy = w / (2 * tan(34°))`, `dist = [0,0,0,0,0]`, `source = "estimated_fov"`) until refined by ChArUco or bundle adjustment.
+- **Capture pipeline (`Sources/main.swift`):** `AVCaptureSession` + `AVCaptureVideoDataOutput` (`32BGRA`, `alwaysDiscardsLateVideoFrames = true`), GPU `CIContext` → JPEG encoded **on demand** (immediately when a `/capture` waiter is queued, throttled to ~7 Hz while `/preview` was requested within 2 s, and skipped completely when idle to keep idle CPU near ~1%). Estimates ~68° horizontal FOV intrinsics (`fx = fy = w / (2 * tan(34°))`, `dist = [0,0,0,0,0]`, `source = "estimated_fov"`) until refined by ChArUco or bundle adjustment.
 - **EMEET STUDIO `lockForConfiguration` fallback:** Probes `device.lockForConfiguration()` on init, `/devices`, and `/config`. If another app (e.g., EMEET STUDIO controlling an EMEET PIXY) owns hardware config, `macos-cam` sets `config_locked_by_other_app = true` and `supports_manual_exposure = false`, keeps streaming frames normally, and returns HTTP `200` on `/config` with `{"ok": true, "applied_hardware_config": false, "config_locked_by_other_app": true, ...}`.
 - **LAN discovery beacon:** `MacOSDiscoveryBeacon` broadcasts `type: "ledcam_macos_host"` (`host_name`, `ip`, `port`, `platform: "macos"`, `device_count`) to `255.255.255.255:8089` every 2.5 s (skipping `127.*` and `169.254.*`).
 - **Remote MacBook deployment (`scripts/deploy-macos-cam.sh`):**
@@ -134,7 +134,7 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
   - `length` (`u16` BE): Payload byte count (`<= 1440`).
 - **ESP32 Diagnostics, Tuning & Non-Locking 2D Fallback (`wled/optimize.py`):**
   - `inspect_wled_controller()` reads `/json/info` + `/json/cfg`, computes physical 800 kHz WS2812B bus max FPS (`1_000_000 / (max_pin_leds * 30 + 300)`), and flags `wifi.sleep == true`, `0 < hw.led.fps < min(60, hw_max_fps)`, `if.live.en == false`, or `if.live.no-gc == false`.
-  - `optimize_wled_controller()` safely preserves GPIO pins and Wi-Fi credentials while patching `wifi.sleep = false`, `hw.led.fps = 0`, `if.live.en = true`, and `if.live.no-gc = true`.
+  - `optimize_wled_controller()` safely preserves GPIO pins and Wi-Fi credentials while patching `wifi.sleep = false`, `hw.led.fps = 0` on WLED `0.15.1+` or `120` on `<= 0.15.0` (which enforces `1..120` and clamps `0` back to `42`, with automatic fallback if `0` clamps back), `if.live.en = true`, and `if.live.no-gc = true`, pausing `0.35 s` before re-reading so WLED finishes async `cfg.json` flash serialization.
   - `build_wled_2d_ledmap()` + `upload_wled_2d_ledmap()` projects a controller's upright 3D `(x, y)` layout to a collision-free WLED `/ledmap.json` on LittleFS (`POST /upload`) for native onboard 2D effects when Studio isn't streaming (DDP still takes over automatically whenever Studio plays).
 
 ### Standalone Rust Runtime (`rust-engine/`, binary `ledmap-rt`)

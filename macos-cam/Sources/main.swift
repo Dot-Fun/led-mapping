@@ -19,6 +19,8 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var latestWidth: Int = 0
     private var latestHeight: Int = 0
     private var frameSeq: UInt64 = 0
+    private var lastConsumerNs: UInt64 = 0
+    private var lastEncodeNs: UInt64 = 0
     private var waiters: [(minSeq: UInt64, sem: DispatchSemaphore)] = []
     private(set) var configLockedByOtherApp: Bool = false
     private(set) var lastError: String?
@@ -70,6 +72,24 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let width = CVPixelBufferGetWidth(pb)
         let height = CVPixelBufferGetHeight(pb)
 
+        // On-demand JPEG encoding: skip expensive CIImage -> CGImage -> JPEG when idle!
+        // Always encode immediately if a /capture waiter is waiting or no frame cached yet;
+        // if a /preview consumer was active within 2.0s, throttle preview encodes to ~7 Hz.
+        lock.lock()
+        let hasWaiters = !waiters.isEmpty
+        let hasFrame = latestJPEG != nil
+        let consumerActive = lastConsumerNs > 0 && ts >= lastConsumerNs && (ts - lastConsumerNs) < 2_000_000_000
+        let sinceEncode = ts >= lastEncodeNs ? (ts - lastEncodeNs) : 0
+        latestWidth = width
+        latestHeight = height
+        lock.unlock()
+
+        if !hasWaiters && hasFrame {
+            if !consumerActive || sinceEncode < 140_000_000 {
+                return
+            }
+        }
+
         let ci = CIImage(cvImageBuffer: pb)
         guard let cg = ciContext.createCGImage(ci, from: ci.extent) else { return }
         let rep = NSBitmapImageRep(cgImage: cg)
@@ -83,6 +103,7 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         latestTimestampNs = ts
         latestWidth = width
         latestHeight = height
+        lastEncodeNs = ts
         frameSeq += 1
         let curSeq = frameSeq
         var remaining: [(minSeq: UInt64, sem: DispatchSemaphore)] = []
@@ -98,7 +119,9 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     func grabFreshFrame(timeoutSec: Double = 3.0) -> (Data, UInt64, Int, Int)? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
+        lastConsumerNs = nowNs
         // Wait for at least 1 NEW frame arriving strictly after this call
         let targetSeq = frameSeq + 1
         let sem = DispatchSemaphore(value: 0)
@@ -114,7 +137,9 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     func grabLatestFrame() -> (Data, UInt64, Int, Int)? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
+        lastConsumerNs = nowNs
         defer { lock.unlock() }
         guard let data = latestJPEG else { return nil }
         return (data, latestTimestampNs, latestWidth, latestHeight)

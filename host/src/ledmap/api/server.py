@@ -54,7 +54,79 @@ class AppState:
         self.ws_clients: set[WebSocket] = set()
         self.scan_lock = asyncio.Lock()
         self.scanning = False
+        self.scan_progress: dict[str, Any] | None = None
+        self.project_rev: int = 1
+        self._project_summary_cache_rev: int = -1
+        self._project_summary_cache: dict[str, Any] | None = None
         self._proxy_client = httpx.AsyncClient(timeout=10.0)
+
+    def bump_project_rev(self) -> None:
+        self.project_rev += 1
+        self._project_summary_cache = None
+
+    def get_project_ui_summary(self) -> dict[str, Any]:
+        """Return a lean cached project payload for Studio UI polling (<50 KB vs 4+ MB raw).
+
+        Omits led_table, raw per-pixel 2D detection lists, and unmapped LED rows (none of which
+        the Studio UI renders), while preserving exact detection counts, solved 3D points, cameras,
+        and component summaries. Full raw data remains available via /api/project?full=true.
+        """
+        if self._project_summary_cache is not None and self._project_summary_cache_rev == self.project_rev:
+            return self._project_summary_cache
+        p = self.project
+        rounds_out = []
+        for r in p.rounds:
+            rounds_out.append(
+                {
+                    "round_id": r.round_id,
+                    "label": r.label,
+                    "mode": r.mode,
+                    "created_at": r.created_at,
+                    "duration_sec": r.duration_sec,
+                    "enabled": r.enabled,
+                    "views": [
+                        {
+                            "view_id": v.view_id,
+                            "round_id": v.round_id,
+                            "camera_id": v.camera_id,
+                            "camera_name": v.camera_name,
+                            "width": v.width,
+                            "height": v.height,
+                            "detection_count": len(v.detections),
+                        }
+                        for v in r.views
+                    ],
+                }
+            )
+        map_out = None
+        if p.map_3d is not None:
+            m = p.map_3d
+            map_out = {
+                "leds": [l.model_dump() for l in m.leds if l.source != "unmapped"],
+                "cameras": [c.model_dump() for c in m.cameras],
+                "components": [cs.model_dump() for cs in m.components],
+                "total_leds": m.total_leds,
+                "measured_count": m.measured_count,
+                "interpolated_count": m.interpolated_count,
+                "single_view_count": m.single_view_count,
+                "unmapped_count": m.unmapped_count,
+                "bridge_led_count": m.bridge_led_count,
+                "median_reproj_px": m.median_reproj_px,
+                "solve_time_sec": m.solve_time_sec,
+                "scale_meters_per_unit": m.scale_meters_per_unit,
+                "rotation_euler_deg": list(m.rotation_euler_deg),
+            }
+        summary = {
+            "name": p.name,
+            "created_at": p.created_at,
+            "controllers": [c.model_dump() for c in p.controllers],
+            "led_count": len(p.led_table),
+            "rounds": rounds_out,
+            "map_3d": map_out,
+        }
+        self._project_summary_cache = summary
+        self._project_summary_cache_rev = self.project_rev
+        return summary
 
     async def broadcast(self, msg: dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -69,9 +141,49 @@ class AppState:
         for ws in dead:
             self.ws_clients.discard(ws)
 
+    async def emit_scan_progress(self, msg: dict[str, Any]) -> None:
+        step = int(msg.get("step", 0))
+        total = max(1, int(msg.get("total", 1)))
+        stage = str(msg.get("stage", ""))
+        # Map stages smoothly across 0..99% so multi-pass recovery + 3D solve never look stuck at 100%
+        if stage == "starting":
+            pct = 2
+        elif stage == "preamble":
+            pct = min(20, int(round((step / total) * 20)))
+        elif stage == "coding":
+            pct = min(65, 20 + int(round((step / total) * 45)))
+        elif stage == "decoding":
+            pct = 70
+        elif stage == "diffused_recovery":
+            pct = min(92, 70 + int(round((step / total) * 22)))
+        elif stage == "solving":
+            pct = 95
+        else:
+            pct = min(98, int(round((step / total) * 95)))
+        payload = {
+            **msg,
+            "type": "scan_progress",
+            "pct": pct,
+            "scanning": True,
+        }
+        self.scan_progress = payload
+        await self.broadcast(payload)
+
+    async def notify_state_changed(self, reason: str = "update") -> None:
+        await self.broadcast({"type": "state_changed", "reason": reason})
+
+    def bridge_controller_ids(self) -> set[str]:
+        ids = {c.id for c in self.project.controllers if c.bridge_only}
+        ids |= {c.id for c in self.wled.controllers.values() if c.bridge_only}
+        return ids
+
     def sync_engine_scene(self) -> None:
-        ctrls = self.project.controllers or self.wled.list_controllers()
-        self.engine.set_scene(ctrls, self.project.led_table, self.project.map_3d)
+        bridge_ids = self.bridge_controller_ids()
+        all_ctrls = self.project.controllers or self.wled.list_controllers()
+        fx_ctrls = [c for c in all_ctrls if c.id not in bridge_ids]
+        fx_table = [d for d in self.project.led_table if d.controller_id not in bridge_ids]
+        self.engine.set_scene(fx_ctrls, fx_table, self.project.map_3d)
+        self.bump_project_rev()
 
 
 state = AppState()
@@ -108,6 +220,10 @@ class AddIpRequest(BaseModel):
 
 class SelectRequest(BaseModel):
     selected: bool
+
+
+class BridgeRequest(BaseModel):
+    bridge_only: bool
 
 
 class EnableRequest(BaseModel):
@@ -179,6 +295,7 @@ async def select_controller(controller_id: str, req: SelectRequest):
     c = state.wled.set_selected(controller_id, req.selected)
     if not c:
         raise HTTPException(status_code=404, detail="Controller not found")
+    await state.notify_state_changed("controllers")
     return {"controller": c.model_dump()}
 
 
@@ -186,7 +303,38 @@ async def select_controller(controller_id: str, req: SelectRequest):
 async def select_all_controllers(req: SelectRequest):
     for c in state.wled.controllers.values():
         c.selected = req.selected
+    await state.notify_state_changed("controllers")
     return {"controllers": [c.model_dump() for c in state.wled.list_controllers()]}
+
+
+@app.post("/api/controllers/{controller_id}/bridge")
+async def set_controller_bridge(controller_id: str, req: BridgeRequest):
+    """Mark/unmark a WLED controller as a temporary movable light bridge (per-round tie points, excluded from fused map & FX)."""
+    c = state.wled.set_bridge_only(controller_id, req.bridge_only)
+    proj_ctrl = next((pc for pc in state.project.controllers if pc.id == controller_id), None)
+    if not c and not proj_ctrl:
+        raise HTTPException(status_code=404, detail="Controller not found")
+    if proj_ctrl:
+        proj_ctrl.bridge_only = req.bridge_only
+        if req.bridge_only:
+            proj_ctrl.selected = True
+    if state.project.rounds and state.project.led_table:
+        prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
+        prev_rot = state.project.map_3d.rotation_euler_deg if state.project.map_3d else [0.0, 0.0, 0.0]
+        state.project.map_3d = await asyncio.to_thread(
+            solve_multi_round_3d,
+            state.project.rounds,
+            state.project.led_table,
+            True,
+            8,
+            prev_scale,
+            prev_rot,
+            state.bridge_controller_ids(),
+        )
+        state.store.save(state.project)
+    state.sync_engine_scene()
+    await state.notify_state_changed("controllers")
+    return {"controller": (c or proj_ctrl).model_dump()}  # type: ignore[union-attr]
 
 
 @app.post("/api/controllers/{controller_id}/identify")
@@ -335,8 +483,12 @@ async def proxy_camera_snapshot(camera_id: str):
         raise HTTPException(status_code=404, detail="Camera not found")
     suffix = f"?device={cam.device_param}&fresh=0" if cam.device_param else "?fresh=0"
     try:
-        r = await state._proxy_client.get(f"{cam.base_url}/capture{suffix}", timeout=5.0)
+        r = await state._proxy_client.get(f"{cam.base_url}/capture{suffix}", timeout=2.0)
+        if r.status_code != 200 or not r.content:
+            raise HTTPException(status_code=502, detail="Camera returned empty frame")
         return Response(content=r.content, media_type="image/jpeg")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -403,6 +555,7 @@ async def create_project(req: ProjectCreateRequest):
     state.store.save(proj)
     state.project = proj
     state.sync_engine_scene()
+    await state.notify_state_changed("project")
     return {"project": proj.model_dump()}
 
 
@@ -413,16 +566,24 @@ async def load_project(name: str):
         raise HTTPException(status_code=404, detail="Project not found")
     state.project = proj
     if proj.controllers:
-        proj_ids = {c.id for c in proj.controllers}
+        proj_by_id = {c.id: c for c in proj.controllers}
         for cid, ctrl in state.wled.controllers.items():
-            ctrl.selected = cid in proj_ids
+            ctrl.selected = cid in proj_by_id
+            if cid in proj_by_id:
+                ctrl.bridge_only = proj_by_id[cid].bridge_only
     state.sync_engine_scene()
+    await state.notify_state_changed("project")
     return {"project": proj.model_dump()}
 
 
 @app.get("/api/project")
-async def get_active_project():
-    return {"project": state.project.model_dump(), "scanning": state.scanning}
+async def get_active_project(full: bool = False):
+    return {
+        "project": state.project.model_dump() if full else state.get_project_ui_summary(),
+        "project_rev": state.project_rev,
+        "scanning": state.scanning,
+        "scan_progress": state.scan_progress,
+    }
 
 
 @app.post("/api/scan/start")
@@ -433,6 +594,17 @@ async def start_scan_round(req: ScanStartRequest):
     async with state.scan_lock:
         state.scanning = True
         try:
+            round_num = len(state.project.rounds) + 1
+            round_id = f"round_{round_num:03d}"
+            await state.emit_scan_progress(
+                {
+                    "round_id": round_id,
+                    "stage": "starting",
+                    "step": 1,
+                    "total": 100,
+                    "message": f"Starting Round {round_num} — preparing cameras & LEDs...",
+                }
+            )
             await state.engine.stop(blackout=False)
 
             # Dynamically append any newly selected WLED controllers to the project WITHOUT renumbering
@@ -445,12 +617,13 @@ async def start_scan_round(req: ScanStartRequest):
                 state.project.led_table = state.wled.build_led_table(selected_only=True)
             else:
                 existing_ids = {c.id for c in state.project.controllers}
-                # Update live IPs/status for existing project controllers
+                # Update live IPs/status/bridge settings for existing project controllers
                 for pc in state.project.controllers:
                     live = state.wled.controllers.get(pc.id)
                     if live:
                         pc.ip = live.ip
                         pc.online = live.online
+                        pc.bridge_only = live.bridge_only
                 # Append any newly selected controllers not yet in project.led_table
                 next_gid = (max((d.global_id for d in state.project.led_table), default=-1) + 1)
                 for sc in selected_ctrls:
@@ -478,8 +651,6 @@ async def start_scan_round(req: ScanStartRequest):
                 if not active_ids:
                     active_ids = None
 
-            round_num = len(state.project.rounds) + 1
-            round_id = f"round_{round_num:03d}"
             rnd = await run_scan_round(
                 round_id=round_id,
                 label=req.label or f"Round {round_num}",
@@ -491,9 +662,19 @@ async def start_scan_round(req: ScanStartRequest):
                 active_global_ids=active_ids,
                 brightness=req.brightness,
                 settle_ms=req.settle_ms,
-                on_progress=state.broadcast,
+                on_progress=state.emit_scan_progress,
             )
             state.project.rounds.append(rnd)
+
+            await state.emit_scan_progress(
+                {
+                    "round_id": round_id,
+                    "stage": "solving",
+                    "step": 95,
+                    "total": 100,
+                    "message": f"Solving 3D geometry & Bundle Adjustment across {len(state.project.rounds)} rounds...",
+                }
+            )
 
             # Automatically solve global 3D map across all rounds!
             prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
@@ -506,9 +687,12 @@ async def start_scan_round(req: ScanStartRequest):
                 8,
                 prev_scale,
                 prev_rot,
+                state.bridge_controller_ids(),
             )
             state.store.save(state.project)
             state.sync_engine_scene()
+            state.scanning = False
+            state.scan_progress = None
             await state.broadcast({"type": "scan_complete", "round_id": round_id})
             m = state.project.map_3d
             summary_text = (
@@ -516,12 +700,19 @@ async def start_scan_round(req: ScanStartRequest):
                 f"{m.median_reproj_px}px · {len(m.components)} zone(s)"
             )
             return {"round": rnd.model_dump(), "map_3d": m.model_dump(), "summary_text": summary_text}
-        except HTTPException:
+        except HTTPException as he:
+            state.scanning = False
+            state.scan_progress = None
+            await state.broadcast({"type": "scan_failed", "message": str(he.detail)})
             raise
         except Exception as e:
+            state.scanning = False
+            state.scan_progress = None
+            await state.broadcast({"type": "scan_failed", "message": str(e)})
             raise HTTPException(status_code=500, detail=str(e))
         finally:
             state.scanning = False
+            state.scan_progress = None
 
 
 @app.post("/api/rounds/{round_id}/toggle")
@@ -530,6 +721,8 @@ async def toggle_round(round_id: str, req: EnableRequest):
         if r.round_id == round_id:
             r.enabled = req.enabled
             state.store.save(state.project)
+            state.bump_project_rev()
+            await state.notify_state_changed("rounds")
             return {"round": r.model_dump()}
     raise HTTPException(status_code=404, detail="Round not found")
 
@@ -540,10 +733,18 @@ async def undo_last_round():
         raise HTTPException(status_code=400, detail="No rounds to undo")
     removed = state.project.rounds.pop()
     state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d, state.project.rounds, state.project.led_table
+        solve_multi_round_3d,
+        state.project.rounds,
+        state.project.led_table,
+        True,
+        8,
+        1.0,
+        None,
+        state.bridge_controller_ids(),
     )
     state.store.save(state.project)
     state.sync_engine_scene()
+    await state.notify_state_changed("rounds")
     m = state.project.map_3d
     return {
         "removed_round_id": removed.round_id,
@@ -556,9 +757,11 @@ async def undo_last_round():
 async def toggle_effect():
     if state.engine.running:
         await state.engine.stop(blackout=False)
+        await state.notify_state_changed("effects")
         return {"running": False, "summary_text": "3D DDP stopped"}
     state.sync_engine_scene()
     await state.engine.start(on_frame=state.broadcast)
+    await state.notify_state_changed("effects")
     return {"running": True, "summary_text": f"Playing {state.engine.effect_id} @ {int(state.engine.fps)} FPS"}
 
 
@@ -569,10 +772,18 @@ async def delete_round(round_id: str):
     if len(state.project.rounds) == before:
         raise HTTPException(status_code=404, detail="Round not found")
     state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d, state.project.rounds, state.project.led_table
+        solve_multi_round_3d,
+        state.project.rounds,
+        state.project.led_table,
+        True,
+        8,
+        1.0,
+        None,
+        state.bridge_controller_ids(),
     )
     state.store.save(state.project)
     state.sync_engine_scene()
+    await state.notify_state_changed("rounds")
     return {"map_3d": state.project.map_3d.model_dump()}
 
 
@@ -588,9 +799,11 @@ async def solve_map(req: SolveRequest):
         req.max_interp_gap,
         req.scale_meters_per_unit,
         req.rotation_euler_deg,
+        state.bridge_controller_ids(),
     )
     state.store.save(state.project)
     state.sync_engine_scene()
+    await state.notify_state_changed("map")
     return {"map_3d": state.project.map_3d.model_dump()}
 
 
@@ -609,6 +822,7 @@ async def auto_level_map():
         8,
         state.project.map_3d.scale_meters_per_unit,
         [0.0, 0.0, 0.0],
+        state.bridge_controller_ids(),
     )
     pts = np.array(
         [[l.x, l.y, l.z] for l in base_map.leds if l.source == "measured" and l.component_id == 0],
@@ -661,6 +875,7 @@ async def auto_level_map():
         8,
         state.project.map_3d.scale_meters_per_unit,
         rot_deg,
+        state.bridge_controller_ids(),
     )
     state.store.save(state.project)
     state.sync_engine_scene()
@@ -692,6 +907,11 @@ async def paint_coverage():
                 rgb[led.global_id] = (255, 0, 0)      # bright red = unmapped!
     else:
         rgb[:] = (255, 0, 0)
+    # Keep temporary bridge controllers dark during coverage heatmap
+    bridge_ids = state.bridge_controller_ids()
+    for d in state.project.led_table:
+        if d.controller_id in bridge_ids:
+            rgb[d.global_id] = (0, 0, 0)
     state.ddp.send_global_frame(state.project.controllers, state.project.led_table, rgb)
     return {"ok": True}
 
@@ -740,6 +960,7 @@ async def start_effect(req: EffectStartRequest):
         params=req.params,
         on_frame=state.broadcast,
     )
+    await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}
 
 
@@ -751,12 +972,14 @@ async def update_effect(req: EffectStartRequest):
         brightness=req.brightness,
         params=req.params,
     )
+    await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}
 
 
 @app.post("/api/effects/stop")
 async def stop_effect(blackout: bool = False):
     await state.engine.stop(blackout=blackout)
+    await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}
 
 
@@ -904,6 +1127,16 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     state.ws_clients.add(ws)
     try:
+        # Immediately hydrate new or reconnecting tabs with live scan state
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "sync_status",
+                    "scanning": state.scanning,
+                    "scan_progress": state.scan_progress,
+                }
+            )
+        )
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

@@ -63,9 +63,11 @@ export const Viewport3D: React.FC<Props> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const spriteTexRef = useRef<THREE.CanvasTexture | null>(null)
   const selectedIdRef = useRef<number | null>(null)
+  const requestRenderRef = useRef<() => void>(() => {})
 
   useEffect(() => {
     selectedIdRef.current = selectedLedId
+    requestRenderRef.current()
   }, [selectedLedId])
 
   useEffect(() => {
@@ -81,8 +83,8 @@ export const Viewport3D: React.FC<Props> = ({
     camera.position.set(2.5, 1.8, 3.2)
     cameraRef.current = camera
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
     renderer.setSize(el.clientWidth, el.clientHeight)
     el.appendChild(renderer.domElement)
     rendererRef.current = renderer
@@ -123,6 +125,54 @@ export const Viewport3D: React.FC<Props> = ({
     raycaster.params.Points.threshold = 0.08
     const pointer = new THREE.Vector2()
 
+    let raf = 0
+    let dampFrames = 0
+    let dragging = false
+    const clock = new THREE.Clock()
+
+    const scheduleFrame = () => {
+      if (raf === 0) {
+        raf = requestAnimationFrame(renderTick)
+      }
+    }
+
+    const renderTick = () => {
+      raf = 0
+      controls.update()
+      const haloActive = Boolean(selectHaloRef.current && selectHaloRef.current.visible)
+      if (haloActive && selectHaloRef.current && cameraRef.current) {
+        const t = clock.getElapsedTime()
+        const pulse = 1.0 + 0.28 * Math.sin(t * 6.5)
+        selectHaloRef.current.scale.setScalar(pulse)
+        selectHaloRef.current.quaternion.copy(cameraRef.current.quaternion)
+      }
+      renderer.render(scene, camera)
+      if (dragging || dampFrames > 0 || haloActive) {
+        if (!dragging && dampFrames > 0) dampFrames -= 1
+        scheduleFrame()
+      }
+    }
+
+    requestRenderRef.current = scheduleFrame
+
+    const onControlStart = () => {
+      dragging = true
+      dampFrames = 30
+      scheduleFrame()
+    }
+    const onControlChange = () => {
+      dampFrames = Math.max(dampFrames, 24)
+      scheduleFrame()
+    }
+    const onControlEnd = () => {
+      dragging = false
+      dampFrames = 36
+      scheduleFrame()
+    }
+    controls.addEventListener('start', onControlStart)
+    controls.addEventListener('change', onControlChange)
+    controls.addEventListener('end', onControlEnd)
+
     const handleClick = (ev: MouseEvent) => {
       if (!pointsRef.current || !cameraRef.current) return
       const rect = renderer.domElement.getBoundingClientRect()
@@ -137,20 +187,7 @@ export const Viewport3D: React.FC<Props> = ({
     }
     renderer.domElement.addEventListener('click', handleClick)
 
-    let raf = 0
-    const clock = new THREE.Clock()
-    const animate = () => {
-      raf = requestAnimationFrame(animate)
-      controls.update()
-      if (selectHaloRef.current && selectHaloRef.current.visible && cameraRef.current) {
-        const t = clock.getElapsedTime()
-        const pulse = 1.0 + 0.28 * Math.sin(t * 6.5)
-        selectHaloRef.current.scale.setScalar(pulse)
-        selectHaloRef.current.quaternion.copy(cameraRef.current.quaternion)
-      }
-      renderer.render(scene, camera)
-    }
-    animate()
+    scheduleFrame()
 
     const ro = new ResizeObserver(() => {
       if (!el) return
@@ -159,11 +196,16 @@ export const Viewport3D: React.FC<Props> = ({
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h)
+      scheduleFrame()
     })
     ro.observe(el)
 
     return () => {
-      cancelAnimationFrame(raf)
+      if (raf !== 0) cancelAnimationFrame(raf)
+      requestRenderRef.current = () => {}
+      controls.removeEventListener('start', onControlStart)
+      controls.removeEventListener('change', onControlChange)
+      controls.removeEventListener('end', onControlEnd)
       ro.disconnect()
       renderer.domElement.removeEventListener('click', handleClick)
       spriteTex.dispose()
@@ -189,10 +231,21 @@ export const Viewport3D: React.FC<Props> = ({
     }
     while (camGroup.children.length > 0) {
       const ch = camGroup.children.pop()!
+      ch.traverse((obj) => {
+        const mesh = obj as THREE.Mesh
+        if (mesh.geometry) mesh.geometry.dispose()
+        if (mesh.material) {
+          if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose())
+          else mesh.material.dispose()
+        }
+      })
       camGroup.remove(ch)
     }
 
-    if (!map3d) return
+    if (!map3d) {
+      requestRenderRef.current()
+      return
+    }
 
     const mapped = map3d.leds.filter((l) => l.source !== 'unmapped')
     visibleLedsRef.current = mapped
@@ -240,6 +293,7 @@ export const Viewport3D: React.FC<Props> = ({
         camGroup.add(dot)
       }
     }
+    requestRenderRef.current()
   }, [map3d, showCameras])
 
   // Update LED colors smoothly on liveRgb or mode change + position selection halo
@@ -293,6 +347,7 @@ export const Viewport3D: React.FC<Props> = ({
       halo.visible = false
     }
     colAttr.needsUpdate = true
+    requestRenderRef.current()
   }, [liveRgb, map3d, colorMode, selectedLedId])
 
   return <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />

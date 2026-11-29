@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CameraPreview } from './components/CameraPreview'
 import { DotfunLogo } from './components/DotfunLogo'
 import { Viewport3D } from './components/Viewport3D'
 import type {
@@ -94,6 +95,7 @@ export default function App() {
   const cmdInputRef = useRef<HTMLInputElement | null>(null)
   const brandClicksRef = useRef<number>(0)
   const mottoIdxRef = useRef<number>(0)
+  const projectRevRef = useRef<number>(-1)
   const sfxRef = useRef<boolean>(sfxEnabled)
 
   useEffect(() => {
@@ -144,14 +146,28 @@ export default function App() {
       ])
       setControllers(cRes.controllers || [])
       setCameras(camRes.cameras || [])
-      setProject(pRes.project || null)
-      setScanning(Boolean(pRes.scanning))
+      const rev = typeof pRes.project_rev === 'number' ? pRes.project_rev : -1
+      if (rev === -1 || rev !== projectRevRef.current) {
+        projectRevRef.current = rev
+        setProject(pRes.project || null)
+        if (pRes.project?.map_3d) {
+          setScaleM(pRes.project.map_3d.scale_meters_per_unit || 1.0)
+          setRotEuler(pRes.project.map_3d.rotation_euler_deg || [0, 0, 0])
+        }
+      }
+      const isScanning = Boolean(pRes.scanning)
+      setScanning(isScanning)
+      if (isScanning && pRes.scan_progress) {
+        const sp = pRes.scan_progress
+        const suffix = sp.stage === 'solving' || sp.stage === 'starting' ? '' : ` (${sp.step}/${sp.total})`
+        setScanMsg(`${sp.message || 'Scanning...'}${suffix}`)
+        setScanPct(typeof sp.pct === 'number' ? sp.pct : Math.round((sp.step / Math.max(1, sp.total)) * 100))
+      } else if (!isScanning) {
+        setScanMsg('')
+        setScanPct(0)
+      }
       setEffects(eRes.effects || [])
       setEffState(eRes.state || null)
-      if (pRes.project?.map_3d) {
-        setScaleM(pRes.project.map_3d.scale_meters_per_unit || 1.0)
-        setRotEuler(pRes.project.map_3d.rotation_euler_deg || [0, 0, 0])
-      }
     } catch (e) {
       notify('error', `Studio host offline: ${String(e)}`)
     }
@@ -159,41 +175,90 @@ export default function App() {
 
   useEffect(() => {
     refreshAll()
-    const timer = setInterval(refreshAll, 5000)
+    // WebSocket pushes state_changed / scan_progress / scan_complete immediately;
+    // keep a gentle 25s fallback poll for camera/controller heartbeats without thrashing CPU.
+    const timer = setInterval(refreshAll, 25000)
     return () => clearInterval(timer)
   }, [refreshAll])
 
-  // WebSocket for live scan progress + live 3D RGB mirror
+  // Auto-reconnecting WebSocket for live scan progress, cross-tab state sync, and 3D RGB mirror
   useEffect(() => {
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws`)
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data)
-        if (msg.type === 'live_rgb' && msg.rgb_b64) {
-          const bin = atob(msg.rgb_b64)
-          const arr = new Uint8Array(bin.length)
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-          setLiveRgb(arr)
-        } else if (msg.type === 'scan_progress') {
-          setScanMsg(`${msg.message} (${msg.step}/${msg.total})`)
-          setScanPct(Math.round((msg.step / Math.max(1, msg.total)) * 100))
-        } else if (msg.type === 'scan_complete') {
-          setScanMsg(`Round ${msg.round_id} stitched`)
-          setScanPct(100)
-          setScanning(false)
-          playScanComplete(sfxRef.current)
-          triggerCoverageSpark()
-          notify('celebrate', `Round ${msg.round_id} stitched into the 3D map.`)
-          refreshAll()
-        } else if (msg.type === 'cal_progress') {
-          setScanMsg(msg.message)
+    let ws: WebSocket | null = null
+    let reconnectTimer: number | null = null
+    let closed = false
+
+    const applyProgress = (sp: { stage?: string; step?: number; total?: number; pct?: number; message?: string }) => {
+      const step = sp.step ?? 0
+      const total = Math.max(1, sp.total ?? 1)
+      const suffix = sp.stage === 'solving' || sp.stage === 'starting' ? '' : ` (${step}/${total})`
+      setScanMsg(`${sp.message || 'Scanning...'}${suffix}`)
+      setScanPct(typeof sp.pct === 'number' ? sp.pct : Math.round((step / total) * 100))
+      setScanning(true)
+    }
+
+    const connect = () => {
+      if (closed) return
+      ws = new WebSocket(`${proto}://${window.location.host}/ws`)
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data)
+          if (msg.type === 'live_rgb' && msg.rgb_b64) {
+            const bin = atob(msg.rgb_b64)
+            const arr = new Uint8Array(bin.length)
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
+            setLiveRgb(arr)
+          } else if (msg.type === 'sync_status') {
+            if (msg.scanning && msg.scan_progress) {
+              applyProgress(msg.scan_progress)
+            } else {
+              setScanning(Boolean(msg.scanning))
+              if (!msg.scanning) {
+                setScanMsg('')
+                setScanPct(0)
+              }
+            }
+          } else if (msg.type === 'scan_progress') {
+            applyProgress(msg)
+          } else if (msg.type === 'scan_complete') {
+            setScanMsg(`Round ${msg.round_id} stitched`)
+            setScanPct(100)
+            setScanning(false)
+            playScanComplete(sfxRef.current)
+            triggerCoverageSpark()
+            notify('celebrate', `Round ${msg.round_id} stitched into the 3D map.`)
+            refreshAll()
+          } else if (msg.type === 'scan_failed') {
+            setScanning(false)
+            setScanMsg('')
+            setScanPct(0)
+            notify('error', `Scan failed: ${msg.message || 'Unknown error'}`)
+            refreshAll()
+          } else if (msg.type === 'state_changed') {
+            refreshAll()
+          } else if (msg.type === 'cal_progress') {
+            setScanMsg(msg.message)
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
+      }
+      ws.onclose = () => {
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 1500)
+        }
+      }
+      ws.onerror = () => {
+        ws?.close()
       }
     }
-    return () => ws.close()
+
+    connect()
+    return () => {
+      closed = true
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+      ws?.close()
+    }
   }, [notify, refreshAll, triggerCoverageSpark])
 
   const apiPost = useCallback(
@@ -628,8 +693,8 @@ export default function App() {
         </div>
       )}
 
-      {/* COLLAPSIBLE BOTTOM-LEFT LIVE CAMERA PIP STRIP */}
-      {showPip && enabledCams.length > 0 && !pipPausedForFx && (
+      {/* COLLAPSIBLE BOTTOM-LEFT LIVE CAMERA PIP STRIP (auto-yields when Cams drawer is open to avoid duplicate MJPEG decoders) */}
+      {showPip && enabledCams.length > 0 && !pipPausedForFx && drawer !== 'cameras' && (
         <div className="pip-tray">
           <div className="pip-header">
             <span>LIVE CAMERAS ({enabledCams.length})</span>
@@ -641,7 +706,7 @@ export default function App() {
           <div className="pip-row">
             {enabledCams.map((cam) => (
               <div key={cam.id} className="pip-tile" onClick={() => setDrawer('cameras')}>
-                <img src={`/api/cameras/${encodeURIComponent(cam.id)}/preview`} alt={cam.name} />
+                <CameraPreview cameraId={cam.id} alt={cam.name} online={cam.online} paused={scanning} intervalMs={350} />
                 <div className="pip-caption">
                   <span>{cam.name}</span>
                   <span className="pip-meta">{cam.transport}{cam.battery >= 0 ? ` · ${cam.battery}%` : ''}</span>
@@ -934,7 +999,7 @@ export default function App() {
                         <div>
                           <strong>{r.label}</strong> <small className="muted">({r.mode} · {r.duration_sec}s)</small>
                           <div className="muted tiny">
-                            {r.views.map((v) => `${v.camera_name}: ${Object.keys(v.detections).length}`).join(' · ')}
+                            {r.views.map((v) => `${v.camera_name}: ${v.detection_count ?? Object.keys(v.detections || {}).length}`).join(' · ')}
                           </div>
                         </div>
                         <div className="inline-btns">
@@ -1019,7 +1084,14 @@ export default function App() {
                         {cam.config_locked_by_other_app && (
                           <div className="warn-chip">Locked by EMEET STUDIO—capture works; quit that app to lock exposure.</div>
                         )}
-                        <img className="drawer-preview" src={`/api/cameras/${encodeURIComponent(cam.id)}/preview`} alt={cam.name} />
+                        <CameraPreview
+                          className="drawer-preview"
+                          cameraId={cam.id}
+                          alt={cam.name}
+                          online={cam.online}
+                          paused={scanning || !cam.enabled}
+                          intervalMs={450}
+                        />
                         <div className="inline-btns">
                           <button className="mini-btn" onClick={() => apiPost(`/api/cameras/${encodeURIComponent(cam.id)}/config`, { led_preset: true, ae_lock: true, awb_lock: true, af_lock: true })}>LED Lock</button>
                           <button className="mini-btn" onClick={() => apiPost(`/api/cameras/${encodeURIComponent(cam.id)}/config`, { auto_preset: true, ae_lock: false, awb_lock: false, af_lock: false })}>Auto</button>
@@ -1112,16 +1184,41 @@ export default function App() {
                                 <div className="muted tiny">{c.ip} · {c.led_count} LEDs · v{c.version}</div>
                               </div>
                             </label>
-                            {diag ? (
-                              diag.optimized ? (
-                                <span className="tag measured">Optimized</span>
-                              ) : diag.reachable ? (
-                                <span className="tag warn">Needs Tune</span>
-                              ) : (
-                                <span className="tag offline">Offline</span>
-                              )
-                            ) : null}
+                            <div className="inline-btns">
+                              {c.bridge_only && (
+                                <span className="tag bridge">Temp Bridge</span>
+                              )}
+                              {diag ? (
+                                diag.optimized ? (
+                                  <span className="tag measured">Optimized</span>
+                                ) : diag.reachable ? (
+                                  <span className="tag warn">Needs Tune</span>
+                                ) : (
+                                  <span className="tag offline">Offline</span>
+                                )
+                              ) : null}
+                            </div>
                           </div>
+                          <label className="bridge-check">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(c.bridge_only)}
+                              onChange={async (e) => {
+                                const next = e.target.checked
+                                await apiPost(`/api/controllers/${encodeURIComponent(c.id)}/bridge`, { bridge_only: next })
+                                notify(
+                                  'info',
+                                  next
+                                    ? `${c.name} marked as Temporary Bridge (per-round tie-point only; movable between scans).`
+                                    : `${c.name} restored to permanent 3D map.`
+                                )
+                                await refreshAll()
+                              }}
+                            />
+                            <span>
+                              Temporary bridge <small className="muted">(movable per scan · excluded from fused map &amp; FX)</small>
+                            </span>
+                          </label>
                           {diag?.reachable && (
                             <div className="wled-diag-meta">
                               <span>{diag.live_fps ?? 0} FPS live</span>
@@ -1146,7 +1243,7 @@ export default function App() {
                                 {optimizingId === c.id ? 'Tuning...' : 'Optimize'}
                               </button>
                             )}
-                            {mappedCnt >= 2 && (
+                            {mappedCnt >= 2 && !c.bridge_only && (
                               <button
                                 className="mini-btn"
                                 disabled={uploading2dId !== null}

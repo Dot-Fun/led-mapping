@@ -1,8 +1,10 @@
 """WLED ESP32 live diagnostics, safe low-latency DDP config tuning, and native 2D ledmap.json export."""
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import re
 from typing import Any
 
 import httpx
@@ -106,6 +108,15 @@ async def inspect_wled_controller(
         return base
 
 
+def _supports_zero_fps_unlock(version: str) -> bool:
+    """WLED 0.15.1+ accepts hw.led.fps=0 for unlimited FPS; 0.14.x/0.15.0 enforces 1..120 (clamping 0 back to 42)."""
+    m = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", version or "")
+    if not m:
+        return True
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    return ver >= (0, 15, 1)
+
+
 async def optimize_wled_controller(
     ctrl: WLEDController,
     client: httpx.AsyncClient,
@@ -121,7 +132,8 @@ async def optimize_wled_controller(
 
     hw_cfg = dict(cfg.get("hw") or {})
     hw_led = dict(hw_cfg.get("led") or {})
-    hw_led["fps"] = 0  # unlock software FPS cap (runs at bus/DDP speed)
+    target_fps = 0 if _supports_zero_fps_unlock(ctrl.version) else 120
+    hw_led["fps"] = target_fps  # 0 unlocks on WLED 0.15.1+; 120 is the max on 0.14.x / 0.15.0
     hw_cfg["led"] = hw_led
 
     if_cfg = dict(cfg.get("if") or {})
@@ -139,8 +151,23 @@ async def optimize_wled_controller(
     }
     r_post = await client.post(f"http://{ctrl.ip}/json/cfg", json=patch, timeout=4.0)
     r_post.raise_for_status()
+    # WLED serializes cfg.json asynchronously in its main loop; wait briefly before re-reading
+    await asyncio.sleep(0.35)
 
     diag = await inspect_wled_controller(ctrl, client)
+
+    # Fallback for custom/unparsed <0.15.1 builds that reject fps=0 and clamp back to 42
+    if (
+        target_fps == 0
+        and diag.get("reachable")
+        and 0 < int(diag.get("fps_cap", 0) or 0) < min(60, int(diag.get("hw_max_fps", 60) or 60))
+    ):
+        hw_led["fps"] = 120
+        r_retry = await client.post(f"http://{ctrl.ip}/json/cfg", json={"hw": {"led": hw_led}}, timeout=4.0)
+        r_retry.raise_for_status()
+        await asyncio.sleep(0.35)
+        diag = await inspect_wled_controller(ctrl, client)
+
     return {"ok": True, "diagnostics": diag}
 
 

@@ -5,7 +5,8 @@ import cv2
 import numpy as np
 
 from ledmap.mapping.codebook import TernaryECCCodebook
-from ledmap.mapping.scanner import decode_camera_stack
+from ledmap.mapping.scanner import decode_camera_stack, detect_unexplained_diffused_pixels
+from ledmap.models import Candidate2D
 
 
 def test_ternary_ecc_minimum_hamming_distance_and_balance():
@@ -100,3 +101,26 @@ def test_decode_first_with_crosstalk_noise_single_error_and_dense_cluster():
             c = dets[gid][0]
             errs.append(float(np.hypot(c.u - tx, c.v - ty)))
     assert float(np.median(errs)) < 0.6, f"Median sub-pixel error too high: {np.median(errs)}"
+
+
+def test_detect_unexplained_diffused_pixels_triggers_only_when_uncovered():
+    H, W = 120, 160
+    dark = np.full((H, W, 3), 8, dtype=np.uint8)
+    cal_r = dark.copy()
+    cal_g = dark.copy()
+    cal_b = dark.copy()
+    # Simulated milky-diffused strip lighting a 60x10 ribbon cleanly in R, G, and B
+    cal_r[30:90, 75:85, 2] = 200  # BGR: R is channel 2
+    cal_g[30:90, 75:85, 1] = 200  # G is channel 1
+    cal_b[30:90, 75:85, 0] = 200  # B is channel 0
+
+    # With 0 detections (diffuser blended adjacent colors to white in Pass 1) -> triggers!
+    unexp, total = detect_unexplained_diffused_pixels(dark, (cal_r, cal_g, cal_b), {})
+    assert total == 600
+    assert unexp == 600
+
+    # With detections covering the ribbon -> unexplained drops to 0 (no wasted extra pass!)
+    dets = {i: [Candidate2D(u=80.0, v=float(y), score=0.9, snr=20.0)] for i, y in enumerate(range(35, 90, 15))}
+    unexp2, total2 = detect_unexplained_diffused_pixels(dark, (cal_r, cal_g, cal_b), dets)
+    assert total2 == 600
+    assert unexp2 == 0

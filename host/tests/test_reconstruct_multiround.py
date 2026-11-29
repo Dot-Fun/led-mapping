@@ -179,3 +179,72 @@ def test_disjoint_forest_zones_report_separate_components():
     res = solve_multi_round_3d([ra, rb], led_table)
     assert len(res.components) == 2
     assert res.measured_count == 40
+    # Unbridged secondary zone must be spaced cleanly along +X rather than stacked on Zone 0
+    z0_xs = [l.x for l in res.leds if l.source == "measured" and l.component_id == 0]
+    z1_xs = [l.x for l in res.leds if l.source == "measured" and l.component_id == 1]
+    assert min(z1_xs) > max(z0_xs) + 0.5, f"Unbridged zones overlap: z0_max={max(z0_xs)}, z1_min={min(z1_xs)}"
+
+
+def test_temporary_movable_bridge_per_round_isolation_and_exclusion():
+    """A bridge_only controller moved to a totally different 3D spot between rounds must:
+    1) Assist alignment within each round without colliding across rounds,
+    2) Be completely excluded from the fused Map3DResult.leds and total_leds count."""
+    rng = np.random.default_rng(42)
+    # 30 permanent LEDs (0..29) + 12 temporary bridge LEDs (30..41)
+    led_table = [
+        LEDDescriptor(global_id=i, controller_id="wled-perm", controller_name="Permanent", led_index=i)
+        for i in range(30)
+    ] + [
+        LEDDescriptor(global_id=30 + i, controller_id="wled-ammo4", controller_name="AMMO4", led_index=i)
+        for i in range(12)
+    ]
+
+    perm_xyz = np.array(
+        [[-1.2 + 0.08 * i, -0.6 + 0.5 * np.sin(i * 0.4), 0.3 * np.cos(i * 0.3)] for i in range(30)],
+        dtype=np.float64,
+    )
+    # Round 1: AMMO4 sits on the LEFT side of the room (x ~ -1.5)
+    bridge_spot1 = np.array(
+        [[-1.5 + 0.04 * i, -0.4 + 0.05 * i, 0.5] for i in range(12)],
+        dtype=np.float64,
+    )
+    # Round 2: AMMO4 is physically picked up and moved 3.5m away to the RIGHT side (x ~ +2.0)!
+    bridge_spot2 = np.array(
+        [[2.0 + 0.04 * i, -0.4 + 0.05 * i, -0.3] for i in range(12)],
+        dtype=np.float64,
+    )
+
+    xyz_r1 = np.vstack([perm_xyz, bridge_spot1])
+    xyz_r2 = np.vstack([perm_xyz, bridge_spot2])
+
+    # Round 1 sees left half of permanent LEDs (0..19) + AMMO4 at spot 1
+    r1_vis = list(range(20)) + list(range(30, 42))
+    r1 = ScanRound(
+        round_id="r1",
+        created_at=1.0,
+        views=[
+            _make_camera_view("r1:c1", "r1", "c1", np.array([-2.2, 0.4, 3.4]), np.array([-0.6, -0.3, 0.0]), xyz_r1, r1_vis, rng),
+            _make_camera_view("r1:c2", "r1", "c2", np.array([0.4, 0.5, 3.6]), np.array([-0.5, -0.3, 0.0]), xyz_r1, r1_vis, rng),
+        ],
+    )
+    # Round 2 sees right half of permanent LEDs (10..29) + AMMO4 moved to spot 2!
+    r2_vis = list(range(10, 30)) + list(range(30, 42))
+    r2 = ScanRound(
+        round_id="r2",
+        created_at=2.0,
+        views=[
+            _make_camera_view("r2:c1", "r2", "c1", np.array([0.2, 0.4, 3.5]), np.array([0.8, -0.3, 0.0]), xyz_r2, r2_vis, rng),
+            _make_camera_view("r2:c2", "r2", "c2", np.array([2.6, 0.5, 3.4]), np.array([0.9, -0.3, 0.0]), xyz_r2, r2_vis, rng),
+        ],
+    )
+
+    res = solve_multi_round_3d([r1, r2], led_table, bridge_controller_ids={"wled-ammo4"})
+    assert len(res.components) == 1
+    assert res.total_leds == 30
+    assert res.measured_count == 30
+    assert res.bridge_led_count >= 20  # both placements solved cleanly as temporary tie-points
+    assert all(l.controller_id != "wled-ammo4" for l in res.leds)
+
+    est_pts = np.array([[l.x, l.y, l.z] for l in sorted(res.leds, key=lambda x: x.global_id)])
+    rmse = _procrustes_rmse(est_pts, perm_xyz)
+    assert rmse < 0.015, f"Movable bridge corrupted permanent LED map! RMSE={rmse}"

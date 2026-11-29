@@ -91,6 +91,7 @@ class WLEDRegistry:
                 online=True,
                 selected=prev.selected if prev is not None else True,
                 mac=mac,
+                bridge_only=prev.bridge_only if prev is not None else False,
             )
             self.controllers[cid] = ctrl
             return ctrl
@@ -112,6 +113,14 @@ class WLEDRegistry:
         c = self.controllers.get(controller_id)
         if c:
             c.selected = selected
+        return c
+
+    def set_bridge_only(self, controller_id: str, bridge_only: bool) -> WLEDController | None:
+        c = self.controllers.get(controller_id)
+        if c:
+            c.bridge_only = bridge_only
+            if bridge_only:
+                c.selected = True
         return c
 
     def build_led_table(self, selected_only: bool = True) -> list[LEDDescriptor]:
