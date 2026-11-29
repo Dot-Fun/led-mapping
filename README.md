@@ -47,7 +47,7 @@ Most optical mappers flash binary on/off codes that pump camera auto-exposure, o
 | **[`web/`](web/)** | Vite, React, TypeScript, Three.js | Full-bleed 3D Studio UI, Top HUD Scene Picker, multi-browser live settings sync, binary WS 3D preview, WLED optimizer & 1-click Trim Pins modal, camera fleet PIP tray, QR onboarding modal, click-to-delete 3D camera frustums |
 | **[`android-cam/`](android-cam/)** | Kotlin, Camera2 (`minSdk 24`) | Android camera node with manual AE/ISO/focus lock (plus EV+AE-lock fallback for older tablets), hardware gravity sensor, on-phone field remote with busy lock & voice alerts, and 1-tap Wi-Fi self-updater |
 | **[`ios-cam/`](ios-cam/)** | Swift, UIKit, `AVFoundation`, `CoreMotion` | Native iOS 15+ camera companion with manual exposure/focus lock, hardware intrinsics, gravity vector, field remote with busy lock & voice alerts, and OTA `.ipa` support |
-| **[`macos-cam/`](macos-cam/)** | Swift, `AVFoundation` | Native HTTP camera bridge (`:8781`) for local and remote Macs; tolerates external camera locks (`EMEET STUDIO`) without dropping frames |
+| **[`macos-cam/`](macos-cam/)** | Swift, `AVFoundation`, `AppKit` | Native HTTP camera bridge (`:8781`) + live desktop/web viewfinder for local and remote Macs; tolerates external camera locks (`EMEET STUDIO`) without dropping frames |
 | **[`rust-engine/`](rust-engine/)** | Rust, `rayon` (`ledmap-rt`) | Standalone zero-jitter 3D DDP player and Rayon parallel benchmark |
 
 ---
@@ -91,7 +91,9 @@ Deploy `macos-cam` to another Mac on your LAN or Tailnet:
 ./scripts/deploy-macos-cam.sh <remote-mac> 8781
 ```
 
-One macOS catch: headless SSH cannot pop the macOS camera permission prompt. On a brand-new remote Mac, open Terminal once on that Mac's desktop, run `~/ledmap-macos-cam --port 8781`, and click **Allow**. After `authorizationStatus == 3`, `deploy-macos-cam.sh` launches headless automatically.
+When launched on a remote Mac with an active desktop session, `deploy-macos-cam.sh` starts the camera bridge on `:8781` **and automatically opens a live Camera View window on that Mac's screen** (with camera switcher, exact FOV framing grid/crosshair, mirror toggle, and always-on-top pin) so you can aim the camera directly from the remote Mac. Pass `--headless` to skip the desktop window, or open `http://<remote-mac>:8781/` in any browser for the built-in web viewfinder.
+
+One macOS catch: headless SSH cannot pop the macOS camera permission prompt. On a brand-new remote Mac, open Terminal once on that Mac's desktop, run `~/ledmap-macos-cam --port 8781`, and click **Allow**—the live Camera View window opens automatically. When `deploy-macos-cam.sh` is re-run later, it keeps an existing desktop bridge's permission intact (or starts the bridge automatically once SSH `authorizationStatus == 3`) and opens the desktop Camera View window.
 
 ---
 

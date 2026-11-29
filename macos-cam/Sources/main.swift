@@ -85,7 +85,7 @@ final class CameraStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         lock.unlock()
 
         if !hasWaiters && hasFrame {
-            if !consumerActive || sinceEncode < 140_000_000 {
+            if !consumerActive || sinceEncode < 95_000_000 {
                 return
             }
         }
@@ -397,6 +397,10 @@ final class HTTPServer {
         }
 
         switch path {
+        case "/", "/view":
+            let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            sendHTML(conn, status: 200, html: WebViewHTML.pageHTML(port: port, hostName: hostName))
+
         case "/health":
             sendJSON(conn, status: 200, object: ["ok": true])
 
@@ -465,6 +469,14 @@ final class HTTPServer {
         conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
     }
 
+    private func sendHTML(_ conn: NWConnection, status: Int, html: String) {
+        let body = Data(html.utf8)
+        let header = "HTTP/1.1 \(status) OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
     private func sendJPEG(_ conn: NWConnection, data: Data, timestampNs: UInt64, width: Int, height: Int) {
         let header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nX-Capture-Timestamp-Ns: \(timestampNs)\r\nX-Frame-Width: \(width)\r\nX-Frame-Height: \(height)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
@@ -497,7 +509,7 @@ final class HTTPServer {
                     conn.cancel()
                     return
                 }
-                self.queue.asyncAfter(deadline: .now() + 0.12) {
+                self.queue.asyncAfter(deadline: .now() + 0.10) {
                     self.sendNextMJPEGFrame(conn: conn, stream: stream, boundary: boundary)
                 }
             })
@@ -592,11 +604,46 @@ final class MacOSDiscoveryBeacon {
 
 // MARK: - Main
 
+let args = CommandLine.arguments
+if args.contains("--help") || args.contains("-h") {
+    print("""
+    Usage: macos-cam [options]
+      --port <port>        HTTP port to listen on (default: 8781)
+      --preview            Open a native live camera view window (default when a desktop GUI session is active)
+      --headless           Run without a local preview window (also --no-preview)
+      --viewer <base_url>  Open only the native camera view window for an existing macos-cam server
+      --device <id|name>   Initial camera unique_id or localized name to display
+      -h, --help           Show this help message
+    """)
+    exit(0)
+}
+
 var port: UInt16 = 8781
-if let idx = CommandLine.arguments.firstIndex(of: "--port"), idx + 1 < CommandLine.arguments.count,
-   let parsed = UInt16(CommandLine.arguments[idx + 1]) {
+if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count,
+   let parsed = UInt16(args[idx + 1]) {
     port = parsed
 }
+
+var initialDevice: String? = nil
+if let idx = args.firstIndex(of: "--device"), idx + 1 < args.count {
+    initialDevice = args[idx + 1]
+}
+
+if let idx = args.firstIndex(of: "--viewer"), idx + 1 < args.count {
+    let rawURL = args[idx + 1]
+    guard let baseURL = URL(string: rawURL), baseURL.scheme != nil, baseURL.host != nil else {
+        fputs("Invalid --viewer URL: \(rawURL)\n", stderr)
+        exit(1)
+    }
+    guard hasActiveWindowServerSession() else {
+        fputs("No active macOS GUI WindowServer session available for --viewer.\n", stderr)
+        exit(1)
+    }
+    runCameraViewApp(mode: .remoteViewer(baseURL: baseURL, initialDevice: initialDevice))
+}
+
+let explicitHeadless = args.contains("--headless") || args.contains("--no-preview")
+let explicitPreview = args.contains("--preview")
 
 let hub = CameraHub()
 let server = HTTPServer(port: port, hub: hub)
@@ -608,4 +655,14 @@ do {
     fputs("Failed to start macos-cam: \(error)\n", stderr)
     exit(1)
 }
+
+if !explicitHeadless {
+    if hasActiveWindowServerSession() {
+        runCameraViewApp(mode: .localHub(hub: hub, port: port, initialDevice: initialDevice))
+    } else if explicitPreview {
+        fputs("No active macOS GUI session detected; continuing headless on http://127.0.0.1:\(port)/\n", stderr)
+        fflush(stderr)
+    }
+}
+
 RunLoop.main.run()

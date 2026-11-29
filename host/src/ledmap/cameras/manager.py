@@ -200,7 +200,7 @@ class CameraFleetManager:
                 return
         try:
             self._macos_proc = subprocess.Popen(
-                [str(binary), "--port", str(self.macos_cam_port)],
+                [str(binary), "--port", str(self.macos_cam_port), "--headless"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

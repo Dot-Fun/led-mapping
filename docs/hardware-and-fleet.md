@@ -15,11 +15,12 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
 | Endpoint | Method | Behavior |
 |---|---|---|
 | `/health` | `GET` | `{"ok": true}` |
+| `/` or `/view` | `GET` | **macOS only.** Self-contained dark-mode HTML live camera viewfinder (`/preview?device=...`) with camera selector, exact FOV framing grid/crosshair, mirror toggle, and fullscreen support. |
 | `/devices` | `GET` | **macOS only.** `{"devices": [...]}` for all `AVCaptureDevice` video inputs, external cameras sorted ahead of built-in MacBook cameras. Select a specific device on all other routes via `?device=<unique_id>`. |
 | `/info` | `GET` | Returns `id`, `name`, `model`, `platform`, `width`, `height`, `supports_manual_exposure`, `intrinsics` (`fx`, `fy`, `cx`, `cy`, `dist`, `source`). Android & iOS add `hardware_level`, `battery`, `jpeg_orientation`, `device_orientation`, `gravity_cam`, AE/ISO/EV/focus ranges, `current_config` (`api_level` on Android, `os_version` on iOS). macOS adds `unique_id`, `config_locked_by_other_app`. |
 | `/config` | `POST` | Applies JSON settings. Android & iOS: `led_preset`, `auto_preset`, or raw fields (`manual_exposure`, `exposure_time_ns`, `exposure_ms`, `iso`, `ev_compensation`, `ae_lock`, `awb_lock`, `manual_focus`, `focus_distance`, `lens_position` on iOS, `jpeg_quality`). macOS: `ae_lock`, `awb_lock`, `af_lock`, `jpeg_quality` (`0.3..0.98`). Host `lock_all_for_leds()` sends `{"led_preset": true}` to Android & iOS and `{"ae_lock": true, "awb_lock": true, "af_lock": true}` to macOS/HTTP nodes. |
 | `/capture` | `GET` | Returns `image/jpeg`. Android always triggers a fresh `TEMPLATE_STILL_CAPTURE` (3.5 s timeout). iOS & macOS wait via semaphore for `frameSeq + 1` (3.5 s iOS, 3.0 s macOS) unless `?fresh=0` (returns latest buffered frame, used by Studio `/snapshot`). |
-| `/preview` | `GET` | `multipart/x-mixed-replace; boundary=ledcamframe` MJPEG stream (~8 Hz: 125 ms delay Android & iOS, 120 ms macOS). |
+| `/preview` | `GET` | `multipart/x-mixed-replace; boundary=ledcamframe` MJPEG stream (~8 Hz Android & iOS at 125 ms delay; ~10 Hz macOS at 100 ms delay). |
 
 ### Protocol Headers
 
@@ -33,7 +34,7 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
 
 `CameraFleetManager` runs four automatic discovery paths plus manual add:
 
-1. **Local macOS bridge (`local`):** On startup, spawns `macos-cam/.build/{release,debug}/macos-cam --port 8781` if nothing is bound on `:8781`, waits up to 2 s, and polls `GET /devices`.
+1. **Local macOS bridge (`local`):** On startup, spawns `macos-cam/.build/{release,debug}/macos-cam --port 8781 --headless` if nothing is bound on `:8781`, waits up to 2 s, and polls `GET /devices`.
 2. **mDNS (`wifi`):** Browses `_ledcam._tcp.local.` (registered by Android `DiscoveryBeacon` via `NsdManager` and iOS `CameraHttpServer` via `NWListener.Service`).
 3. **UDP `:8089` broadcast beacons (`wifi`):** Listens on `0.0.0.0:8089` (`SO_REUSEADDR` + `SO_REUSEPORT`) for broadcasts to `255.255.255.255:8089` (preferring the actual UDP packet source IP `addr[0]` over self-reported `payload["ip"]`, since phones with VPN/cellular can advertise unreachable addresses):
    - `type: "ledcam_beacon"` (Android & iOS, every 2.0 s) → `register_http_camera("http://<ip>:<port>", transport="wifi")`.
@@ -125,16 +126,22 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 ## 3. macOS Camera Bridge (`macos-cam/`)
 
 - **Build:** SwiftPM (`swift-tools-version: 5.9`, macOS 13+). Run `cd macos-cam && swift build -c release` → `macos-cam/.build/release/macos-cam`.
-- **Capture pipeline (`Sources/main.swift`):** `AVCaptureSession` + `AVCaptureVideoDataOutput` (`32BGRA`, `alwaysDiscardsLateVideoFrames = true`), GPU `CIContext` → JPEG encoded **on demand** (immediately when a `/capture` waiter is queued, throttled to ~7 Hz while `/preview` was requested within 2 s, and skipped completely when idle to keep idle CPU near ~1%). Estimates ~68° horizontal FOV intrinsics (`fx = fy = w / (2 * tan(34°))`, `dist = [0,0,0,0,0]`, `source = "estimated_fov"`) until refined by ChArUco or bundle adjustment.
+- **Capture pipeline (`Sources/main.swift`):** `AVCaptureSession` + `AVCaptureVideoDataOutput` (`32BGRA`, `alwaysDiscardsLateVideoFrames = true`), GPU `CIContext` → JPEG encoded **on demand** (immediately when a `/capture` waiter is queued, throttled to ~10 Hz while `/preview` was requested within 2 s, and skipped completely when idle to keep idle CPU near ~1%). Estimates ~68° horizontal FOV intrinsics (`fx = fy = w / (2 * tan(34°))`, `dist = [0,0,0,0,0]`, `source = "estimated_fov"`) until refined by ChArUco or bundle adjustment.
+- **Native & web camera viewfinder (`Sources/CameraViewWindow.swift`, `Sources/WebViewHTML.swift`):**
+  - By default when a desktop GUI session (`CGSessionCopyCurrentDictionary()`) is active (and `--headless`/`--no-preview` is not passed), `macos-cam` opens a dark-room-friendly native AppKit `NSWindow` backed directly by `AVCaptureVideoPreviewLayer` (`resizeAspect`, zero cropping) with camera picker, exact FOV boundary + rule-of-thirds/crosshair overlay (`Grid`), horizontal `Mirror`, and always-on-top `Pin`. Gracefully stays headless when no WindowServer session is active.
+  - `--viewer <base_url>` opens only the native AppKit viewfinder streaming MJPEG from an already-running `macos-cam` HTTP bridge (touching no `AVFoundation`/TCC state); closing the viewer window exits only the viewer while leaving the background bridge running.
+  - `GET /` (and `GET /view`) serves the matching self-contained HTML viewfinder in any browser.
+  - Local Studio (`CameraFleetManager`) spawns `macos-cam --port 8781 --headless`. Optional `--device <unique_id|name>` picks the initial preview camera.
 - **EMEET STUDIO `lockForConfiguration` fallback:** Probes `device.lockForConfiguration()` on init, `/devices`, and `/config`. If another app (e.g., EMEET STUDIO controlling an EMEET PIXY) owns hardware config, `macos-cam` sets `config_locked_by_other_app = true` and `supports_manual_exposure = false`, keeps streaming frames normally, and returns HTTP `200` on `/config` with `{"ok": true, "applied_hardware_config": false, "config_locked_by_other_app": true, ...}`.
 - **LAN discovery beacon:** `MacOSDiscoveryBeacon` broadcasts `type: "ledcam_macos_host"` (`host_name`, `ip`, `port`, `platform: "macos"`, `device_count`) to `255.255.255.255:8089` every 2.5 s (skipping `127.*` and `169.254.*`).
 - **Remote MacBook deployment (`scripts/deploy-macos-cam.sh`):**
   ```bash
-  scripts/deploy-macos-cam.sh sb1 [port]   # default port 8781
+  scripts/deploy-macos-cam.sh sb1 [port] [--headless]   # default port 8781
   ```
-  Builds release binary if absent, `scp`s to `<host>:~/ledmap-macos-cam`, and queries `AVCaptureDevice.authorizationStatus(for: .video).rawValue` over SSH:
-  - **One-time desktop TCC approval:** If `rawValue != 3` (`.authorized`), macOS blocks headless SSH camera authorization. Open Terminal **once on that Mac's desktop GUI**, run `~/ledmap-macos-cam --port <port>`, and click **Allow** on the Camera prompt.
-  - Once `rawValue == 3`, re-running the script starts it headless (`nohup ~/ledmap-macos-cam --port <port> >/tmp/ledmap-macos-cam.log 2>&1 &`) and verifies `GET /devices`. On Tailscale-only hosts, register via Studio `POST /api/cameras/add` (`http://<tailscale-ip>:<port>`).
+  Builds release binary, atomically copies it to `<host>:~/ledmap-macos-cam`, and queries `AVCaptureDevice.authorizationStatus(for: .video).rawValue` + `/health` over SSH:
+  - **One-time desktop TCC approval:** If `rawValue != 3` (`.authorized`) and no bridge is running on `<port>`, macOS blocks headless SSH camera authorization. Open Terminal **once on that Mac's desktop GUI**, run `~/ledmap-macos-cam --port <port>`, and click **Allow** on the Camera prompt (opening the live Camera View window automatically).
+  - If `rawValue == 3`, the script starts the bridge headless (`nohup ~/ledmap-macos-cam --port <port> --headless >/tmp/ledmap-macos-cam.log 2>&1 </dev/null &`), verifies `/health`, and (unless `--headless`) bootstraps an ephemeral Aqua LaunchAgent (`com.ledmapping.macos-cam-view` in `/tmp/com.ledmapping.macos-cam-view.<uid>.plist`) running `~/ledmap-macos-cam --viewer http://127.0.0.1:<port>` into `gui/<uid>` (falling back to `open http://127.0.0.1:<port>/` if `launchctl` fails, or staying headless if no GUI session is logged in).
+  - If `rawValue != 3` over SSH but a desktop-launched bridge is already serving `/health` on `<port>`, the script preserves that bridge's desktop TCC permission and still launches/refreshes the Aqua Camera View window (`--viewer`). On Tailscale-only hosts, register via Studio `POST /api/cameras/add` (`http://<tailscale-ip>:<port>`).
 
 ---
 
