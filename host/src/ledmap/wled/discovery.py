@@ -1,14 +1,31 @@
-"""mDNS + HTTP /json/info discovery for all WLED controllers on the LAN."""
+"""Performant, lock-aware mDNS + WLED /json/nodes discovery for LAN controllers."""
 from __future__ import annotations
 
 import asyncio
-import socket
-from typing import Callable
+import inspect
+import logging
+from typing import Awaitable, Callable
 
 import httpx
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from ledmap.models import LEDDescriptor, WLEDController
+
+logger = logging.getLogger("ledmap.wled.discovery")
+
+
+def _norm_mac(mac: str) -> str:
+    return (mac or "").strip().lower().replace(":", "").replace("-", "")
+
+
+def _controller_key(mac: str, ip: str) -> str:
+    nmac = _norm_mac(mac)
+    return nmac if nmac else ip.strip()
+
+
+def _subnet_prefix(ip: str) -> str:
+    parts = ip.strip().split(".")
+    return ".".join(parts[:3]) if len(parts) == 4 else ""
 
 
 class _WLEDListener(ServiceListener):
@@ -25,83 +42,284 @@ class _WLEDListener(ServiceListener):
         pass
 
     def _handle(self, zc: Zeroconf, type_: str, name: str) -> None:
-        info = zc.get_service_info(type_, name, timeout=1500)
-        if not info:
-            return
+        instance = name.replace(f".{type_}", "")
+        linst = instance.lower()
+        is_wled_type = "_wled." in type_.lower()
+        if not is_wled_type and not any(tok in linst for tok in ("wled", "ammo", "perl", "esp")):
+            info = zc.get_service_info(type_, name, timeout=1000)
+            if not info:
+                return
+            server = (info.server or "").lower()
+            if not any(tok in server for tok in ("wled", "ammo", "perl", "esp")):
+                return
+        else:
+            info = zc.get_service_info(type_, name, timeout=1500)
+            if not info:
+                return
         addrs = info.parsed_addresses()
         if not addrs:
             return
-        instance = name.replace(f".{type_}", "")
-        if "wled" in instance.lower() or "wled" in (info.server or "").lower():
-            self._on_candidate(instance, addrs[0])
+        # Prefer IPv4 addresses for WLED HTTP / DDP
+        ipv4 = [a for a in addrs if ":" not in a]
+        target_ip = ipv4[0] if ipv4 else addrs[0]
+        self._on_candidate(instance, target_ip)
 
 
 class WLEDRegistry:
-    """Maintains the live list of WLED controllers on the local network."""
+    """Maintains the live list of WLED controllers on the local network.
 
-    def __init__(self) -> None:
+    Three-tier discovery when watching (active scene unlocked):
+      1. Passive event-driven mDNS (`_wled._tcp.local.` + `_http._tcp.local.`).
+      2. Dynamic WLED `/json/nodes` gossip (~1 seed GET per discovered `/24` subnet every 5 s).
+      3. Lightweight heartbeat of already-known controllers every 10 s (60 s offline debounce).
+
+    When stopped (active scene locked), mDNS browsers and background tasks are completely
+    shut down (0% CPU, 0 background packets) while preserving known controllers & online baseline.
+    """
+
+    def __init__(
+        self,
+        *,
+        gossip_interval_sec: float = 5.0,
+        heartbeat_interval_sec: float = 10.0,
+        offline_miss_threshold: int = 6,
+        startup_warmup_sec: float = 3.5,
+        enable_mdns: bool = True,
+    ) -> None:
         self.controllers: dict[str, WLEDController] = {}
+        self.gossip_interval_sec = gossip_interval_sec
+        self.heartbeat_interval_sec = heartbeat_interval_sec
+        self.offline_miss_threshold = max(1, int(offline_miss_threshold))
+        self.startup_warmup_sec = max(0.0, float(startup_warmup_sec))
+        self.enable_mdns = enable_mdns
+
+        self.on_controller_online: Callable[[WLEDController, bool], Awaitable[None] | None] | None = None
+        self.on_online_baseline_changed: Callable[[list[str]], Awaitable[None] | None] | None = None
+        self.default_selected_fn: Callable[[WLEDController, bool], bool] | None = None
+
         self._zc: Zeroconf | None = None
-        self._browser: ServiceBrowser | None = None
+        self._browsers: list[ServiceBrowser] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending_ips: set[str] = set()
+        self._watching: bool = False
+        self._armed: bool = False
+        self._online_keys: set[str] = set()
+        self._missed_checks: dict[str, int] = {}
+        self._gossip_task: asyncio.Task[None] | None = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._arm_task: asyncio.Task[None] | None = None
+        self._http_client: httpx.AsyncClient | None = None
 
-    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+    @property
+    def is_watching(self) -> bool:
+        return self._watching
+
+    @property
+    def is_armed(self) -> bool:
+        return self._armed
+
+    def online_macs_snapshot(self) -> list[str]:
+        return sorted(self._online_keys)
+
+    def seed_known_baseline(
+        self,
+        controllers: list[WLEDController] | None = None,
+        online_macs: list[str] | None = None,
+    ) -> None:
+        """Seed saved scene controllers (for locked playback) & last-known-online MAC baseline."""
+        if controllers:
+            for c in controllers:
+                existing_id = self._find_existing_id(c.mac, c.ip, c.id)
+                if existing_id is None:
+                    self.controllers[c.id] = c.model_copy(deep=True)
+        if online_macs:
+            for m in online_macs:
+                nm = _norm_mac(m)
+                if nm:
+                    self._online_keys.add(nm)
+
+    def start(self, loop: asyncio.AbstractEventLoop, *, armed_immediately: bool = False) -> None:
+        """Start passive mDNS + dynamic `/json/nodes` gossip + known-box heartbeat."""
+        if self._watching:
+            return
         self._loop = loop
-        try:
-            self._zc = Zeroconf()
-            listener = _WLEDListener(self._on_mdns_candidate)
-            self._browser = ServiceBrowser(self._zc, "_http._tcp.local.", listener)
-        except Exception:
-            pass
+        self._watching = True
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=2.5)
+
+        if armed_immediately or self.startup_warmup_sec <= 0:
+            self._armed = True
+        else:
+            self._armed = False
+            self._arm_task = loop.create_task(self._arm_after_warmup(), name="wled-arm")
+
+        if self.enable_mdns:
+            try:
+                self._zc = Zeroconf()
+                listener = _WLEDListener(self._on_mdns_candidate)
+                self._browsers = [
+                    ServiceBrowser(self._zc, "_wled._tcp.local.", listener),
+                    ServiceBrowser(self._zc, "_http._tcp.local.", listener),
+                ]
+            except Exception as exc:
+                logger.debug("mDNS startup error: %r", exc)
+                self._zc = None
+                self._browsers = []
+
+        self._gossip_task = loop.create_task(self._gossip_loop(), name="wled-gossip")
+        self._heartbeat_task = loop.create_task(self._heartbeat_loop(), name="wled-heartbeat")
 
     def stop(self) -> None:
+        """Completely stop mDNS & background tasks while preserving known controllers & baseline."""
+        self._watching = False
+        for attr in ("_arm_task", "_gossip_task", "_heartbeat_task"):
+            task = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
         try:
             if self._zc:
                 self._zc.close()
         except Exception:
             pass
         self._zc = None
-        self._browser = None
+        self._browsers = []
+
+    async def aclose(self) -> None:
+        self.stop()
+        if self._http_client is not None and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+        self._http_client = None
+
+    async def _arm_after_warmup(self) -> None:
+        try:
+            await asyncio.sleep(self.startup_warmup_sec)
+            if self._watching:
+                self._armed = True
+                await self._emit_baseline_changed()
+        except asyncio.CancelledError:
+            pass
 
     def _on_mdns_candidate(self, instance: str, ip: str) -> None:
-        if self._loop and ip not in self._pending_ips:
+        if not self._watching or not self._loop:
+            return
+        if ip not in self._pending_ips:
             self._pending_ips.add(ip)
             asyncio.run_coroutine_threadsafe(self.probe_ip(ip, hint_id=instance), self._loop)
 
-    async def probe_ip(self, ip: str, hint_id: str | None = None) -> WLEDController | None:
+    def _find_existing_id(self, mac: str, ip: str, hint_id: str | None) -> str | None:
+        nmac = _norm_mac(mac)
+        if nmac:
+            for cid, c in self.controllers.items():
+                if _norm_mac(c.mac) == nmac:
+                    return cid
+        if hint_id and hint_id in self.controllers:
+            return hint_id
+        if ip:
+            for cid, c in self.controllers.items():
+                if c.ip == ip and (not nmac or not _norm_mac(c.mac)):
+                    return cid
+        return None
+
+    async def _emit_baseline_changed(self) -> None:
+        cb = self.on_online_baseline_changed
+        if cb is None:
+            return
         try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                r = await client.get(f"http://{ip}/json/info")
-                if r.status_code != 200:
-                    return None
-                data = r.json()
-                if "leds" not in data:
-                    return None
-                max_pin_leds = 0
-                bus_lengths: list[int] = []
-                try:
-                    rcfg = await client.get(f"http://{ip}/json/cfg", timeout=2.0)
-                    if rcfg.status_code == 200:
-                        buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
-                        for b in buses:
-                            try:
-                                blen = int(b.get("len", 0))
-                                if blen > 0:
-                                    bus_lengths.append(blen)
-                                    max_pin_leds = max(max_pin_leds, blen)
-                            except (TypeError, ValueError):
-                                pass
-                except Exception:
-                    pass
+            res = cb(self.online_macs_snapshot())
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("on_online_baseline_changed callback error: %r", exc)
+
+    async def _emit_controller_online(self, ctrl: WLEDController, is_new_event: bool) -> None:
+        cb = self.on_controller_online
+        if cb is None:
+            return
+        try:
+            res = cb(ctrl, is_new_event)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("on_controller_online callback error: %r", exc)
+
+    async def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
+        if self._http_client is not None and not self._http_client.is_closed:
+            return self._http_client, False
+        return httpx.AsyncClient(timeout=2.5), True
+
+    async def probe_ip(
+        self,
+        ip: str,
+        hint_id: str | None = None,
+        *,
+        allow_announce: bool = True,
+        mark_offline_on_error: bool = True,
+    ) -> WLEDController | None:
+        client, owns_client = await self._get_client()
+        try:
+            r = await client.get(f"http://{ip}/json/info", timeout=2.5)
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            if not isinstance(data, dict) or "leds" not in data:
+                return None
+            max_pin_leds = 0
+            bus_lengths: list[int] = []
+            try:
+                rcfg = await client.get(f"http://{ip}/json/cfg", timeout=2.0)
+                if rcfg.status_code == 200:
+                    buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
+                    for b in buses:
+                        try:
+                            blen = int(b.get("len", 0))
+                            if blen > 0:
+                                bus_lengths.append(blen)
+                                max_pin_leds = max(max_pin_leds, blen)
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:
+                pass
+
             mac = str(data.get("mac", ""))
-            cid = hint_id or (f"wled-{mac[-6:]}" if len(mac) >= 6 else f"wled-{ip}")
+            existing_id = self._find_existing_id(mac, ip, hint_id)
+            cid = existing_id or hint_id or (f"wled-{_norm_mac(mac)[-6:]}" if len(_norm_mac(mac)) >= 6 else f"wled-{ip}")
             prev = self.controllers.get(cid)
             led_count = int(data.get("leds", {}).get("count", 0))
             if max_pin_leds <= 0 and prev is not None and prev.max_pin_leds > 0:
                 max_pin_leds = prev.max_pin_leds
             if not bus_lengths and prev is not None and prev.bus_lengths:
                 bus_lengths = list(prev.bus_lengths)
+
+            key = _controller_key(mac, ip)
+            was_online = key in self._online_keys
+            self._missed_checks[key] = 0
+            self._online_keys.add(key)
+
+            is_new_event = bool(allow_announce and self._armed and not was_online)
+
+            if prev is not None:
+                selected = prev.selected
+                # If a controller went offline and newly reconnected, or wasn't seen before, keep its
+                # existing selection unless it was never part of a baseline and default_selected_fn says True
+                bridge_only = prev.bridge_only
+            else:
+                if self.default_selected_fn is not None:
+                    stub = WLEDController(
+                        id=cid,
+                        name=str(data.get("name", cid)),
+                        ip=ip,
+                        led_count=led_count,
+                        mac=mac,
+                    )
+                    selected = bool(self.default_selected_fn(stub, is_new_event))
+                else:
+                    selected = True
+                bridge_only = False
+
             ctrl = WLEDController(
                 id=cid,
                 name=str(data.get("name", cid)),
@@ -110,20 +328,128 @@ class WLEDRegistry:
                 version=str(data.get("ver", "")),
                 arch=str(data.get("arch", "esp32")),
                 online=True,
-                selected=prev.selected if prev is not None else True,
+                selected=selected,
                 mac=mac,
-                bridge_only=prev.bridge_only if prev is not None else False,
+                bridge_only=bridge_only,
                 max_pin_leds=max_pin_leds,
                 bus_lengths=bus_lengths,
             )
             self.controllers[cid] = ctrl
+
+            if not was_online:
+                await self._emit_baseline_changed()
+                await self._emit_controller_online(ctrl, is_new_event)
+
             return ctrl
         except Exception:
-            if hint_id and hint_id in self.controllers:
+            if mark_offline_on_error and hint_id and hint_id in self.controllers:
                 self.controllers[hint_id].online = False
             return None
         finally:
             self._pending_ips.discard(ip)
+            if owns_client:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+    async def poll_nodes_gossip_once(self) -> list[WLEDController]:
+        """Query `/json/nodes` on at most one controller per discovered `/24` subnet."""
+        seeds_by_subnet: dict[str, WLEDController] = {}
+        for c in self.controllers.values():
+            sub = _subnet_prefix(c.ip)
+            if not sub:
+                continue
+            prev = seeds_by_subnet.get(sub)
+            if prev is None or (c.online and not prev.online):
+                seeds_by_subnet[sub] = c
+
+        if not seeds_by_subnet:
+            return []
+
+        client, owns_client = await self._get_client()
+        discovered: list[WLEDController] = []
+        try:
+            peer_ips: set[str] = set()
+            online_ips = {c.ip for c in self.controllers.values() if c.online and _controller_key(c.mac, c.ip) in self._online_keys}
+
+            async def _fetch_nodes(seed: WLEDController) -> None:
+                try:
+                    r = await client.get(f"http://{seed.ip}/json/nodes", timeout=2.0)
+                    if r.status_code != 200:
+                        return
+                    nodes = r.json().get("nodes") or []
+                    for node in nodes:
+                        if not isinstance(node, dict):
+                            continue
+                        nip = str(node.get("ip") or "").strip()
+                        if nip and nip not in online_ips and nip not in self._pending_ips:
+                            peer_ips.add(nip)
+                except Exception:
+                    pass
+
+            await asyncio.gather(*(_fetch_nodes(s) for s in seeds_by_subnet.values()))
+
+            if peer_ips:
+                results = await asyncio.gather(
+                    *(self.probe_ip(ip) for ip in sorted(peer_ips)),
+                    return_exceptions=True,
+                )
+                for res in results:
+                    if isinstance(res, WLEDController):
+                        discovered.append(res)
+            return discovered
+        finally:
+            if owns_client:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+    async def heartbeat_known_once(self) -> None:
+        """Probe already-known controllers and apply offline debounce before clearing online baseline."""
+        known = list(self.controllers.values())
+        if not known:
+            return
+
+        async def _check_one(c: WLEDController) -> None:
+            key = _controller_key(c.mac, c.ip)
+            res = await self.probe_ip(c.ip, hint_id=c.id, mark_offline_on_error=False)
+            if res is None:
+                misses = self._missed_checks.get(key, 0) + 1
+                self._missed_checks[key] = misses
+                if misses >= self.offline_miss_threshold:
+                    if c.online or key in self._online_keys:
+                        c.online = False
+                        self._online_keys.discard(key)
+                        logger.info(
+                            "WLED offline after %d missed checks: %s (%s)",
+                            misses,
+                            c.name,
+                            c.ip,
+                        )
+                        await self._emit_baseline_changed()
+
+        await asyncio.gather(*(_check_one(c) for c in known), return_exceptions=True)
+
+    async def _gossip_loop(self) -> None:
+        try:
+            # Tiny delay so mDNS can deliver first seeds on startup, then immediate gossip check
+            await asyncio.sleep(0.35)
+            while self._watching:
+                await self.poll_nodes_gossip_once()
+                await asyncio.sleep(self.gossip_interval_sec)
+        except asyncio.CancelledError:
+            pass
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            await asyncio.sleep(self.heartbeat_interval_sec)
+            while self._watching:
+                await self.heartbeat_known_once()
+                await asyncio.sleep(self.heartbeat_interval_sec)
+        except asyncio.CancelledError:
+            pass
 
     async def refresh_all(self) -> list[WLEDController]:
         tasks = [self.probe_ip(c.ip, hint_id=c.id) for c in list(self.controllers.values())]

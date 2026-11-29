@@ -159,11 +159,22 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 
 ## 4. WLED Fleet & DDP (`host/src/ledmap/wled/` + `rust-engine/`)
 
-### WLED Discovery (`wled/discovery.py`)
+### WLED Discovery & Voice Announcer (`wled/discovery.py`, `wled/announcer.py`)
 
-- `WLEDRegistry` browses mDNS `_http._tcp.local.` via `zeroconf`, filters service instances or hostnames containing `wled` (case-insensitive), and probes `GET http://<ip>/json/info` (2.5 s timeout, requires `"leds"` key).
-- Reads `name`, `leds.count`, `ver`, `arch`, `mac` (controller ID = mDNS instance, else `wled-<mac[-6:]>` or `wled-<ip>`). Add unadvertised IPs via `POST /api/controllers/add`.
+- **Three-tier lock-aware discovery (`WLEDRegistry` in `wled/discovery.py`):** Runs whenever the active scene is unlocked and shuts down completely when the active scene is locked (closing Zeroconf browsers and canceling background tasks for 0% CPU and 0 background packets while preserving known controllers and the online MAC baseline for locked playback and immediate arming on unlock):
+  1. **Passive mDNS:** Browses both `_wled._tcp.local.` and `_http._tcp.local.` via `zeroconf` (`_http._tcp` filters service instance names or server hostnames containing `wled`, `ammo`, `perl`, or `esp`, case-insensitive), preferring IPv4 addresses.
+  2. **Dynamic `/json/nodes` gossip (`poll_nodes_gossip_once`):** Every `5.0 s`, queries `GET http://<seed-ip>/json/nodes` on at most one controller per discovered `/24` subnet (preferring an online seed) and probes any newly reported peer IPs.
+  3. **Known-box heartbeat & offline debounce (`heartbeat_known_once`):** Every `10.0 s`, probes already-known controllers and requires `6` consecutive missed checks (`60 s` offline debounce) before marking a controller `online = False` and clearing it from `_online_keys` so transient Wi-Fi blips do not trigger false re-announcements.
+- **Probing, MAC deduplication & baseline persistence:** `probe_ip()` reads `GET http://<ip>/json/info` (`2.5 s` timeout, requires `"leds"` key) and `GET http://<ip>/json/cfg` (`2.0 s` timeout, extracts `hw.led.ins` `bus_lengths` and `max_pin_leds`), deduplicating controllers by normalized MAC (`_norm_mac`, falling back to `hint_id` or IP). Controller ID resolves to the existing deduplicated ID, else the mDNS instance, else `wled-<mac[-6:]>` or `wled-<ip>`. Cold starts wait `3.5 s` (`startup_warmup_sec`) before arming new-controller announcements; once armed (or restored via `seed_known_baseline` from `StudioSettings.last_online_wled_macs`), newly online or reconnected controllers invoke `on_online_baseline_changed` and `on_controller_online(ctrl, is_new_event)`. Add unadvertised IPs via `POST /api/controllers/add`.
 - `build_led_table(selected_only=True)` assigns contiguous `global_id`s across selected online controllers sorted by lowercase name.
+- **Voice announcer (`WLEDAnnouncer` in `wled/announcer.py`):** Serialized `asyncio.Queue` worker that speaks newly discovered or reconnected controllers aloud (`"<name> online."`) using `format_name_for_speech()` (strips `wled-` prefixes, splits letter/digit runs like `AMMO6` → `Ammo 6`, and falls back to reverse DNS when the WLED name is `"WLED"`).
+  - **Environment variables:**
+    - `LEDMAP_TTS_URL` (default `http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?format=wav`) — local Qwen3-TTS WAV synthesis endpoint.
+    - `LEDMAP_TTS_BLEEP_PATH` (default `~/.claude/custom/sounds/terran_advisor_bleep.mp3`) — optional pre-speech chime played before synthesized audio when present.
+    - `LEDMAP_TTS_PLAYER_SOCK` (default `~/.claude/custom/tts-player/player.sock`) — Unix socket for serialized `tts-player` audio playback (`<path>\t<volume>\t<rate>\n`).
+    - `LEDMAP_TTS_RATE` (default `1.5`) — playback speed multiplier for synthesized speech.
+    - `LEDMAP_MUTE_TTS` (`1`/`true`/`yes`/`on` mutes, `0`/`false`/`no`/`off` unmutes; defaults to muted under `PYTEST_CURRENT_TEST`).
+  - **Fallbacks:** When `tts-player` is unavailable, plays audio clips with `afplay` (`-v`, `--rate`) on macOS or `paplay` / `aplay` on Linux; when local TTS HTTP synthesis is unavailable, falls back to system speech (`say` → `spd-say` → `espeak-ng` → `espeak`) or silent no-op.
 
 ### DDP v1 Packet Framing & Low-Latency Streaming (`wled/ddp.py`, `wled/optimize.py`)
 

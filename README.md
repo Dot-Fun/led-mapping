@@ -16,9 +16,9 @@
 
 # 3D Multi-Camera WLED Mapping Studio
 
-Mapping randomly strung LEDs in 3D usually turns into a weekend of pain. You light one pixel at a time, wait ten minutes per camera angle, lose half the string to window reflections, and still end up with one controller that refuses to line up with the rest of the room.
+Mapping randomly strung LEDs in 3D usually turns into a weekend of pain. You light one pixel at a time, wait ten minutes per camera angle, lose half the string to window reflections, and start over from scratch the first time a strand shifts or you plug in another box.
 
-This repo skips all of that. Point whatever cameras you already own—iPhones, Android phones, MacBooks, USB 4K webcams—at any number of stock ESP32 WLED controllers on your network. Each scan round encodes every LED in ~2 seconds using a DC-balanced ternary error-correcting code over $\mathrm{GF}(3)$, strips out reflections with Strip Viterbi DP, solves true 3D coordinates with sparse bundle adjustment, and drives every controller in lockstep as one 3D canvas over UDP DDP (`:4048`).
+This repo skips all of that. Point whatever cameras you already own—iPhones, Android phones, MacBooks, USB 4K webcams—at any number of stock ESP32 WLED controllers on your network. Each scan round encodes every LED in ~2 seconds using a DC-balanced ternary error-correcting code over $\mathrm{GF}(3)$, strips out reflections with Strip Viterbi DP, solves true 3D coordinates with hardened multi-round bundle adjustment, patches living scenes in seconds without disturbing untouched lights, and drives every controller in lockstep as one 3D canvas over UDP DDP (`:4048`).
 
 We built it at [dotfun](https://www.dotfun.co) to map living rooms, staircases, whole houses, and trees in the woods without buying proprietary hardware or flashing custom WLED firmware.
 
@@ -28,12 +28,13 @@ We built it at [dotfun](https://www.dotfun.co) to map living rooms, staircases, 
 
 Most optical mappers flash binary on/off codes that pump camera auto-exposure, or they scan one LED at a time until your battery dies. We took a different call:
 
-1. **Every LED flashes pure R, G, or B in ~2 seconds.** A systematic linear code over $\mathrm{GF}(3)$ with minimum Hamming distance $d_{\min} \ge 3$ corrects single-frame errors and keeps ~33/33/33% RGB balance across every frame so unlocked cameras don't pump exposure. For up to 727 LEDs, that's 9 frames; for ~59,000 LEDs, that's 13 frames.
-2. **Decode first, localize second.** Instead of guessing blob centroids first and losing overlapping LEDs, the host calibrates a 3×3 camera color-crosstalk matrix, discards ambient lamps and lit walls with a temporal chromatic-swing mask, decodes every active pixel in one vectorized pass, and unmixes tight multi-LED overlaps with bounded NNLS.
-3. **Walk around with any phone to close gaps.** Fixed cameras handle the backbone. Walk around with an iPhone (zero-install Safari Web Cam or native `ios-cam`) or Android phone, tap **SCAN ROUND** right on the phone, and add new angles. All connected phones lock out controls during a scan and announce start/completion with audio cues so nobody moves a tripod mid-capture. The solver enforces scale-adaptive baseline and parallax guards (`min(0.25, max(0.03, 0.04 * cam_span))` + `min_parallax_deg >= 5°`), stitches overlapping rooms with robust RANSAC `Sim(3)` consensus, and lets you click any solved camera cone in 3D to delete a bad shot and re-solve cleanly.
-4. **Auto-level and paint the blind spots.** iPhones and Android phones stream hardware gravity vectors so the 3D scene lands upright instead of tilted. Hit **Paint Unmapped** (`P`) and every mapped LED switches **OFF** while every unmapped LED lights up **bright RED** (held continuously over DDP so WLED never times out)—making missed spots obvious in the dark.
-5. **Drive every WLED controller in lockstep as one 3D canvas.** Studio runs a dedicated real-time DDP thread (`ddp-rt`) with a continuous integrated speed clock (no phase jumps when dragging Speed), Best-Effort UDP (`IP_TOS = 0x00`) with paced pre-load, **Auto-Sync FPS** matched to your slowest controller's WS2812B bus, and **WS2812B bus-latch phase alignment** so short and long strips update at the same millisecond. Built-in 1-click tools optimize WLED `/json/cfg`, trim oversized ghost LEDs per GPIO pin (losslessly remapping saved scan rounds), and export non-locking 2D `/ledmap.json` fallbacks. Custom Python shaders hot-reload from `host/effects_custom/`, and a standalone Rust binary (`ledmap-rt`) blasts zero-jitter DDP frames at ~0.32 ms per 2,000-LED frame.
-6. **Multi-scene ready & live-synced across browsers.** Switch, cycle, create, rename, or delete saved venues from the Top HUD **Scene Picker**. Active scene, per-scene shader/speed/brightness/FPS, and shared UI settings persist across browser refreshes and server restarts, syncing live across every open browser window over `/ws` with zero-re-render binary WebSocket 3D previews.
+1. **DC-balanced ternary ECC + Decode-First NNLS unmixing.** Every LED flashes pure R, G, or B in ~2 seconds using a systematic linear code over $\mathrm{GF}(3)$ with minimum Hamming distance $d_{\min} \ge 3$ (9 frames up to 727 LEDs; 13 frames up to ~59,000 LEDs) that holds ~33/33/33% RGB balance across every frame so unlocked cameras don't pump exposure. The host calibrates a 3×3 color-crosstalk matrix, rejects static lamps and lit walls with a temporal chromatic-swing mask, decodes every active pixel in one vectorized pass, unmixes tight overlapping LEDs with bounded NNLS, and automatically runs strided recovery passes when milky silicone neon or dense COB strips blend together.
+2. **Multi-round 3D solver with post-merge hardening & gravity auto-leveling.** Walk around with any phone and tap **SCAN ROUND** to add angles. The solver enforces scale-adaptive baseline and parallax guards (`min(0.25, max(0.03, 0.04 * cam_span))` + `min_parallax_deg >= 5°`), rejects mirror/glass ghost detections with Strip Viterbi DP, stitches separate rooms with robust RANSAC `Sim(3)` consensus (with optional movable **Temp Bridge** controllers), and runs post-merge per-bus jump-spike pruning plus a multi-round isolated 2-view singleton guard so bad cross-room rays never survive. Hardware IMU gravity vectors from Android and iOS—plus 1-click RANSAC vertical-plane auto-leveling—land every zone upright instead of tilted. Click any solved camera frustum in 3D to delete a bad shot and re-solve cleanly.
+3. **Paint Unmapped (`P`) & 3D Coverage Mode.** Hit **Paint Unmapped** (`P`) and Studio takes over the physical strings over DDP (held continuously via a `0.8 s` keepalive so WLED's live timeout never reverts it): **unmapped LEDs glow bright RED**, **interpolated LEDs glow bright BLUE**, and **measured + temporary bridge LEDs switch OFF**. The 3D **Coverage** view mirrors that ground truth in real time (**green = measured**, **blue = interpolated**), making missed corners obvious in the dark.
+4. **Living-scene updates (`Update / Patch Scene`).** Real installations change. Switch scan mode to **Update / Patch Scene** (`patch_update`) or `delta_ternary` and the fast anchored patch solver (~1–2 s) freezes all untouched measured LEDs in place while automatically detecting newly added LEDs and fallen or moved strings (`> 15 px` across 2+ views with `>= 5°` parallax). At scan start, Studio also refreshes live WLED gossip and hardware lengths—backing up `project.json` before shrinking, compacting shrunken tails, growing expanded pins, and appending newly selected boxes at `max(global_id) + 1`. Need to redo or retire a box? Use 1-click **`Re-map`** on a single controller (untouched boxes stay frozen) or **`Remove`** to drop a retired/offline controller cleanly with zero scans.
+5. **Multi-scene picker, scene lock & duplicate.** Switch, create, rename, duplicate, lock, or delete saved venues from the Top HUD **Scene Picker**. Locking a scene protects it with `423 Locked` against accidental scans, round edits, controller removals, or deletion—while still allowing 3D playback, Paint Unmapped, Duplicate, and Re-Solve. Active scene, per-scene shader/speed/brightness/FPS, and shared UI settings persist across refreshes and restarts, syncing live across all open browsers over `/ws` with zero-re-render binary WebSocket 3D previews.
+6. **Performant, lock-aware talking WLED monitor.** Studio continuously watches your LAN whenever the active scene is unlocked using passive mDNS (`_wled._tcp` + `_http._tcp`), dynamic WLED `/json/nodes` gossip (~1 seed GET per `/24` subnet every 5 s), and a lightweight 10 s heartbeat with 60 s offline debounce and MAC deduplication. Plug in a new or reconnected WLED controller and Studio pushes a live `/ws` toast and speaks it aloud (`"<name> online."`) via local Qwen3-TTS (`terran-advisor` + optional chime over `tts-player`, configurable via `LEDMAP_TTS_*`, with `afplay` / system speech fallbacks and `LEDMAP_MUTE_TTS=1` mute override). Lock the active scene and the watcher **stops completely (0% CPU, 0 background packets)**—resuming immediately when you unlock.
+7. **Lockstep 3D DDP engine & WLED hardware tools.** A dedicated real-time thread (`ddp-rt`) drives all controllers over Best-Effort UDP (`IP_TOS = 0x00`) with a continuous integrated speed clock (no phase jumps while dragging Speed), **Auto-Sync FPS** matched to your slowest WS2812B bus, and **WS2812B bus-latch phase alignment** so short and long strips update at the same millisecond. Built-in 1-click tools optimize WLED `/json/cfg` (`wifi.sleep`, FPS cap, live no-gc), trim oversized ghost LEDs per GPIO pin (losslessly remapping saved scan rounds), and export non-locking 2D `/ledmap.json` fallbacks. Custom Python shaders hot-reload from `host/effects_custom/`, and the standalone Rust binary (`ledmap-rt`) blasts zero-jitter DDP frames at ~0.32 ms per 2,000-LED frame.
 
 **Stated limits:** Every camera needs to see a few LEDs in common with at least one other view (`>= 8` shared LEDs, fallback `5`) to land in the same 3D zone; disjoint rooms or distant trees solve as separate components until you capture a bridging round (or place a temporary **Temp Bridge** light between them). Reflections on mirrors or glass still need real parallax across at least two physical camera positions to reject cleanly.
 
@@ -43,28 +44,55 @@ Most optical mappers flash binary on/off codes that pump camera auto-exposure, o
 
 | Directory | Stack | What it owns |
 | :--- | :--- | :--- |
-| **[`host/`](host/)** | Python 3.11+ (`uv`), FastAPI, OpenCV, SciPy | WLED mDNS discovery, diagnostics/optimizer/pin-trimmer, latch-aligned UDP DDP (`:4048`) streamer, auto-HTTPS (`:8443`) Safari Web Cam server, camera fleet manager, ternary ECC scanner, multi-round 3D solver + sparse BA, real-time 3D effect engine |
-| **[`web/`](web/)** | Vite, React, TypeScript, Three.js | Full-bleed 3D Studio UI, Top HUD Scene Picker, multi-browser live settings sync, binary WS 3D preview, WLED optimizer & 1-click Trim Pins modal, camera fleet PIP tray, QR onboarding modal, click-to-delete 3D camera frustums |
-| **[`android-cam/`](android-cam/)** | Kotlin, Camera2 (`minSdk 24`) | Android camera node with manual AE/ISO/focus lock (plus EV+AE-lock fallback for older tablets), hardware gravity sensor, on-phone field remote with busy lock & voice alerts, and 1-tap Wi-Fi self-updater |
-| **[`ios-cam/`](ios-cam/)** | Swift, UIKit, `AVFoundation`, `CoreMotion` | Native iOS 15+ camera companion with manual exposure/focus lock, hardware intrinsics, gravity vector, field remote with busy lock & voice alerts, and OTA `.ipa` support |
+| **[`host/`](host/)** | Python 3.11+ (`uv`), FastAPI, OpenCV, SciPy | Lock-aware 3-tier WLED discovery & voice announcer, diagnostics/optimizer/pin-trimmer, latch-aligned UDP DDP (`:4048`) streamer, auto-HTTPS (`:8443`) Safari Web Cam server, camera fleet manager, ternary ECC scanner, hardened multi-round & anchored-patch 3D solver, real-time 3D effect engine |
+| **[`web/`](web/)** | Vite, React, TypeScript, Three.js | Full-bleed 3D Studio UI, Top HUD Scene Picker with lock & duplicate, multi-browser live settings sync, binary WS 3D preview, WLED watch pill / discovery toasts / 1-click `Re-map`, `Remove`, optimizer & Trim Pins modal, camera fleet PIP tray, QR onboarding modal, click-to-delete 3D camera frustums |
+| **[`android-cam/`](android-cam/)** | Kotlin, Camera2 (`minSdk 24`) | Android camera node with manual AE/ISO/focus lock (plus EV+AE-lock fallback for older tablets), hardware gravity sensor, isolated HTTP server (zero CORS, `403` on browser `Origin`), on-phone field remote with busy lock & voice alerts, and 1-tap Wi-Fi self-updater |
+| **[`ios-cam/`](ios-cam/)** | Swift, UIKit, `AVFoundation`, `CoreMotion` | Native iOS 15+ camera companion with manual exposure/focus lock, hardware intrinsics, gravity vector, isolated HTTP server (zero CORS, `403` on browser `Origin`), field remote with busy lock & voice alerts, and OTA `.ipa` support |
 | **[`macos-cam/`](macos-cam/)** | Swift, `AVFoundation`, `AppKit` | Native HTTP camera bridge (`:8781`) + live desktop/web viewfinder for local and remote Macs; tolerates external camera locks (`EMEET STUDIO`) without dropping frames |
 | **[`rust-engine/`](rust-engine/)** | Rust, `rayon` (`ledmap-rt`) | Standalone zero-jitter 3D DDP player and Rayon parallel benchmark |
 
 ---
 
-## Quick Start
+## Quick Start & Security Posture
 
-Start the macOS camera bridge (`:8781`), FastAPI backend (`:8780` HTTP + `:8443` self-signed HTTPS for iPhone Safari Web Cam), and Three.js Studio UI (`:5173`) in one shot:
+Start the macOS camera bridge (`:8781`), FastAPI backend (`:8780` + `:8443`), and Three.js Studio UI (`:5173`) in one shot:
 
 ```bash
 ./scripts/dev.sh
 ```
 
-Then open `http://localhost:5173`. Studio auto-discovers WLED controllers over mDNS, local macOS cameras over `:8781`, and phone cameras over mDNS (`_ledcam._tcp`), UDP broadcast (`:8089`), USB ADB, or HTTPS Web Cam (`/cam`).
+Then open `http://localhost:5173`. Studio auto-discovers WLED controllers (passive mDNS + `/json/nodes` gossip), local macOS cameras over `:8781`, and phone cameras over mDNS (`_ledcam._tcp`), UDP broadcast (`:8089`), USB ADB, or HTTPS Web Cam (`/cam`).
 
-For private tailnet access with a trusted HTTPS certificate (and live-synced multi-device Studio UI), connect Tailscale and run `./scripts/serve-tailnet.sh`. The backend stays on loopback (`127.0.0.1`) with the self-signed `:8443` sidecar disabled, and Tailscale Serve prints the `https://<machine>.<tailnet>.ts.net/` URL—tailnet grants decide who can connect. Direct LAN access is opt-in for isolated trusted networks: `LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh`.
+### Security & Private Tailnet HTTPS
 
-Prefer running each piece by hand?
+Studio is locked down by default and designed to run either locally on loopback or behind Tailscale HTTPS:
+
+- **Loopback-only by default:** FastAPI, Vite, and the local `macos-cam` bridge bind to `127.0.0.1`.
+- **Same-origin browser guard:** Cross-origin HTTP writes are rejected with `403`, cross-origin WebSocket upgrades are closed with `1008`, and forwarded `X-Forwarded-Proto`/`X-Forwarded-Host` headers are strictly validated (`400` on malformed values).
+- **Private Tailnet HTTPS (recommended for multi-device use):** Connect Tailscale and run:
+  ```bash
+  ./scripts/serve-tailnet.sh
+  ```
+  The backend stays on loopback (`127.0.0.1`), disables the self-signed `:8443` sidecar, exports `LEDMAP_PUBLIC_ORIGIN=https://<machine>.<tailnet>.ts.net` for QR codes and `X-Studio-Host` phone callbacks, and lets Tailscale Serve terminate trusted HTTPS—your Tailnet grants decide who can connect.
+- **Isolated mobile camera servers:** Android and iOS camera nodes emit zero CORS headers, reject any request carrying a browser `Origin` header with `403 Forbidden`, and validate `X-Studio-Host` URLs strictly.
+- **Opt-in trusted LAN dev mode:** On an isolated trusted LAN without Tailscale, explicitly opt in to non-loopback binding:
+  ```bash
+  LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh
+  ```
+
+### Voice Monitor Configuration
+
+When the active scene is unlocked, newly discovered or reconnected WLED controllers are announced aloud via `WLEDAnnouncer`. Tune or disable speech with environment variables:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `LEDMAP_TTS_URL` | `http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?format=wav` | Local Qwen3-TTS WAV synthesis endpoint (falls back to `say` / `spd-say` / `espeak-ng` if unreachable) |
+| `LEDMAP_TTS_BLEEP_PATH` | `~/.claude/custom/sounds/terran_advisor_bleep.mp3` | Optional chime played before spoken announcements |
+| `LEDMAP_TTS_PLAYER_SOCK` | `~/.claude/custom/tts-player/player.sock` | Optional serialized `tts-player` Unix socket (falls back to `afplay` / `paplay` / `aplay`) |
+| `LEDMAP_TTS_RATE` | `1.5` | Speech playback speed multiplier |
+| `LEDMAP_MUTE_TTS` | *(unset; auto-muted in pytest)* | Set to `1` to silence host voice alerts while keeping live UI toasts active |
+
+Prefer running each service by hand?
 
 ```bash
 (cd macos-cam && swift build -c release)
@@ -78,24 +106,24 @@ Prefer running each piece by hand?
 
 You shouldn't have to sprint back to a laptop between camera angles.
 
-- **Instant iPhone / Any-Phone Web Cam (zero install):** Click **Add Phone** in Studio's bottom dock and scan the **Instant Web Cam (HTTPS)** QR code (`https://<host-ip>:8443/cam`). Accept the local self-signed cert once in Safari, tap Start Camera, and your phone joins the fleet immediately with live preview, gravity sensing, and field scan buttons.
-- **Android APK over Wi-Fi or USB:** Scan the Wi-Fi `/install` QR code to download and install the native Camera2 APK, or plug in phones with USB debugging and run `./scripts/install-android.sh`. Rebuilding the APK lights up an amber **Update** button on connected Android phones for 1-tap Wi-Fi self-updates.
+- **Instant iPhone / Any-Phone Web Cam (zero install):** Click **Add Phone** in Studio's bottom dock and scan the **Instant Web Cam (HTTPS)** QR code (`https://<machine>.<tailnet>.ts.net/cam` over Tailscale Serve, or `https://<host-ip>:8443/cam` in opt-in LAN mode). Tap Start Camera and your phone joins the fleet immediately with live preview, gravity sensing, and field scan buttons.
+- **Android APK over Wi-Fi or USB:** Scan the `/install` QR code to download and install the native Camera2 APK, or plug in phones with USB debugging and run `./scripts/install-android.sh`. Rebuilding the APK lights up an amber **Update** button on connected Android phones for 1-tap Wi-Fi self-updates.
 - **Native iOS App (`ios-cam/`):** For manual exposure/ISO/focus lock on iPhones, open `ios-cam/LEDMapCam.xcodeproj` in Xcode (or run `./scripts/install-ios.sh --team <TEAM_ID>`).
-- **Trigger scans from the field:** Every phone (Safari Web Cam, Android, and iOS) exposes **SCAN ROUND**, **MAP** (holds unmapped LEDs in red), **Undo**, and **FX** toggle—automatically locking controls across all phones while Studio is busy and playing start/complete voice cues.
+- **Trigger scans from the field:** Every phone (Safari Web Cam, Android, and iOS) exposes **SCAN ROUND**, **MAP** (holds unmapped LEDs RED, interpolated BLUE, measured OFF), **Undo**, and **FX** toggle—automatically locking controls across all phones while Studio is busy and playing start/complete voice cues.
 
 ---
 
 ## Adding Remote Macs
 
-Deploy `macos-cam` to another Mac on your LAN or Tailnet:
+Deploy `macos-cam` to another Mac on your Tailnet or trusted LAN:
 
 ```bash
 ./scripts/deploy-macos-cam.sh <remote-mac> 8781
 ```
 
-When launched on a remote Mac with an active desktop session, `deploy-macos-cam.sh` starts the camera bridge on `:8781` **and automatically opens a live Camera View window on that Mac's screen** (with camera switcher, exact FOV framing grid/crosshair, mirror toggle, and always-on-top pin) so you can aim the camera directly from the remote Mac. Pass `--headless` to skip the desktop window, or open `http://<remote-mac>:8781/` in any browser for the built-in web viewfinder.
+When launched on a remote Mac with an active desktop session, `deploy-macos-cam.sh` binds explicitly to the remote Mac's detected Tailscale (or LAN) IPv4 address, starts the camera bridge on `:8781`, **and automatically opens a live Camera View window on that Mac's screen** (with camera switcher, exact FOV framing grid/crosshair, mirror toggle, and always-on-top pin) so you can aim the camera directly from the remote Mac. Pass `--headless` to skip the desktop window, or open `http://<remote-mac>:8781/` in any browser for the built-in web viewfinder.
 
-One macOS catch: headless SSH cannot pop the macOS camera permission prompt. On a brand-new remote Mac, open Terminal once on that Mac's desktop, run `~/ledmap-macos-cam --port 8781`, and click **Allow**—the live Camera View window opens automatically. When `deploy-macos-cam.sh` is re-run later, it keeps an existing desktop bridge's permission intact (or starts the bridge automatically once SSH `authorizationStatus == 3`) and opens the desktop Camera View window.
+One macOS catch: headless SSH cannot pop the macOS camera permission prompt. On a brand-new remote Mac, open Terminal once on that Mac's desktop, run `~/ledmap-macos-cam --port 8781 --bind <remote-ip>`, and click **Allow**—the live Camera View window opens automatically. When `deploy-macos-cam.sh` is re-run later, it keeps an existing desktop bridge's permission intact (or starts the bridge automatically once SSH `authorizationStatus == 3`) and launches the desktop viewfinder as a separate Aqua `--viewer` process.
 
 ---
 
@@ -119,11 +147,11 @@ Built-in `ledmap-rt` effects: `plasma_3d`, `expanding_sphere`, `helix_vortex`, `
 
 ## Deep Docs & Verification
 
-Every subsystem has one owning reference doc under `docs/` (and [`AGENTS.md`](AGENTS.md) enforces keeping them current):
+Every subsystem has one owning reference doc under `docs/` (and [`AGENTS.md`](AGENTS.md) enforces keeping both those docs and this README current):
 
-- **[`docs/targeting-and-3d-solver.md`](docs/targeting-and-3d-solver.md)**—Ternary ECC codebook, Decode-First NNLS unmixing, multi-round 3D pose solver, Strip Viterbi DP, robust `Sim(3)` cross-zone stitching, sparse BA, and auto-leveling.
-- **[`docs/hardware-and-fleet.md`](docs/hardware-and-fleet.md)**—Camera HTTP/MJPEG protocol, discovery transports, Android Camera2, native `ios-cam` & Safari HTTPS Web Cam, `macos-cam`, latch-aligned WLED DDP streaming, WLED optimizer & pin trimming, and `ledmap-rt`.
-- **[`docs/api-and-ui.md`](docs/api-and-ui.md)**—FastAPI REST/WebSocket contract, multi-scene storage & persistent settings, custom Python shaders, and the Three.js Studio UI.
+- **[`docs/targeting-and-3d-solver.md`](docs/targeting-and-3d-solver.md)**—Ternary ECC codebook, Decode-First NNLS unmixing, multi-round 3D pose solver, Strip Viterbi DP, robust `Sim(3)` cross-zone stitching, post-merge spike/singleton filtering, anchored patch solver, sparse BA, and auto-leveling.
+- **[`docs/hardware-and-fleet.md`](docs/hardware-and-fleet.md)**—Camera HTTP/MJPEG protocol & origin hardening, discovery transports, Android Camera2, native `ios-cam` & Safari HTTPS Web Cam, `macos-cam`, 3-tier lock-aware WLED discovery & voice announcer, latch-aligned WLED DDP streaming, WLED optimizer & pin trimming, and `ledmap-rt`.
+- **[`docs/api-and-ui.md`](docs/api-and-ui.md)**—FastAPI REST/WebSocket contract, scene locking/duplication/patching, multi-scene storage & persistent settings, Tailscale grants authorization boundary, custom Python shaders, and the Three.js Studio UI.
 
 Verify every component you touch:
 

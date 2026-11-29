@@ -43,4 +43,5 @@ cd rust-engine && cargo build --release
 
 ## Doc Maintenance (Auto-Update Rule)
 
-Whenever you change an invariant, protocol, solver rule, API contract, or hardware workflow, update the single owning doc (`AGENTS.md` or one of `docs/*.md`) in the same turn and prune any stale lines. Keep each fact in one place; link instead of duplicating.
+- Whenever you change an invariant, protocol, solver rule, API contract, or hardware workflow, update the single owning reference doc (`AGENTS.md` or one of `docs/*.md`) in the same turn and prune any stale lines. Keep each technical detail in one place; link instead of duplicating.
+- Whenever you add or update user-facing features, workflows, security posture, or capabilities, also update **`README.md`** by default in the same turn so it stays accurate, concise, and free of personal hostnames, usernames, or hardcoded local LAN IPs.

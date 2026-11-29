@@ -1,0 +1,316 @@
+"""Unit and API tests for the lock-aware talking WLED monitor and auto length sync."""
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from ledmap.api import server
+from ledmap.models import LEDDescriptor, ProjectData, ScanRound, StudioSettings, WLEDController
+from ledmap.storage import ProjectStore
+from ledmap.wled.announcer import WLEDAnnouncer, format_name_for_speech
+from ledmap.wled.discovery import WLEDRegistry
+
+
+def test_format_name_for_speech() -> None:
+    assert format_name_for_speech("AMMO6") == "Ammo 6"
+    assert format_name_for_speech("PERL4") == "Perl 4"
+    assert format_name_for_speech("AMMO11 LEADER") == "Ammo 11 Leader"
+    assert format_name_for_speech("WLED", "wled-ammo11.localdomain") == "Ammo 11"
+    assert format_name_for_speech("Art Bar Floor") == "Art Bar Floor"
+    assert format_name_for_speech("", "") == "Unknown controller"
+
+
+@pytest.mark.asyncio
+async def test_announcer_bleep_then_terran_clip_and_fallback(tmp_path: Path) -> None:
+    # Default muted inside pytest
+    assert WLEDAnnouncer().muted is True
+
+    bleep = tmp_path / "bleep.mp3"
+    bleep.write_bytes(b"FAKE-MP3")
+
+    played: list[tuple[str, float, float]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/text-to-speech/terran-advisor"
+        return httpx.Response(200, content=b"RIFF....WAVE")
+
+    transport = httpx.MockTransport(handler)
+    announcer = WLEDAnnouncer(
+        tts_url="http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?format=wav",
+        bleep_path=str(bleep),
+        player_sock=str(tmp_path / "missing.sock"),
+        playback_rate=1.5,
+        muted=False,
+    )
+
+    async def fake_play_clip(path: str, volume: float = 1.0, rate: float = 1.0) -> bool:
+        assert Path(path).is_file()
+        played.append((Path(path).suffix, volume, rate))
+        return True
+
+    announcer._play_clip = fake_play_clip  # type: ignore[method-assign]
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        ok = await announcer.speak_once("Ammo 11 online.", client=client)
+
+    assert ok is True
+    assert played == [(".mp3", 1.0, 1.0), (".wav", 1.0, 1.5)]
+
+    # Fallback to system speech when local TTS server is unreachable
+    fallback_texts: list[str] = []
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    async def fake_fallback(text: str) -> bool:
+        fallback_texts.append(text)
+        return True
+
+    announcer._speak_system_fallback = fake_fallback  # type: ignore[method-assign]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+        ok_fb = await announcer.speak_once("Perl 4 online.", client=client)
+
+    assert ok_fb is True
+    assert fallback_texts == ["Perl 4 online."]
+
+
+@pytest.mark.asyncio
+async def test_registry_gossip_dedup_and_offline_debounce() -> None:
+    nodes_online = {
+        "192.168.0.57": {
+            "info": {"name": "AMMO15", "mac": "a842e38dc1c0", "ver": "0.15.0", "arch": "esp32", "leds": {"count": 910}},
+            "cfg": {"hw": {"led": {"ins": [{"len": 910}]}}},
+            "nodes": [{"name": "AMMO11", "ip": "192.168.0.100"}],
+        },
+        "192.168.0.100": {
+            "info": {"name": "AMMO11", "mac": "4022d83d50cc", "ver": "0.15.0", "arch": "esp32", "leds": {"count": 850}},
+            "cfg": {"hw": {"led": {"ins": [{"len": 850}]}}},
+            "nodes": [],
+        },
+    }
+    offline_ips: set[str] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host in offline_ips or host not in nodes_online:
+            raise httpx.ConnectError("offline")
+        entry = nodes_online[host]
+        if request.url.path == "/json/info":
+            return httpx.Response(200, json=entry["info"])
+        if request.url.path == "/json/cfg":
+            return httpx.Response(200, json=entry["cfg"])
+        if request.url.path == "/json/nodes":
+            return httpx.Response(200, json={"nodes": entry["nodes"]})
+        return httpx.Response(404)
+
+    reg = WLEDRegistry(
+        gossip_interval_sec=60.0,
+        heartbeat_interval_sec=60.0,
+        offline_miss_threshold=2,
+        startup_warmup_sec=0.0,
+        enable_mdns=False,
+    )
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    events: list[tuple[str, bool]] = []
+    reg.on_controller_online = lambda c, is_new: events.append((c.name, is_new))
+
+    # 1. Baseline controller probed BEFORE armed -> silent (is_new=False)
+    reg._armed = False
+    c1 = await reg.probe_ip("192.168.0.57", hint_id="wled-ammo15")
+    assert c1 is not None and c1.id == "wled-ammo15"
+    assert events == [("AMMO15", False)]
+
+    # 2. Arm watcher and run /json/nodes gossip -> discovers AMMO11 & fires is_new=True
+    reg._armed = True
+    found = await reg.poll_nodes_gossip_once()
+    assert len(found) == 1 and found[0].name == "AMMO11"
+    assert events == [("AMMO15", False), ("AMMO11", True)]
+
+    # 3. Probing same MAC with a different mDNS hint_id must deduplicate (no duplicate entry or re-announce)
+    c_dup = await reg.probe_ip("192.168.0.100", hint_id="wled-ammo11-mdns")
+    assert c_dup is not None
+    assert len(reg.controllers) == 2
+    assert len(events) == 2
+
+    # 4. Offline debounce: 1 missed heartbeat keeps AMMO11 online; 2nd marks offline; reconnect announces again!
+    offline_ips.add("192.168.0.100")
+    await reg.heartbeat_known_once()
+    assert reg.controllers[found[0].id].online is True
+    await reg.heartbeat_known_once()
+    assert reg.controllers[found[0].id].online is False
+    assert "4022d83d50cc" not in reg.online_macs_snapshot()
+
+    offline_ips.remove("192.168.0.100")
+    await reg.heartbeat_known_once()
+    assert reg.controllers[found[0].id].online is True
+    assert events == [("AMMO15", False), ("AMMO11", True), ("AMMO11", True)]
+
+    await reg.aclose()
+
+
+def test_lock_pauses_watcher_unlock_announces_new_and_auto_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ProjectStore(tmp_path)
+    perl4 = WLEDController(
+        id="wled-perl4",
+        name="PERL4",
+        ip="192.168.0.113",
+        led_count=10,
+        mac="48e7298bedec",
+        online=True,
+        selected=True,
+        bus_lengths=[10],
+        max_pin_leds=10,
+    )
+    proj = ProjectData(
+        name="yard",
+        created_at=time.time(),
+        locked=False,
+        controllers=[perl4],
+        led_table=[
+            LEDDescriptor(global_id=i, controller_id="wled-perl4", controller_name="PERL4", led_index=i)
+            for i in range(10)
+        ],
+    )
+    store.save(proj)
+    settings = StudioSettings(active_project="yard")
+    store.save_studio_settings(settings)
+
+    reg = WLEDRegistry(
+        gossip_interval_sec=60.0,
+        heartbeat_interval_sec=60.0,
+        startup_warmup_sec=0.0,
+        enable_mdns=False,
+    )
+    announced: list[tuple[str, str]] = []
+    announcer = WLEDAnnouncer(muted=True)
+
+    def fake_announce(name: str, ip: str = "", hostname: str = "") -> str:
+        announced.append((name, ip))
+        return format_name_for_speech(name, hostname)
+
+    announcer.announce_controller = fake_announce  # type: ignore[method-assign]
+
+    monkeypatch.setattr(server.state, "store", store)
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state, "studio_settings", settings)
+    monkeypatch.setattr(server.state, "wled", reg)
+    monkeypatch.setattr(server.state, "announcer", announcer)
+    monkeypatch.setattr(server.state, "_has_wled_baseline", True)
+
+    reg.on_controller_online = server.state._on_wled_online
+    reg.on_online_baseline_changed = server.state._on_wled_baseline_changed
+    reg.default_selected_fn = server.state._default_wled_selected
+    reg.seed_known_baseline(controllers=[perl4], online_macs=["48e7298bedec"])
+
+    # Mock live HTTP responses: PERL4 shrank from 10 -> 6 LEDs, and new AMMO11 (4 LEDs) appeared in /json/nodes!
+    ammo11_plugged_in = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "192.168.0.113":
+            if request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "PERL4", "mac": "48e7298bedec", "ver": "0.15.0", "arch": "esp32", "leds": {"count": 6}},
+                )
+            if request.url.path == "/json/cfg":
+                return httpx.Response(200, json={"hw": {"led": {"ins": [{"len": 6}]}}})
+            if request.url.path == "/json/nodes":
+                nodes = [{"name": "AMMO11", "ip": "192.168.0.100"}] if ammo11_plugged_in else []
+                return httpx.Response(200, json={"nodes": nodes})
+        if host == "192.168.0.100" and ammo11_plugged_in:
+            if request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "AMMO11", "mac": "4022d83d50cc", "ver": "0.15.0", "arch": "esp32", "leds": {"count": 4}},
+                )
+            if request.url.path == "/json/cfg":
+                return httpx.Response(200, json={"hw": {"led": {"ins": [{"len": 4}]}}})
+            if request.url.path == "/json/nodes":
+                return httpx.Response(200, json={"nodes": []})
+        raise httpx.ConnectError("unreachable")
+
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    # Avoid spinning up real camera fleet / TLS sidecar inside unit test
+    monkeypatch.setattr(server.state.fleet, "start", AsyncMock())
+    monkeypatch.setattr(server.state.fleet, "stop", AsyncMock())
+    monkeypatch.setattr(server.HttpsSidecar, "start", AsyncMock())
+    monkeypatch.setattr(server.HttpsSidecar, "stop", AsyncMock())
+
+    with TestClient(server.app) as client:
+        # Initially unlocked -> watcher running
+        r = client.get("/api/controllers")
+        assert r.status_code == 200
+        assert r.json()["watching"] is True
+
+        # Lock scene -> watcher stops completely!
+        r_lock = client.post("/api/projects/yard/lock", json={"locked": True})
+        assert r_lock.status_code == 200
+        assert r_lock.json()["locked"] is True
+        assert r_lock.json()["wled_watching"] is False
+        assert reg.is_watching is False
+
+        # Plug in AMMO11 while locked -> nothing announced while locked!
+        ammo11_plugged_in = True
+        assert announced == []
+
+        # sync-scene blocked with 423 while locked
+        r_blocked = client.post("/api/controllers/sync-scene")
+        assert r_blocked.status_code == 423
+
+        # Unlock scene -> watcher resumes immediately & discovers + announces AMMO11 (NOT baseline PERL4!)
+        r_unlock = client.post("/api/projects/yard/lock", json={"locked": False})
+        assert r_unlock.status_code == 200
+        assert r_unlock.json()["wled_watching"] is True
+        assert reg.is_watching is True
+
+        # Wait briefly for immediate gossip pass (0.35s delay)
+        deadline = time.time() + 2.5
+        while not announced and time.time() < deadline:
+            time.sleep(0.05)
+
+        assert announced == [("AMMO11", "192.168.0.100")]
+
+        # POST /api/controllers/sync-scene works (regression test for refresh_all_online bug)
+        # and shrinks PERL4 (10 -> 6) + appends AMMO11 (4) automatically!
+        r_sync = client.post("/api/controllers/sync-scene")
+        assert r_sync.status_code == 200
+        body = r_sync.json()
+        assert body["ok"] is True
+        assert len(body["shrunk"]) == 1 and body["shrunk"][0]["new_count"] == 6
+        assert len(body["added"]) == 1 and body["added"][0]["name"] == "AMMO11"
+        assert len(server.state.project.led_table) == 10  # 6 (PERL4) + 4 (AMMO11)
+
+        # Now shrink PERL4 again (6 -> 5) and verify start_scan_round auto-refreshes without Sync Lengths!
+        def handler_shrink2(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "192.168.0.113" and request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "PERL4", "mac": "48e7298bedec", "ver": "0.15.0", "arch": "esp32", "leds": {"count": 5}},
+                )
+            return handler(request)
+
+        reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler_shrink2))
+
+        async def fake_run_scan_round(**kwargs) -> ScanRound:
+            # Verify PERL4 was ALREADY auto-refreshed & synced to 5 LEDs before flashing started!
+            perl_leds = [d for d in kwargs["led_table"] if d.controller_id == "wled-perl4"]
+            ammo_leds = [d for d in kwargs["led_table"] if d.controller_name == "AMMO11"]
+            assert len(perl_leds) == 5
+            assert len(ammo_leds) == 4
+            return ScanRound(round_id=kwargs["round_id"], label="test", mode=kwargs["mode"], created_at=time.time(), views=[])
+
+        monkeypatch.setattr(server, "run_scan_round", fake_run_scan_round)
+        r_scan = client.post("/api/scan/start", json={"mode": "patch_update", "label": "auto-sync-test"})
+        assert r_scan.status_code == 200
+        assert len(server.state.project.led_table) == 9

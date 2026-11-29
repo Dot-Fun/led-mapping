@@ -77,6 +77,7 @@ export default function App() {
   const [trimEdits, setTrimEdits] = useState<Record<string, number[]>>({})
 
   const [controllers, setControllers] = useState<WLEDController[]>([])
+  const [wledWatching, setWledWatching] = useState(true)
   const [wledDiags, setWledDiags] = useState<Record<string, WLEDDiagnostics>>({})
   const [diagLoading, setDiagLoading] = useState(false)
   const [optimizingId, setOptimizingId] = useState<string | null>(null)
@@ -218,6 +219,9 @@ export default function App() {
         fetch('/api/settings').then((r) => r.json()).catch(() => ({ settings: null })),
       ])
       setControllers(cRes.controllers || [])
+      if (typeof cRes.watching === 'boolean') {
+        setWledWatching(cRes.watching)
+      }
       setCameras(camRes.cameras || [])
       if (Array.isArray(projListRes?.projects)) {
         setScenes(projListRes.projects)
@@ -331,6 +335,12 @@ export default function App() {
             setScanMsg('')
             setScanPct(0)
             notify('error', `Scan failed: ${msg.message || 'Unknown error'}`)
+            refreshAll()
+          } else if (msg.type === 'wled_discovered') {
+            const c = msg.controller
+            const label = c?.name || msg.spoken || 'WLED'
+            const ledsTxt = typeof c?.led_count === 'number' ? ` (${c.led_count} LEDs)` : ''
+            notify('celebrate', `New WLED online: ${label}${ledsTxt}`)
             refreshAll()
           } else if (msg.type === 'state_changed') {
             refreshAll()
@@ -1603,6 +1613,14 @@ export default function App() {
 
             {drawer === 'controllers' && (
               <>
+                <div className={`wled-watch-pill ${wledWatching && !sceneLocked ? 'live' : 'paused'}`}>
+                  <span className="watch-dot" />
+                  <span>
+                    {wledWatching && !sceneLocked
+                      ? 'Listening for new WLEDs · voice alerts active'
+                      : 'WLED discovery paused (scene locked)'}
+                  </span>
+                </div>
                 <div className="inline-btns">
                   <button className="mini-btn" onClick={() => apiPost('/api/controllers/refresh').then(refreshAll).then(loadWledDiagnostics)}>Refresh</button>
                   <button

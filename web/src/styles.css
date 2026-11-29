@@ -1379,6 +1379,41 @@ button:disabled {
   letter-spacing: 0.02em;
 }
 
+.wled-watch-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+.wled-watch-pill.live {
+  background: rgba(52, 211, 153, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  color: #a7f3d0;
+}
+.wled-watch-pill.paused {
+  background: rgba(251, 191, 36, 0.09);
+  border: 1px solid rgba(251, 191, 36, 0.28);
+  color: #fde68a;
+}
+.wled-watch-pill .watch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.wled-watch-pill.live .watch-dot {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+}
+.wled-watch-pill.paused .watch-dot {
+  background: #fbbf24;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -34,6 +34,7 @@ from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_roun
 from ledmap.mapping.scanner import run_scan_round
 from ledmap.models import LEDDescriptor, ProjectData, SceneEffectSettings, StudioSettings, WLEDController
 from ledmap.storage import ProjectStore
+from ledmap.wled.announcer import WLEDAnnouncer
 from ledmap.wled.ddp import DDPStreamer
 from ledmap.wled.discovery import WLEDRegistry
 from ledmap.wled.optimize import (
@@ -60,6 +61,7 @@ class AppState:
     def __init__(self) -> None:
         self.store = ProjectStore(PROJECTS_DIR)
         self.wled = WLEDRegistry()
+        self.announcer = WLEDAnnouncer()
         self.ddp = DDPStreamer()
         self.fleet = CameraFleetManager(profiles_path=PROJECTS_DIR / "camera_profiles.json")
         self.engine = EffectEngine(self.ddp, custom_dir=CUSTOM_EFFECTS_DIR)
@@ -88,7 +90,66 @@ class AppState:
         self._paint_hold_task: asyncio.Task | None = None
         self.paint_holding: bool = False
         self._effect_save_task: asyncio.Task[None] | None = None
+        self._has_wled_baseline: bool = bool(self.project.locked and self.studio_settings.last_online_wled_macs)
+        self.wled.on_controller_online = self._on_wled_online
+        self.wled.on_online_baseline_changed = self._on_wled_baseline_changed
+        self.wled.default_selected_fn = self._default_wled_selected
+        self.wled.seed_known_baseline(
+            controllers=self.project.controllers,
+            online_macs=self.studio_settings.last_online_wled_macs if self.project.locked else None,
+        )
         self.restore_project_effect_settings()
+
+    def _default_wled_selected(self, ctrl: WLEDController, is_new_event: bool) -> bool:
+        if is_new_event or not self.project.controllers:
+            return True
+        cmac = (ctrl.mac or "").strip().lower().replace(":", "")
+        for pc in self.project.controllers:
+            if pc.id == ctrl.id:
+                return True
+            pmac = (pc.mac or "").strip().lower().replace(":", "")
+            if cmac and pmac and cmac == pmac:
+                return True
+        return False
+
+    def _on_wled_baseline_changed(self, online_macs: list[str]) -> None:
+        if not self.wled.is_armed:
+            return
+        if list(self.studio_settings.last_online_wled_macs) != online_macs:
+            self.studio_settings.last_online_wled_macs = list(online_macs)
+            try:
+                self.store.save_studio_settings(self.studio_settings)
+            except Exception:
+                pass
+
+    async def _on_wled_online(self, ctrl: WLEDController, is_new_event: bool) -> None:
+        self.sync_engine_scene()
+        if is_new_event and not self.project.locked:
+            spoken = self.announcer.announce_controller(ctrl.name, ip=ctrl.ip)
+            await self.broadcast(
+                {
+                    "type": "wled_discovered",
+                    "controller": ctrl.model_dump(),
+                    "spoken": spoken,
+                }
+            )
+            await self.notify_state_changed("controllers")
+
+    def sync_wled_watcher(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Start WLED discovery/voice monitor when unlocked; stop completely when locked."""
+        if self.project.locked:
+            if self.wled.is_watching:
+                self._has_wled_baseline = True
+            self.wled.stop()
+            return
+        if not self.wled.is_watching:
+            try:
+                active_loop = loop or asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self.wled.seed_known_baseline(controllers=self.project.controllers)
+            self.wled.start(active_loop, armed_immediately=self._has_wled_baseline)
+            self._has_wled_baseline = True
 
     def restore_project_effect_settings(self) -> None:
         es = self.project.effect_settings
@@ -301,6 +362,7 @@ class AppState:
             "completion_seq": self.completion_seq,
             "last_completion_status": self.last_completion_status,
             "last_completion_message": self.last_completion_message,
+            "wled_watching": bool(self.wled.is_watching),
         }
 
     def require_not_busy(self) -> None:
@@ -418,7 +480,8 @@ state = AppState()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
-    state.wled.start(loop)
+    state.announcer.start(loop)
+    state.sync_wled_watcher(loop)
     await state.fleet.start()
     state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
     await state.https_sidecar.start()
@@ -436,7 +499,8 @@ async def lifespan(_app: FastAPI):
         await state.https_sidecar.stop()
     await state.engine.stop(blackout=False)
     await state.fleet.stop()
-    state.wled.stop()
+    await state.wled.aclose()
+    await state.announcer.stop()
     state.ddp.close()
     await state._proxy_client.aclose()
 
@@ -605,14 +669,19 @@ async def _read_limited_body(request: Request, limit: int) -> bytes:
 
 @app.get("/api/controllers")
 async def get_controllers():
-    return {"controllers": [c.model_dump() for c in state.wled.list_controllers()]}
+    return {
+        "controllers": [c.model_dump() for c in state.wled.list_controllers()],
+        "watching": bool(state.wled.is_watching),
+    }
 
 
 @app.post("/api/controllers/refresh")
 async def refresh_controllers():
+    if not state.project.locked:
+        await state.wled.poll_nodes_gossip_once()
     ctrls = await state.wled.refresh_all()
     state.sync_engine_scene()
-    return {"controllers": [c.model_dump() for c in ctrls]}
+    return {"controllers": [c.model_dump() for c in ctrls], "watching": bool(state.wled.is_watching)}
 
 
 @app.post("/api/controllers/add")
@@ -1245,6 +1314,7 @@ async def create_project(req: ProjectCreateRequest):
         ctrl.bridge_only = False
     state.studio_settings.active_project = proj.name
     state.store.save_studio_settings(state.studio_settings)
+    state.sync_wled_watcher()
     state.sync_engine_scene()
     await state.notify_state_changed("project")
     await state.broadcast_ui_settings()
@@ -1273,6 +1343,7 @@ async def load_project(name: str):
     state.restore_project_effect_settings()
     state.studio_settings.active_project = proj.name
     state.store.save_studio_settings(state.studio_settings)
+    state.sync_wled_watcher()
     state.sync_engine_scene()
     await state.notify_state_changed("project")
     await state.broadcast_ui_settings()
@@ -1309,6 +1380,7 @@ async def set_project_lock(name: str, req: ProjectLockRequest):
         state.project.locked = bool(req.locked)
         state.store.save(state.project)
         state.bump_project_rev()
+        state.sync_wled_watcher()
         target = state.project
     else:
         proj = state.store.load(name)
@@ -1318,7 +1390,12 @@ async def set_project_lock(name: str, req: ProjectLockRequest):
         state.store.save(proj)
         target = proj
     await state.notify_state_changed("project")
-    return {"ok": True, "name": target.name, "locked": target.locked}
+    return {
+        "ok": True,
+        "name": target.name,
+        "locked": target.locked,
+        "wled_watching": bool(state.wled.is_watching),
+    }
 
 
 @app.post("/api/projects/{name}/duplicate")
@@ -1344,7 +1421,8 @@ async def sync_controllers_to_scene():
     """
     state.require_not_busy()
     state.require_unlocked("sync controller lengths")
-    await state.wled.refresh_all_online()
+    await state.wled.poll_nodes_gossip_once()
+    await state.wled.refresh_all()
     selected_ctrls = [c for c in state.wled.list_controllers() if c.selected and c.online]
     if not state.project.led_table:
         if not selected_ctrls:
@@ -1478,6 +1556,7 @@ async def delete_project(name: str):
         state.restore_project_effect_settings()
         state.studio_settings.active_project = state.project.name
         state.store.save_studio_settings(state.studio_settings)
+        state.sync_wled_watcher()
         state.sync_engine_scene()
     await state.notify_state_changed("project")
     await state.broadcast_ui_settings()
@@ -1517,6 +1596,11 @@ async def start_scan_round(req: ScanStartRequest):
             )
             await state.stop_paint_hold()
             await state.engine.stop(blackout=False)
+
+            # Automatically discover any newly joined peers & refresh live WLED hardware lengths
+            # so splitting/shortening/adding boxes works automatically on scan without manual Sync Lengths!
+            await state.wled.poll_nodes_gossip_once()
+            await state.wled.refresh_all()
 
             # Automatically sync live WLED controllers (shrink vanished tails with backup, grow expanded
             # pins, and append newly selected boxes at max(global_id)+1 without renumbering existing LEDs!)
