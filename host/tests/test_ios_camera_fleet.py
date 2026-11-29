@@ -213,3 +213,66 @@ def test_browser_webcam_longpoll_capture_and_tls_cert(tmp_path):
 
     asyncio.run(run())
 
+
+def test_studio_busy_status_and_phone_completion_chime():
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+
+    client = TestClient(server.app)
+
+    # Reset status cleanly for test isolation
+    server.state.busy = False
+    server.state.scanning = False
+    base_seq = server.state.completion_seq
+
+    r0 = client.get("/api/status")
+    assert r0.status_code == 200
+    s0 = r0.json()
+    assert s0["busy"] is False
+    assert s0["completion_seq"] == base_seq
+
+    # Register a webcam and verify status is embedded in register & preview-frame responses
+    reg = client.post(
+        "/api/webcam/register",
+        json={"id": "ios-web:stattest", "name": "iPhone Status Test", "platform": "ios", "width": 64, "height": 48},
+    )
+    assert reg.status_code == 200
+    assert reg.json()["status"]["busy"] is False
+
+    # Enter busy state -> /api/status reports busy, mutating endpoints return 409 Conflict
+    server.state.begin_work("scan", "Scanning LEDs...", stage="coding", pct=42)
+    try:
+        r_busy = client.get("/api/status")
+        assert r_busy.status_code == 200
+        sb = r_busy.json()
+        assert sb["busy"] is True
+        assert sb["pct"] == 42
+        assert sb["message"] == "Scanning LEDs..."
+
+        r_conflict = client.post("/api/map/paint-coverage")
+        assert r_conflict.status_code == 409
+
+        r_prev = client.post(
+            "/api/webcam/ios-web:stattest/preview-frame?w=64&h=48",
+            content=b"\xff\xd8\xff\xd9",
+            headers={"Content-Type": "image/jpeg"},
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["status"]["busy"] is True
+    finally:
+        server.state.finish_work("ok", "R99: 500/500 LEDs")
+
+    r_done = client.get("/api/status")
+    sd = r_done.json()
+    assert sd["busy"] is False
+    assert sd["completion_seq"] == base_seq + 1
+    assert sd["last_completion_status"] == "ok"
+    assert sd["last_completion_message"] == "R99: 500/500 LEDs"
+
+    # /cam page includes busy lock + Web Audio completion chime
+    r_cam = client.get("/cam")
+    assert r_cam.status_code == 200
+    assert "playDoneSound" in r_cam.text
+    assert "applyStudioStatus" in r_cam.text
+    assert "is-busy" in r_cam.text
+

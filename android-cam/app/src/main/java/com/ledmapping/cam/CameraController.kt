@@ -58,7 +58,12 @@ class CameraController(
 
     private var cameraId: String = "0"
     private var characteristics: CameraCharacteristics? = null
+    @Volatile
     private var cameraDevice: CameraDevice? = null
+    @Volatile
+    private var openingCamera: Boolean = false
+    @Volatile
+    private var stopped: Boolean = false
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var captureSize: Size = Size(1920, 1080)
@@ -131,21 +136,29 @@ class CameraController(
             }
         }.also { if (it.canDetectOrientation()) it.enable() }
 
+        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
+                configurePreviewTransform(w, h)
+                openCamera()
+            }
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
+                configurePreviewTransform(w, h)
+            }
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
+
         if (textureView.isAvailable) {
             configurePreviewTransform(textureView.width, textureView.height)
             openCamera()
-        } else {
-            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-                    configurePreviewTransform(w, h)
-                    openCamera()
-                }
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
-                    configurePreviewTransform(w, h)
-                }
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-            }
+        }
+    }
+
+    fun ensureCameraOpen() {
+        if (stopped || cameraDevice != null || openingCamera) return
+        if (textureView.isAvailable) {
+            configurePreviewTransform(textureView.width, textureView.height)
+            openCamera()
         }
     }
 
@@ -179,6 +192,8 @@ class CameraController(
     }
 
     fun stop() {
+        stopped = true
+        openingCamera = false
         orientationListener?.disable()
         orientationListener = null
         try {
@@ -263,25 +278,37 @@ class CameraController(
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
+        if (stopped || cameraDevice != null || openingCamera || !textureView.isAvailable) return
+        openingCamera = true
         try {
             onStatusChange("Opening camera $cameraId ($hardwareLevelName)...")
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    openingCamera = false
+                    if (stopped) {
+                        device.close()
+                        return
+                    }
                     cameraDevice = device
                     createSession()
                 }
                 override fun onDisconnected(device: CameraDevice) {
+                    openingCamera = false
+                    captureSession = null
                     device.close()
                     cameraDevice = null
                     onStatusChange("Camera disconnected")
                 }
                 override fun onError(device: CameraDevice, error: Int) {
+                    openingCamera = false
+                    captureSession = null
                     device.close()
                     cameraDevice = null
                     onStatusChange("Camera error: $error")
                 }
             }, bgHandler)
         } catch (t: Throwable) {
+            openingCamera = false
             onStatusChange("Open camera failed: ${t.message}")
         }
     }

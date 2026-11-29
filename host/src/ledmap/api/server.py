@@ -59,6 +59,14 @@ class AppState:
         self.scan_lock = asyncio.Lock()
         self.scanning = False
         self.scan_progress: dict[str, Any] | None = None
+        self.busy: bool = False
+        self.busy_task: str = ""
+        self.busy_stage: str = ""
+        self.busy_pct: int = 0
+        self.busy_message: str = ""
+        self.completion_seq: int = 0
+        self.last_completion_status: str = ""
+        self.last_completion_message: str = ""
         self.project_rev: int = 1
         self._project_summary_cache_rev: int = -1
         self._project_summary_cache: dict[str, Any] | None = None
@@ -173,7 +181,47 @@ class AppState:
             "scanning": True,
         }
         self.scan_progress = payload
+        self.busy = True
+        self.busy_task = self.busy_task or "scan"
+        self.busy_stage = stage
+        self.busy_pct = pct
+        self.busy_message = str(msg.get("message", ""))
         await self.broadcast(payload)
+
+    def begin_work(self, task: str, message: str, stage: str = "working", pct: int = 10) -> None:
+        self.busy = True
+        self.busy_task = task
+        self.busy_stage = stage
+        self.busy_pct = pct
+        self.busy_message = message
+
+    def finish_work(self, status: str = "ok", message: str = "") -> None:
+        self.busy = False
+        self.busy_task = ""
+        self.busy_stage = ""
+        self.busy_pct = 0
+        self.busy_message = ""
+        self.completion_seq += 1
+        self.last_completion_status = status
+        self.last_completion_message = message
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "busy": bool(self.busy or self.scanning),
+            "scanning": bool(self.scanning),
+            "task": self.busy_task or ("scan" if self.scanning else ""),
+            "stage": self.busy_stage,
+            "pct": self.busy_pct,
+            "message": self.busy_message,
+            "completion_seq": self.completion_seq,
+            "last_completion_status": self.last_completion_status,
+            "last_completion_message": self.last_completion_message,
+        }
+
+    def require_not_busy(self) -> None:
+        if self.busy or self.scanning:
+            detail = self.busy_message or f"Studio is busy ({self.busy_task or 'working'})"
+            raise HTTPException(status_code=409, detail=detail)
 
     async def notify_state_changed(self, reason: str = "update") -> None:
         await self.broadcast({"type": "state_changed", "reason": reason})
@@ -560,6 +608,11 @@ async def webcam_page():
     return render_webcam_html()
 
 
+@app.get("/api/status")
+async def get_studio_status():
+    return state.status_dict()
+
+
 @app.post("/api/webcam/register")
 async def register_webcam(req: WebCamRegisterRequest):
     node = state.fleet.register_webcam(
@@ -572,7 +625,7 @@ async def register_webcam(req: WebCamRegisterRequest):
         intrinsics=req.intrinsics,
         gravity_cam=req.gravity_cam,
     )
-    return {"ok": True, "camera": node.model_dump()}
+    return {"ok": True, "camera": node.model_dump(), "status": state.status_dict()}
 
 
 @app.get("/api/webcam/{camera_id:path}/poll")
@@ -580,6 +633,8 @@ async def poll_webcam(camera_id: str):
     cmd = await state.fleet.poll_webcam_command(camera_id, timeout=15.0)
     if cmd is None:
         raise HTTPException(status_code=404, detail="Webcam not registered")
+    if isinstance(cmd, dict):
+        return {**cmd, "status": state.status_dict()}
     return cmd
 
 
@@ -631,7 +686,7 @@ async def upload_webcam_preview(
     )
     if not ok:
         raise HTTPException(status_code=404, detail="Webcam not registered")
-    return {"ok": True}
+    return {"ok": True, "status": state.status_dict()}
 
 
 @app.get("/api/calibration/charuco.png")
@@ -641,29 +696,48 @@ async def get_charuco_board():
 
 @app.post("/api/cameras/{camera_id:path}/calibrate")
 async def calibrate_camera(camera_id: str, req: CalibrateRequest):
+    state.require_not_busy()
     cam = state.fleet.cameras.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not found")
-    frames = []
-    for i in range(max(4, min(20, req.num_frames))):
-        await state.broadcast(
-            {
-                "type": "cal_progress",
-                "camera_id": camera_id,
-                "step": i + 1,
-                "total": req.num_frames,
-                "message": f"Move ChArUco board ({i + 1}/{req.num_frames})",
-            }
-        )
-        img, _ = await state.fleet.capture_single(cam)
-        frames.append(img)
-        await asyncio.sleep(req.delay_ms / 1000.0)
-    try:
-        intr, rms, usable = await asyncio.to_thread(calibrate_camera_from_frames, frames)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    state.fleet.save_calibrated_profile(camera_id, intr)
-    return {"intrinsics": intr.model_dump(), "rms_px": round(rms, 3), "usable_frames": usable}
+    async with state.scan_lock:
+        total_f = max(4, min(20, req.num_frames))
+        state.begin_work("calibrate", f"Calibrating {cam.name}...", stage="calibrating", pct=5)
+        try:
+            frames = []
+            for i in range(total_f):
+                state.busy_pct = int(round(((i + 1) / total_f) * 85))
+                state.busy_message = f"Move ChArUco board ({i + 1}/{total_f})"
+                await state.broadcast(
+                    {
+                        "type": "cal_progress",
+                        "camera_id": camera_id,
+                        "step": i + 1,
+                        "total": total_f,
+                        "message": state.busy_message,
+                    }
+                )
+                img, _ = await state.fleet.capture_single(cam)
+                frames.append(img)
+                await asyncio.sleep(req.delay_ms / 1000.0)
+            state.busy_pct = 92
+            state.busy_message = f"Solving intrinsics for {cam.name}..."
+            try:
+                intr, rms, usable = await asyncio.to_thread(calibrate_camera_from_frames, frames)
+            except ValueError as e:
+                state.finish_work("error", str(e))
+                raise HTTPException(status_code=400, detail=str(e))
+            state.fleet.save_calibrated_profile(camera_id, intr)
+            msg = f"Calibrated {cam.name} ({round(rms, 2)}px RMS, {usable} frames)"
+            state.finish_work("ok", msg)
+            return {"intrinsics": intr.model_dump(), "rms_px": round(rms, 3), "usable_frames": usable, "summary_text": msg}
+        except HTTPException:
+            if state.busy:
+                state.finish_work("error", "Calibration failed")
+            raise
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 # ── Projects, Multi-Round Scans & 3D Solver ─────────────────────────────────
@@ -712,11 +786,11 @@ async def get_active_project(full: bool = False):
 
 @app.post("/api/scan/start")
 async def start_scan_round(req: ScanStartRequest):
-    if state.scanning:
-        raise HTTPException(status_code=409, detail="A scan is already running")
+    state.require_not_busy()
 
     async with state.scan_lock:
         state.scanning = True
+        state.begin_work("scan", "Starting scan round...", stage="starting", pct=2)
         try:
             round_num = len(state.project.rounds) + 1
             round_id = f"round_{round_num:03d}"
@@ -817,30 +891,36 @@ async def start_scan_round(req: ScanStartRequest):
             state.sync_engine_scene()
             state.scanning = False
             state.scan_progress = None
-            await state.broadcast({"type": "scan_complete", "round_id": round_id})
             m = state.project.map_3d
             summary_text = (
                 f"R{round_num} ({rnd.duration_sec}s): {m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · "
                 f"{m.median_reproj_px}px · {len(m.components)} zone(s)"
             )
+            state.finish_work("ok", summary_text)
+            await state.broadcast({"type": "scan_complete", "round_id": round_id, "summary_text": summary_text})
             return {"round": rnd.model_dump(), "map_3d": m.model_dump(), "summary_text": summary_text}
         except HTTPException as he:
             state.scanning = False
             state.scan_progress = None
+            state.finish_work("error", str(he.detail))
             await state.broadcast({"type": "scan_failed", "message": str(he.detail)})
             raise
         except Exception as e:
             state.scanning = False
             state.scan_progress = None
+            state.finish_work("error", str(e))
             await state.broadcast({"type": "scan_failed", "message": str(e)})
             raise HTTPException(status_code=500, detail=str(e))
         finally:
             state.scanning = False
             state.scan_progress = None
+            if state.busy:
+                state.finish_work("error", "Scan interrupted")
 
 
 @app.post("/api/rounds/{round_id}/toggle")
 async def toggle_round(round_id: str, req: EnableRequest):
+    state.require_not_busy()
     for r in state.project.rounds:
         if r.round_id == round_id:
             r.enabled = req.enabled
@@ -853,32 +933,42 @@ async def toggle_round(round_id: str, req: EnableRequest):
 
 @app.post("/api/rounds/undo-last")
 async def undo_last_round():
+    state.require_not_busy()
     if not state.project.rounds:
         raise HTTPException(status_code=400, detail="No rounds to undo")
-    removed = state.project.rounds.pop()
-    state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d,
-        state.project.rounds,
-        state.project.led_table,
-        True,
-        8,
-        1.0,
-        None,
-        state.bridge_controller_ids(),
-    )
-    state.store.save(state.project)
-    state.sync_engine_scene()
-    await state.notify_state_changed("rounds")
-    m = state.project.map_3d
-    return {
-        "removed_round_id": removed.round_id,
-        "summary_text": f"Undid {removed.label} · {m.measured_count}+{m.interpolated_count}/{m.total_leds} mapped",
-        "map_3d": m.model_dump(),
-    }
+    async with state.scan_lock:
+        removed = state.project.rounds.pop()
+        state.begin_work("undo", f"Undoing {removed.label} & re-solving 3D map...", stage="solving", pct=50)
+        try:
+            state.project.map_3d = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                True,
+                8,
+                1.0,
+                None,
+                state.bridge_controller_ids(),
+            )
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            summary_text = f"Undid {removed.label} · {m.measured_count}+{m.interpolated_count}/{m.total_leds} mapped"
+            state.finish_work("ok", summary_text)
+            await state.notify_state_changed("rounds")
+            return {
+                "removed_round_id": removed.round_id,
+                "summary_text": summary_text,
+                "map_3d": m.model_dump(),
+            }
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/effects/toggle")
 async def toggle_effect():
+    state.require_not_busy()
     if state.engine.running:
         await state.engine.stop(blackout=False)
         await state.notify_state_changed("effects")
@@ -891,119 +981,155 @@ async def toggle_effect():
 
 @app.delete("/api/rounds/{round_id}")
 async def delete_round(round_id: str):
+    state.require_not_busy()
     before = len(state.project.rounds)
-    state.project.rounds = [r for r in state.project.rounds if r.round_id != round_id]
-    if len(state.project.rounds) == before:
+    if not any(r.round_id == round_id for r in state.project.rounds):
         raise HTTPException(status_code=404, detail="Round not found")
-    state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d,
-        state.project.rounds,
-        state.project.led_table,
-        True,
-        8,
-        1.0,
-        None,
-        state.bridge_controller_ids(),
-    )
-    state.store.save(state.project)
-    state.sync_engine_scene()
-    await state.notify_state_changed("rounds")
-    return {"map_3d": state.project.map_3d.model_dump()}
+    async with state.scan_lock:
+        state.project.rounds = [r for r in state.project.rounds if r.round_id != round_id]
+        if len(state.project.rounds) == before:
+            raise HTTPException(status_code=404, detail="Round not found")
+        state.begin_work("delete_round", f"Deleting {round_id} & re-solving 3D map...", stage="solving", pct=50)
+        try:
+            state.project.map_3d = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                True,
+                8,
+                1.0,
+                None,
+                state.bridge_controller_ids(),
+            )
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            state.finish_work("ok", f"Deleted {round_id} · {m.measured_count}+{m.interpolated_count}/{m.total_leds} mapped")
+            await state.notify_state_changed("rounds")
+            return {"map_3d": m.model_dump()}
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/map/solve")
 async def solve_map(req: SolveRequest):
+    state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No LEDs in active project yet")
-    state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d,
-        state.project.rounds,
-        state.project.led_table,
-        req.interpolate_occluded,
-        req.max_interp_gap,
-        req.scale_meters_per_unit,
-        req.rotation_euler_deg,
-        state.bridge_controller_ids(),
-    )
-    state.store.save(state.project)
-    state.sync_engine_scene()
-    await state.notify_state_changed("map")
-    return {"map_3d": state.project.map_3d.model_dump()}
+    async with state.scan_lock:
+        state.begin_work("solve", f"Solving 3D map across {len(state.project.rounds)} rounds...", stage="solving", pct=50)
+        try:
+            state.project.map_3d = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                req.interpolate_occluded,
+                req.max_interp_gap,
+                req.scale_meters_per_unit,
+                req.rotation_euler_deg,
+                state.bridge_controller_ids(),
+            )
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            summary_text = f"Solved: {m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · {m.median_reproj_px}px"
+            state.finish_work("ok", summary_text)
+            await state.notify_state_changed("map")
+            return {"map_3d": m.model_dump(), "summary_text": summary_text}
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/map/auto-level")
 async def auto_level_map():
     """Auto-level the 3D scene so the dominant planar surface stands plumb vertical and faces +Z."""
+    state.require_not_busy()
     if not state.project.map_3d:
         raise HTTPException(status_code=400, detail="No solved 3D map yet")
     import math
-    # Re-solve with [0,0,0] first so angles are measured from canonical base frame
-    base_map = await asyncio.to_thread(
-        solve_multi_round_3d,
-        state.project.rounds,
-        state.project.led_table,
-        True,
-        8,
-        state.project.map_3d.scale_meters_per_unit,
-        [0.0, 0.0, 0.0],
-        state.bridge_controller_ids(),
-    )
-    pts = np.array(
-        [[l.x, l.y, l.z] for l in base_map.leds if l.source == "measured" and l.component_id == 0],
-        dtype=np.float64,
-    )
-    if len(pts) < 10:
-        raise HTTPException(status_code=400, detail="Need at least 10 measured LEDs to auto-level")
+    async with state.scan_lock:
+        state.begin_work("auto_level", "Auto-leveling 3D map...", stage="solving", pct=40)
+        try:
+            # Re-solve with [0,0,0] first so angles are measured from canonical base frame
+            base_map = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                True,
+                8,
+                state.project.map_3d.scale_meters_per_unit,
+                [0.0, 0.0, 0.0],
+                state.bridge_controller_ids(),
+            )
+            pts = np.array(
+                [[l.x, l.y, l.z] for l in base_map.leds if l.source == "measured" and l.component_id == 0],
+                dtype=np.float64,
+            )
+            if len(pts) < 10:
+                state.finish_work("error", "Need at least 10 measured LEDs to auto-level")
+                raise HTTPException(status_code=400, detail="Need at least 10 measured LEDs to auto-level")
 
-    # Fit dominant plane using RANSAC (so a dominant vertical wall like a wall tree wins cleanly
-    # even when perpendicular stairs or branches are also present!)
-    rng = np.random.default_rng(42)
-    best_inliers = np.zeros(len(pts), dtype=bool)
-    span = max(float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))), 1e-4)
-    dist_thresh = 0.04 * span
-    for _ in range(250):
-        idx = rng.choice(len(pts), size=3, replace=False)
-        v1 = pts[idx[1]] - pts[idx[0]]
-        v2 = pts[idx[2]] - pts[idx[0]]
-        n = np.cross(v1, v2)
-        nn = float(np.linalg.norm(n))
-        if nn < 1e-6:
-            continue
-        n /= nn
-        # Only consider mostly-vertical planes (|ny| < 0.5)
-        if abs(n[1]) > 0.5:
-            continue
-        d = np.abs((pts - pts[idx[0]]) @ n)
-        inl = d < dist_thresh
-        if int(np.sum(inl)) > int(np.sum(best_inliers)):
-            best_inliers = inl
+            # Fit dominant plane using RANSAC (so a dominant vertical wall like a wall tree wins cleanly
+            # even when perpendicular stairs or branches are also present!)
+            rng = np.random.default_rng(42)
+            best_inliers = np.zeros(len(pts), dtype=bool)
+            span = max(float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))), 1e-4)
+            dist_thresh = 0.04 * span
+            for _ in range(250):
+                idx = rng.choice(len(pts), size=3, replace=False)
+                v1 = pts[idx[1]] - pts[idx[0]]
+                v2 = pts[idx[2]] - pts[idx[0]]
+                n = np.cross(v1, v2)
+                nn = float(np.linalg.norm(n))
+                if nn < 1e-6:
+                    continue
+                n /= nn
+                # Only consider mostly-vertical planes (|ny| < 0.5)
+                if abs(n[1]) > 0.5:
+                    continue
+                d = np.abs((pts - pts[idx[0]]) @ n)
+                inl = d < dist_thresh
+                if int(np.sum(inl)) > int(np.sum(best_inliers)):
+                    best_inliers = inl
 
-    sub = pts[best_inliers] if int(np.sum(best_inliers)) >= 10 else pts
-    _, _, Vt = np.linalg.svd(sub - sub.mean(axis=0))
-    normal = Vt[-1]
-    if normal[2] < 0:
-        normal = -normal
-    # Exact solution for Ry(yaw) @ Rx(pitch) @ normal == [0, 0, 1]:
-    # Step 1: Rx(pitch) zeroes y -> pitch = atan2(ny, nz), leaving [nx, 0, hypot(ny, nz)]
-    # Step 2: Ry(yaw) zeroes x (preserving y=0) -> yaw = -atan2(nx, hypot(ny, nz))
-    pitch_deg = math.degrees(math.atan2(normal[1], normal[2]))
-    z_after_rx = math.hypot(normal[1], normal[2])
-    yaw_deg = -math.degrees(math.atan2(normal[0], z_after_rx))
-    rot_deg = [round(pitch_deg, 2), round(yaw_deg, 2), 0.0]
+            sub = pts[best_inliers] if int(np.sum(best_inliers)) >= 10 else pts
+            _, _, Vt = np.linalg.svd(sub - sub.mean(axis=0))
+            normal = Vt[-1]
+            if normal[2] < 0:
+                normal = -normal
+            # Exact solution for Ry(yaw) @ Rx(pitch) @ normal == [0, 0, 1]:
+            # Step 1: Rx(pitch) zeroes y -> pitch = atan2(ny, nz), leaving [nx, 0, hypot(ny, nz)]
+            # Step 2: Ry(yaw) zeroes x (preserving y=0) -> yaw = -atan2(nx, hypot(ny, nz))
+            pitch_deg = math.degrees(math.atan2(normal[1], normal[2]))
+            z_after_rx = math.hypot(normal[1], normal[2])
+            yaw_deg = -math.degrees(math.atan2(normal[0], z_after_rx))
+            rot_deg = [round(pitch_deg, 2), round(yaw_deg, 2), 0.0]
 
-    state.project.map_3d = await asyncio.to_thread(
-        solve_multi_round_3d,
-        state.project.rounds,
-        state.project.led_table,
-        True,
-        8,
-        state.project.map_3d.scale_meters_per_unit,
-        rot_deg,
-        state.bridge_controller_ids(),
-    )
-    state.store.save(state.project)
-    state.sync_engine_scene()
-    return {"rotation_euler_deg": rot_deg, "map_3d": state.project.map_3d.model_dump()}
+            state.busy_pct = 75
+            state.project.map_3d = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                True,
+                8,
+                state.project.map_3d.scale_meters_per_unit,
+                rot_deg,
+                state.bridge_controller_ids(),
+            )
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            state.finish_work("ok", f"Auto-leveled ({rot_deg[0]}°, {rot_deg[1]}°)")
+            await state.notify_state_changed("map")
+            return {"rotation_euler_deg": rot_deg, "map_3d": state.project.map_3d.model_dump()}
+        except HTTPException:
+            if state.busy:
+                state.finish_work("error", "Auto-level failed")
+            raise
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/map/paint-coverage")
@@ -1014,6 +1140,7 @@ async def paint_coverage():
     - AMBER:       seen by only 1 camera view
     - Bright RED:  unmapped (0 views)
     """
+    state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
     await state.engine.stop(blackout=False)

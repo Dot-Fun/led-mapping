@@ -32,11 +32,13 @@ def render_webcam_html() -> str:
     #txtEndpoint{margin-top:4px;font-size:12px;color:#e9cf77;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     #txtStatus{margin-top:3px;font-size:11px;color:#a69c95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     #txtRemote{margin-top:4px;font-size:12px;color:#4ade80;line-height:1.35}
+    #busyBar{display:none;margin-top:6px;padding:7px 10px;border-radius:8px;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.55);color:#fde68a;font-size:12px;font-weight:700;line-height:1.35}
     .hud-bottom{position:fixed;bottom:0;left:0;right:0;padding:10px 10px calc(env(safe-area-inset-bottom, 10px) + 10px);background:rgba(16,15,15,0.88);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:10;display:flex;flex-direction:column;gap:6px}
+    .hud-bottom.is-busy button:not(#btnDim){opacity:0.35;pointer-events:none}
     .row{display:flex;gap:6px}
-    button{border:none;border-radius:10px;font-family:inherit;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0 8px}
+    button{border:none;border-radius:10px;font-family:inherit;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0 8px;transition:opacity 0.15s ease}
     button:active{transform:scale(0.97)}
-    button:disabled{opacity:0.5}
+    button:disabled{opacity:0.35;cursor:not-allowed}
     .row1 button{height:50px;font-size:13px}
     .row2 button{height:40px;font-size:12px;font-weight:600;background:#1e1a18;color:#dfd6cc;flex:1}
     #btnScan{flex:1.55;background:#ff3c00;color:#fffbed}
@@ -66,9 +68,10 @@ def render_webcam_html() -> str:
     <div id="txtEndpoint" class="mono">Initializing...</div>
     <div id="txtStatus" class="mono">Tap Start Camera to join Studio fleet</div>
     <div id="txtRemote" class="mono">Studio: ready</div>
+    <div id="busyBar" class="mono">⏳ Studio working...</div>
   </div>
 
-  <div class="hud-bottom">
+  <div class="hud-bottom" id="hudBottom">
     <div class="row row1">
       <button id="btnScan">⚡ SCAN ROUND</button>
       <button id="btnMap">🎯 MAP</button>
@@ -103,6 +106,8 @@ def render_webcam_html() -> str:
   const txtEndpoint = document.getElementById('txtEndpoint');
   const txtStatus = document.getElementById('txtStatus');
   const txtRemote = document.getElementById('txtRemote');
+  const busyBar = document.getElementById('busyBar');
+  const hudBottom = document.getElementById('hudBottom');
   const startOverlay = document.getElementById('startOverlay');
   const btnStartCam = document.getElementById('btnStartCam');
   const httpsWarn = document.getElementById('httpsWarn');
@@ -136,6 +141,95 @@ def render_webcam_html() -> str:
   let jpegQuality = 0.88;
   let lastGravity = null;
   let frameCount = 0;
+  let studioBusy = false;
+  let localBusy = false;
+  let lastCompletionSeq = null;
+  let audioCtx = null;
+
+  const lockableButtons = [btnScan, btnMap, btnUndo, btnFx, btnFlip, btnReconnect];
+
+  function unlockAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(function() {});
+      }
+      const buf = audioCtx.createBuffer(1, 1, 22050);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      src.start(0);
+    } catch (_) {}
+  }
+
+  function playDoneSound(isError) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!audioCtx) audioCtx = new AC();
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(function() {});
+        }
+        const now = audioCtx.currentTime + 0.02;
+        const notes = isError
+          ? [[330.0, 0.0, 0.14], [246.94, 0.17, 0.22]]
+          : [[523.25, 0.0, 0.13], [659.25, 0.12, 0.13], [1046.5, 0.24, 0.28]];
+        notes.forEach(function(item) {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = isError ? 'sawtooth' : 'triangle';
+          osc.frequency.setValueAtTime(item[0], now + item[1]);
+          gain.gain.setValueAtTime(0.0001, now + item[1]);
+          gain.gain.exponentialRampToValueAtTime(isError ? 0.22 : 0.35, now + item[1] + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + item[1] + item[2]);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now + item[1]);
+          osc.stop(now + item[1] + item[2] + 0.02);
+        });
+      }
+    } catch (_) {}
+    try {
+      if (navigator.vibrate) {
+        navigator.vibrate(isError ? [180, 80, 180] : [90, 50, 140]);
+      }
+    } catch (_) {}
+  }
+
+  function updateUiBusyState() {
+    const locked = studioBusy || localBusy;
+    lockableButtons.forEach(function(b) { b.disabled = locked; });
+    if (hudBottom) hudBottom.classList.toggle('is-busy', locked);
+  }
+
+  function applyStudioStatus(st) {
+    if (!st || typeof st !== 'object') return;
+    studioBusy = !!st.busy;
+    updateUiBusyState();
+    if (studioBusy) {
+      const pct = typeof st.pct === 'number' && st.pct > 0 ? (' (' + st.pct + '%)') : '';
+      busyBar.style.display = 'block';
+      busyBar.textContent = '⏳ Working' + pct + ': ' + (st.message || st.task || 'Studio busy...');
+    } else {
+      busyBar.style.display = 'none';
+    }
+    if (typeof st.completion_seq === 'number') {
+      if (lastCompletionSeq === null) {
+        lastCompletionSeq = st.completion_seq;
+      } else if (st.completion_seq > lastCompletionSeq && !studioBusy) {
+        lastCompletionSeq = st.completion_seq;
+        const isErr = st.last_completion_status === 'error';
+        if (st.last_completion_message) {
+          txtRemote.textContent = (isErr ? '⚠ ' : '✓ ') + st.last_completion_message;
+        }
+        playDoneSound(isErr);
+      }
+    }
+  }
+
+  document.addEventListener('pointerdown', unlockAudio, { passive: true });
 
   const fullCanvas = document.createElement('canvas');
   const fullCtx = fullCanvas.getContext('2d');
@@ -190,6 +284,7 @@ def render_webcam_html() -> str:
   }
 
   async function startCamera() {
+    unlockAudio();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       txtStatus.textContent = 'Camera API unavailable — open over HTTPS (:8443/cam)';
       return;
@@ -269,6 +364,10 @@ def render_webcam_html() -> str:
       body: JSON.stringify(payload)
     });
     if (!r.ok) throw new Error('Register HTTP ' + r.status);
+    try {
+      const regData = await r.json();
+      if (regData && regData.status) applyStudioStatus(regData.status);
+    } catch (_) {}
     txtStatus.textContent = 'LIVE | ' + w + 'x' + h + ' | Safari AE (use brightness 80-120)';
     txtRemote.textContent = '✓ Connected to Studio: ' + location.origin;
   }
@@ -352,6 +451,7 @@ def render_webcam_html() -> str:
           continue;
         }
         const msg = await r.json();
+        if (msg && msg.status) applyStudioStatus(msg.status);
         if (msg.cmd === 'capture') {
           await handleCaptureCmd(msg.req_id);
         } else if (msg.cmd === 'config') {
@@ -382,11 +482,17 @@ def render_webcam_html() -> str:
           if (lastGravity) {
             url += '&gx=' + lastGravity[0].toFixed(4) + '&gy=' + lastGravity[1].toFixed(4) + '&gz=' + lastGravity[2].toFixed(4);
           }
-          await fetch(url, {
+          const pr = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'image/jpeg' },
             body: res.blob
           });
+          if (pr.ok) {
+            try {
+              const pd = await pr.json();
+              if (pd && pd.status) applyStudioStatus(pd.status);
+            } catch (_) {}
+          }
         }
       } catch (_) {
       } finally {
@@ -411,7 +517,10 @@ def render_webcam_html() -> str:
   btnStartCam.addEventListener('click', startCamera);
 
   btnScan.addEventListener('click', async function() {
-    btnScan.disabled = true;
+    if (studioBusy || localBusy) return;
+    unlockAudio();
+    localBusy = true;
+    updateUiBusyState();
     txtRemote.textContent = '⚡ Locking AE & scanning all cameras...';
     try {
       await postJson('/api/cameras/lock-all', {});
@@ -421,32 +530,57 @@ def render_webcam_html() -> str:
     } catch (e) {
       txtRemote.textContent = 'Scan error: ' + e.message;
     } finally {
-      btnScan.disabled = false;
+      localBusy = false;
+      updateUiBusyState();
     }
   });
 
   btnMap.addEventListener('click', async function() {
+    if (studioBusy || localBusy) return;
+    unlockAudio();
+    localBusy = true;
+    updateUiBusyState();
     txtRemote.textContent = 'Painting coverage heatmap...';
     try {
       await postJson('/api/map/paint-coverage', {});
       txtRemote.textContent = '✓ Painted Accuracy Heatmap (Green/Yellow/Red)';
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
+    finally {
+      localBusy = false;
+      updateUiBusyState();
+    }
   });
 
   btnUndo.addEventListener('click', async function() {
+    if (studioBusy || localBusy) return;
+    unlockAudio();
+    localBusy = true;
+    updateUiBusyState();
     txtRemote.textContent = 'Undoing last round...';
     try {
       const r = await postJson('/api/rounds/undo-last', {});
       txtRemote.textContent = '✓ ' + (r.summary_text || 'Undid last round');
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
+    finally {
+      localBusy = false;
+      updateUiBusyState();
+    }
   });
 
   btnFx.addEventListener('click', async function() {
+    if (studioBusy || localBusy) return;
+    unlockAudio();
+    localBusy = true;
+    updateUiBusyState();
     txtRemote.textContent = 'Toggling 3D FX...';
     try {
       const r = await postJson('/api/effects/toggle', {});
       txtRemote.textContent = '✓ ' + (r.summary_text || 'Toggled 3D FX');
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
+    finally {
+      localBusy = false;
+      updateUiBusyState();
+    }
   });
 
   btnDim.addEventListener('click', function() { dimShield.style.display = 'flex'; });

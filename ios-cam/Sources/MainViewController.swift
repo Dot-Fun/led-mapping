@@ -1,5 +1,6 @@
 import UIKit
 import AVFoundation
+import AudioToolbox
 
 final class MainViewController: UIViewController {
     private let previewContainer = UIView()
@@ -25,10 +26,15 @@ final class MainViewController: UIViewController {
     private let preferredHttpPort: UInt16 = 8788
     private var activeHttpPort: UInt16 = 8788
     private var studioHostUrl: String?
+    private var studioBusy = false
+    private var localBusy = false
+    private var lastCompletionSeq: Int?
+    private var statusPollTask: Task<Void, Never>?
     private var dimmed = false
     private var savedBrightness: CGFloat = UIScreen.main.brightness
 
     private let haptic = UIImpactFeedbackGenerator(style: .light)
+    private let notifyHaptic = UINotificationFeedbackGenerator()
 
     private lazy var modelCode: String = {
         let hw = NetworkUtils.hardwareModelCode()
@@ -64,6 +70,7 @@ final class MainViewController: UIViewController {
     }
 
     deinit {
+        statusPollTask?.cancel()
         restoreBrightnessIfDimmed()
         beacon?.stop()
         httpServer?.stop()
@@ -288,7 +295,9 @@ final class MainViewController: UIViewController {
                     guard let self = self else { return }
                     if self.studioHostUrl != hostUrl {
                         self.studioHostUrl = hostUrl
+                        self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
                         self.lblRemote.text = "Connected to Studio: \(hostUrl)"
+                        self.startStatusPolling(host: hostUrl)
                     }
                 }
             },
@@ -336,17 +345,94 @@ final class MainViewController: UIViewController {
         return lvl >= 0 ? Int((lvl * 100.0).rounded()) : -1
     }
 
+    // MARK: - Busy State & Completion Chime
+
+    @MainActor
+    private func updateUiBusyState() {
+        let locked = studioBusy || localBusy
+        let btns = [btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnLink]
+        for b in btns {
+            b.isEnabled = !locked
+            b.alpha = locked ? 0.35 : 1.0
+        }
+    }
+
+    @MainActor
+    private func playDoneChime(isError: Bool) {
+        AudioServicesPlaySystemSound(isError ? 1053 : 1025)
+        notifyHaptic.notificationOccurred(isError ? .error : .success)
+    }
+
+    private func startStatusPolling(host: String) {
+        statusPollTask?.cancel()
+        statusPollTask = Task { [weak self] in
+            guard let url = URL(string: "\(host)/api/status") else { return }
+            while !Task.isCancelled {
+                do {
+                    var req = URLRequest(url: url, timeoutInterval: 2.5)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        await MainActor.run {
+                            self?.applyStudioStatus(obj)
+                        }
+                    }
+                } catch {
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    @MainActor
+    private func applyStudioStatus(_ obj: [String: Any]) {
+        let busy = (obj["busy"] as? Bool) ?? false
+        let pct = (obj["pct"] as? Int) ?? 0
+        let msg = (obj["message"] as? String) ?? ""
+        let task = (obj["task"] as? String) ?? ""
+        let seq = (obj["completion_seq"] as? Int) ?? 0
+        let doneStatus = (obj["last_completion_status"] as? String) ?? "ok"
+        let doneMsg = (obj["last_completion_message"] as? String) ?? ""
+
+        studioBusy = busy
+        updateUiBusyState()
+
+        if busy {
+            let pctStr = pct > 0 ? " (\(pct)%)" : ""
+            let label = !msg.isEmpty ? msg : (!task.isEmpty ? task : "Studio busy...")
+            lblRemote.textColor = UIColor(hex: 0xFDE68A)
+            lblRemote.text = "⏳ Working\(pctStr): \(label)"
+        } else {
+            if let prev = lastCompletionSeq {
+                if seq > prev {
+                    lastCompletionSeq = seq
+                    let isErr = (doneStatus == "error")
+                    lblRemote.textColor = UIColor(hex: isErr ? 0xF87171 : 0x4ADE80)
+                    if !doneMsg.isEmpty {
+                        lblRemote.text = (isErr ? "⚠ " : "✓ ") + doneMsg
+                    }
+                    playDoneChime(isError: isErr)
+                }
+            } else {
+                lastCompletionSeq = seq
+            }
+        }
+    }
+
     // MARK: - Button Actions
 
     @objc private func onTapScan() {
+        guard !studioBusy && !localBusy else { return }
         haptic.impactOccurred()
         guard let host = studioHostUrl else {
             lblRemote.text = "Not linked to Studio yet — tap Refresh Fleet or Studio"
             beacon?.broadcastNow()
             return
         }
-        btnScan.isEnabled = false
-        btnScan.alpha = 0.6
+        localBusy = true
+        updateUiBusyState()
+        lblRemote.textColor = UIColor(hex: 0xFDE68A)
         lblRemote.text = "⚡ Locking AE & scanning all cameras..."
 
         Task {
@@ -357,19 +443,21 @@ final class MainViewController: UIViewController {
                     "brightness": 165,
                     "settle_ms": 140
                 ]
-                let resp = try await postJson("\(host)/api/scan/start", body: scanBody, timeoutSec: 45)
+                let resp = try await postJson("\(host)/api/scan/start", body: scanBody, timeoutSec: 240)
                 let summary = (resp["summary_text"] as? String) ?? "Scan complete!"
                 _ = try? await postJson("\(host)/api/map/paint-coverage", body: [:])
                 await MainActor.run {
+                    self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
                     self.lblRemote.text = "✓ \(summary)"
-                    self.btnScan.isEnabled = true
-                    self.btnScan.alpha = 1.0
+                    self.localBusy = false
+                    self.updateUiBusyState()
                 }
             } catch {
                 await MainActor.run {
+                    self.lblRemote.textColor = UIColor(hex: 0xF87171)
                     self.lblRemote.text = "Scan error: \(error.localizedDescription)"
-                    self.btnScan.isEnabled = true
-                    self.btnScan.alpha = 1.0
+                    self.localBusy = false
+                    self.updateUiBusyState()
                 }
             }
         }
@@ -443,6 +531,7 @@ final class MainViewController: UIViewController {
                   !raw.isEmpty else { return }
             let normalized = raw.hasPrefix("http") ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : "http://\(raw)"
             self.studioHostUrl = normalized
+            self.startStatusPolling(host: normalized)
             self.lblRemote.text = "Registering with \(normalized)..."
             let myUrl = "http://\(NetworkUtils.localIPv4()):\(self.activeHttpPort)"
             Task {
@@ -462,19 +551,33 @@ final class MainViewController: UIViewController {
     }
 
     private func triggerRemoteAction(_ path: String, fallback: String) {
+        guard !studioBusy && !localBusy else { return }
         guard let host = studioHostUrl else {
             lblRemote.text = "Not linked to Studio yet"
             beacon?.broadcastNow()
             return
         }
-        lblRemote.text = "Sending \(path)..."
+        localBusy = true
+        updateUiBusyState()
+        lblRemote.textColor = UIColor(hex: 0xFDE68A)
+        lblRemote.text = "Working (\(path))..."
         Task {
             do {
-                let resp = try await postJson("\(host)\(path)", body: [:])
+                let resp = try await postJson("\(host)\(path)", body: [:], timeoutSec: 120)
                 let msg = (resp["summary_text"] as? String) ?? fallback
-                await MainActor.run { self.lblRemote.text = "✓ \(msg)" }
+                await MainActor.run {
+                    self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
+                    self.lblRemote.text = "✓ \(msg)"
+                    self.localBusy = false
+                    self.updateUiBusyState()
+                }
             } catch {
-                await MainActor.run { self.lblRemote.text = "Error: \(error.localizedDescription)" }
+                await MainActor.run {
+                    self.lblRemote.textColor = UIColor(hex: 0xF87171)
+                    self.lblRemote.text = "Error: \(error.localizedDescription)"
+                    self.localBusy = false
+                    self.updateUiBusyState()
+                }
             }
         }
     }

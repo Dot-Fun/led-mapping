@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -21,8 +23,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
@@ -49,6 +54,13 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var studioHostUrl: String? = null
+    @Volatile
+    private var studioBusy: Boolean = false
+    @Volatile
+    private var localBusy: Boolean = false
+    @Volatile
+    private var lastCompletionSeq: Int? = null
+    private var statusPollJob: Job? = null
 
     private var cameraController: CameraController? = null
     private var httpServer: CameraHttpServer? = null
@@ -124,8 +136,12 @@ class MainActivity : AppCompatActivity() {
             onHostDiscovered = { hostUrl ->
                 if (studioHostUrl != hostUrl) {
                     studioHostUrl = hostUrl
-                    runOnUiThread { txtRemote.text = "Connected to Studio: $hostUrl" }
+                    runOnUiThread {
+                        txtRemote.setTextColor(0xFF4ADE80.toInt())
+                        txtRemote.text = "Connected to Studio: $hostUrl"
+                    }
                     checkForUpdate(hostUrl)
+                    startStatusPolling(hostUrl)
                 }
             }
         )
@@ -177,22 +193,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getLocalIp(): String {
+        var nonTunFallback: String? = null
+        var tunFallback: String? = null
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces()
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        return addr.hostAddress ?: continue
+                        val ip = addr.hostAddress ?: continue
+                        if (name.startsWith("wlan") || name.startsWith("eth")) {
+                            return ip
+                        }
+                        if (name.startsWith("tun")) {
+                            if (tunFallback == null) tunFallback = ip
+                        } else if (nonTunFallback == null) {
+                            nonTunFallback = ip
+                        }
                     }
                 }
             }
         } catch (_: Throwable) {
         }
-        return "127.0.0.1"
+        return nonTunFallback ?: tunFallback ?: "127.0.0.1"
     }
 
     private fun getBatteryPct(): Int {
@@ -202,13 +229,108 @@ class MainActivity : AppCompatActivity() {
         return if (level >= 0 && scale > 0) (level * 100) / scale else -1
     }
 
+    private fun updateUiBusyState() {
+        runOnUiThread {
+            val locked = studioBusy || localBusy
+            val btns = listOf(btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnUpdate)
+            for (b in btns) {
+                b.isEnabled = !locked
+                b.alpha = if (locked) 0.35f else 1.0f
+            }
+        }
+    }
+
+    private fun playDoneChime(isError: Boolean) {
+        uiScope.launch {
+            try {
+                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
+                try {
+                    if (isError) {
+                        tg.startTone(ToneGenerator.TONE_PROP_NACK, 260)
+                        delay(340)
+                    } else {
+                        tg.startTone(ToneGenerator.TONE_PROP_ACK, 180)
+                        delay(220)
+                        tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 240)
+                        delay(300)
+                    }
+                } finally {
+                    tg.release()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        runOnUiThread {
+            txtRemote.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+
+    private fun startStatusPolling(host: String) {
+        statusPollJob?.cancel()
+        statusPollJob = uiScope.launch {
+            while (isActive) {
+                try {
+                    val conn = (URL("$host/api/status").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 2000
+                        readTimeout = 2500
+                    }
+                    val code = conn.responseCode
+                    val text = if (code in 200..299) conn.inputStream.bufferedReader().readText() else ""
+                    conn.disconnect()
+                    if (code in 200..299 && text.isNotEmpty()) {
+                        val obj = JSONObject(text)
+                        val busy = obj.optBoolean("busy", false)
+                        val pct = obj.optInt("pct", 0)
+                        val msg = obj.optString("message", "")
+                        val task = obj.optString("task", "")
+                        val seq = obj.optInt("completion_seq", 0)
+                        val doneStatus = obj.optString("last_completion_status", "ok")
+                        val doneMsg = obj.optString("last_completion_message", "")
+
+                        studioBusy = busy
+                        updateUiBusyState()
+
+                        if (busy) {
+                            val pctStr = if (pct > 0) " ($pct%)" else ""
+                            val label = msg.ifEmpty { task.ifEmpty { "Studio busy..." } }
+                            runOnUiThread {
+                                txtRemote.setTextColor(0xFFFDE68A.toInt())
+                                txtRemote.text = "⏳ Working$pctStr: $label"
+                            }
+                        } else {
+                            val prev = lastCompletionSeq
+                            if (prev == null) {
+                                lastCompletionSeq = seq
+                            } else if (seq > prev) {
+                                lastCompletionSeq = seq
+                                val isErr = doneStatus == "error"
+                                runOnUiThread {
+                                    txtRemote.setTextColor(if (isErr) 0xFFF87171.toInt() else 0xFF4ADE80.toInt())
+                                    if (doneMsg.isNotEmpty()) {
+                                        txtRemote.text = (if (isErr) "⚠ " else "✓ ") + doneMsg
+                                    }
+                                }
+                                playDoneChime(isErr)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+                delay(1000L)
+            }
+        }
+    }
+
     private fun triggerRemoteScan() {
+        if (studioBusy || localBusy) return
         val host = studioHostUrl
         if (host == null) {
             txtRemote.text = "Not linked to Studio yet — wait 2s or tap Refresh Fleet"
             return
         }
-        btnScan.isEnabled = false
+        localBusy = true
+        updateUiBusyState()
+        txtRemote.setTextColor(0xFFFDE68A.toInt())
         txtRemote.text = "⚡ Locking AE & scanning all cameras..."
         uiScope.launch {
             try {
@@ -219,7 +341,7 @@ class MainActivity : AppCompatActivity() {
                     put("brightness", 165)
                     put("settle_ms", 140)
                 }.toString()
-                val resp = postJson("$host/api/scan/start", body, timeoutMs = 45_000)
+                val resp = postJson("$host/api/scan/start", body, timeoutMs = 240_000)
                 val summary = resp.optString("summary_text", "Scan complete!")
                 // Immediately paint 3D accuracy heatmap so you see Green/Yellow/Red on the lights!
                 try {
@@ -227,32 +349,48 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {
                 }
                 runOnUiThread {
+                    txtRemote.setTextColor(0xFF4ADE80.toInt())
                     txtRemote.text = "✓ $summary"
-                    btnScan.isEnabled = true
                 }
             } catch (t: Throwable) {
                 runOnUiThread {
+                    txtRemote.setTextColor(0xFFF87171.toInt())
                     txtRemote.text = "Scan error: ${t.message}"
-                    btnScan.isEnabled = true
                 }
+            } finally {
+                localBusy = false
+                updateUiBusyState()
             }
         }
     }
 
     private fun triggerRemoteAction(path: String, jsonBody: String?, fallbackMsg: String) {
+        if (studioBusy || localBusy) return
         val host = studioHostUrl
         if (host == null) {
             txtRemote.text = "Not linked to Studio yet"
             return
         }
-        txtRemote.text = "Sending $path..."
+        localBusy = true
+        updateUiBusyState()
+        txtRemote.setTextColor(0xFFFDE68A.toInt())
+        txtRemote.text = "Working ($path)..."
         uiScope.launch {
             try {
-                val resp = postJson("$host$path", jsonBody ?: "{}")
+                val resp = postJson("$host$path", jsonBody ?: "{}", timeoutMs = 120_000)
                 val msg = resp.optString("summary_text", fallbackMsg)
-                runOnUiThread { txtRemote.text = "✓ $msg" }
+                runOnUiThread {
+                    txtRemote.setTextColor(0xFF4ADE80.toInt())
+                    txtRemote.text = "✓ $msg"
+                }
             } catch (t: Throwable) {
-                runOnUiThread { txtRemote.text = "Error: ${t.message}" }
+                runOnUiThread {
+                    txtRemote.setTextColor(0xFFF87171.toInt())
+                    txtRemote.text = "Error: ${t.message}"
+                }
+            } finally {
+                localBusy = false
+                updateUiBusyState()
             }
         }
     }
@@ -357,6 +495,14 @@ class MainActivity : AppCompatActivity() {
                     btnUpdate.isEnabled = true
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (cameraController != null) {
+            txtEndpoint.text = "http://${getLocalIp()}:$activeHttpPort  ($deviceId)"
+            cameraController?.ensureCameraOpen()
         }
     }
 
