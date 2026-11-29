@@ -1318,17 +1318,20 @@ export default function App() {
                   <button className="mini-btn primary" onClick={loadInstallUrls}>Retry</button>
                 </div>
               ) : (
-                installUrls.map((item) => (
-                  <div key={item.url} className="qr-card">
-                    <div className="section-label">{item.label}</div>
-                    <img
-                      className="qr-img"
-                      src={`/api/install-qr.png?url=${encodeURIComponent(item.url)}`}
-                      alt={item.label}
-                    />
-                    <a className="qr-url" href={item.url} target="_blank" rel="noreferrer">{item.url}</a>
-                  </div>
-                ))
+                installUrls.map((item) => {
+                  const isCam = item.url.endsWith('/cam')
+                  return (
+                    <div key={item.url} className={`qr-card ${isCam ? 'featured' : ''}`}>
+                      <div className="section-label">{item.label}</div>
+                      <img
+                        className="qr-img"
+                        src={`/api/install-qr.png?url=${encodeURIComponent(item.url)}`}
+                        alt={item.label}
+                      />
+                      <a className="qr-url" href={item.url} target="_blank" rel="noreferrer">{item.url}</a>
+                    </div>
+                  )
+                })
               )}
             </div>
           </div>
