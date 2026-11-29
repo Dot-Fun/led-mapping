@@ -1,13 +1,15 @@
 import React, { useEffect, useRef } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { Map3DResult, MappedLED3D } from '../types'
+import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
 
 interface Props {
   map3d: Map3DResult | null
   liveRgb: Uint8Array | null
   selectedLedId: number | null
   onSelectLed: (led: MappedLED3D) => void
+  selectedCameraViewId?: string | null
+  onSelectCamera?: (cam: SolvedCameraPose) => void
   showCameras: boolean
   colorMode: 'live' | 'coverage' | 'controller'
 }
@@ -50,6 +52,8 @@ export const Viewport3D: React.FC<Props> = ({
   liveRgb,
   selectedLedId,
   onSelectLed,
+  selectedCameraViewId,
+  onSelectCamera,
   showCameras,
   colorMode,
 }) => {
@@ -173,18 +177,44 @@ export const Viewport3D: React.FC<Props> = ({
     controls.addEventListener('change', onControlChange)
     controls.addEventListener('end', onControlEnd)
 
+    const onSelectCameraRef = { current: onSelectCamera }
+    let downX = 0
+    let downY = 0
+    const handlePointerDown = (ev: PointerEvent) => {
+      downX = ev.clientX
+      downY = ev.clientY
+    }
     const handleClick = (ev: MouseEvent) => {
-      if (!pointsRef.current || !cameraRef.current) return
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return
+      if (!cameraRef.current) return
       const rect = renderer.domElement.getBoundingClientRect()
       pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1
       pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1
       raycaster.setFromCamera(pointer, cameraRef.current)
+
+      // Check camera frustums first when cameras are visible so clicking a cone selects that camera shot
+      if (camGroupRef.current && camGroupRef.current.children.length > 0 && onSelectCameraRef.current) {
+        const camHits = raycaster.intersectObjects(camGroupRef.current.children, true)
+        for (const h of camHits) {
+          let cur: THREE.Object3D | null = h.object
+          while (cur) {
+            if (cur.userData?.solvedCamera) {
+              onSelectCameraRef.current(cur.userData.solvedCamera as SolvedCameraPose)
+              return
+            }
+            cur = cur.parent
+          }
+        }
+      }
+
+      if (!pointsRef.current) return
       const hits = raycaster.intersectObject(pointsRef.current)
       if (hits.length > 0 && hits[0].index !== undefined) {
         const led = visibleLedsRef.current[hits[0].index]
         if (led) onSelectLed(led)
       }
     }
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown)
     renderer.domElement.addEventListener('click', handleClick)
 
     scheduleFrame()
@@ -207,6 +237,7 @@ export const Viewport3D: React.FC<Props> = ({
       controls.removeEventListener('change', onControlChange)
       controls.removeEventListener('end', onControlEnd)
       ro.disconnect()
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown)
       renderer.domElement.removeEventListener('click', handleClick)
       spriteTex.dispose()
       haloGeo.dispose()
@@ -215,7 +246,7 @@ export const Viewport3D: React.FC<Props> = ({
       renderer.dispose()
       el.removeChild(renderer.domElement)
     }
-  }, [onSelectLed])
+  }, [onSelectLed, onSelectCamera])
 
   // Rebuild geometry when map3d changes
   useEffect(() => {
@@ -278,23 +309,27 @@ export const Viewport3D: React.FC<Props> = ({
     scene.add(pts)
     pointsRef.current = pts
 
-    // Draw solved camera frustums in dotfun vermilion + gold
+    // Draw solved camera frustums in dotfun vermilion + gold (clickable to inspect/delete!)
     if (showCameras) {
       for (const cam of map3d.cameras) {
+        const isSel = cam.view_id === selectedCameraViewId
         const origin = new THREE.Vector3(...cam.position)
         const dir = new THREE.Vector3(...cam.look_dir).normalize()
-        const arrow = new THREE.ArrowHelper(dir, origin, 0.32, 0xff3c00, 0.08, 0.05)
+        const arrowColor = isSel ? 0x38bdf8 : 0xff3c00
+        const arrow = new THREE.ArrowHelper(dir, origin, isSel ? 0.42 : 0.32, arrowColor, 0.08, 0.05)
+        arrow.userData.solvedCamera = cam
         camGroup.add(arrow)
         const dot = new THREE.Mesh(
-          new THREE.SphereGeometry(0.022, 14, 14),
-          new THREE.MeshBasicMaterial({ color: 0xe9cf77 })
+          new THREE.SphereGeometry(isSel ? 0.04 : 0.028, 14, 14),
+          new THREE.MeshBasicMaterial({ color: isSel ? 0x38bdf8 : 0xe9cf77 })
         )
         dot.position.copy(origin)
+        dot.userData.solvedCamera = cam
         camGroup.add(dot)
       }
     }
     requestRenderRef.current()
-  }, [map3d, showCameras])
+  }, [map3d, showCameras, selectedCameraViewId])
 
   // Update LED colors smoothly on liveRgb or mode change + position selection halo
   useEffect(() => {

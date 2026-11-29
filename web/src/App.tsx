@@ -8,6 +8,7 @@ import type {
   EffectState,
   MappedLED3D,
   ProjectData,
+  SolvedCameraPose,
   WLEDController,
   WLEDDiagnostics,
 } from './types'
@@ -75,6 +76,8 @@ export default function App() {
   const [settleMs, setSettleMs] = useState(110)
 
   const [selectedLed, setSelectedLed] = useState<MappedLED3D | null>(null)
+  const [selectedCamera, setSelectedCamera] = useState<SolvedCameraPose | null>(null)
+  const [deletingCamView, setDeletingCamView] = useState(false)
   const [colorMode, setColorMode] = useState<'live' | 'coverage' | 'controller'>('live')
   const [showCameras, setShowCameras] = useState(true)
   const [newWledIp, setNewWledIp] = useState('')
@@ -344,6 +347,31 @@ export default function App() {
     return () => clearInterval(tick)
   }, [apiPost, handleStartScan, scanning, walkAround, walkIntervalSec])
 
+  const handleSelectCamera = useCallback((cam: SolvedCameraPose) => {
+    setSelectedLed(null)
+    setSelectedCamera(cam)
+    playLedPing(sfxRef.current)
+  }, [])
+
+  const handleDeleteSelectedCamera = useCallback(async () => {
+    if (!selectedCamera || deletingCamView) return
+    setDeletingCamView(true)
+    try {
+      const url = `/api/rounds/${encodeURIComponent(selectedCamera.round_id)}/views/${encodeURIComponent(selectedCamera.camera_id)}`
+      const r = await fetch(url, { method: 'DELETE' })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`)
+      playLevelSnap(sfxRef.current)
+      notify('info', d.summary_text || `Deleted ${selectedCamera.camera_name} from ${selectedCamera.round_id} and re-solved.`)
+      setSelectedCamera(null)
+      await refreshAll()
+    } catch (e) {
+      notify('error', `Delete camera shot failed: ${(e as Error).message}`)
+    } finally {
+      setDeletingCamView(false)
+    }
+  }, [deletingCamView, notify, refreshAll, selectedCamera])
+
   const handleLockAllCams = useCallback(async () => {
     await apiPost('/api/cameras/lock-all')
     playLevelSnap(sfxRef.current)
@@ -352,6 +380,7 @@ export default function App() {
   }, [apiPost, notify, refreshAll])
 
   const handleSelectLed = useCallback(async (led: MappedLED3D) => {
+    setSelectedCamera(null)
     setSelectedLed(led)
     playLedPing(sfxRef.current)
     try {
@@ -593,6 +622,8 @@ export default function App() {
           liveRgb={liveRgb}
           selectedLedId={selectedLed?.global_id ?? null}
           onSelectLed={handleSelectLed}
+          selectedCameraViewId={selectedCamera?.view_id ?? null}
+          onSelectCamera={handleSelectCamera}
           showCameras={showCameras}
           colorMode={colorMode}
         />
@@ -716,6 +747,33 @@ export default function App() {
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* SELECTED CAMERA SHOT FLOATING INSPECTOR CARD */}
+      {selectedCamera && (
+        <div className="led-inspector">
+          <div className="inspector-head">
+            <strong>{selectedCamera.camera_name}</strong>
+            <button className="icon-btn" onClick={() => setSelectedCamera(null)} aria-label="Close camera inspector">✕</button>
+          </div>
+          <div className="inspector-meta">
+            <span>{selectedCamera.round_id} · Zone {selectedCamera.component_id}</span>
+            <span className="tag measured">{selectedCamera.inlier_count} inliers</span>
+          </div>
+          <div className="mono-coords">
+            X {selectedCamera.position[0].toFixed(2)} · Y {selectedCamera.position[1].toFixed(2)} · Z {selectedCamera.position[2].toFixed(2)}
+          </div>
+          <div className="inspector-foot">
+            <span>{selectedCamera.median_reproj_px.toFixed(2)}px median err</span>
+            <button
+              className="mini-btn danger"
+              disabled={deletingCamView || scanning}
+              onClick={handleDeleteSelectedCamera}
+            >
+              {deletingCamView ? 'Re-solving...' : 'Delete Shot'}
+            </button>
           </div>
         </div>
       )}

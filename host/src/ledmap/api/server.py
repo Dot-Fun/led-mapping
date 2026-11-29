@@ -1049,6 +1049,50 @@ async def toggle_effect():
     return {"running": True, "summary_text": f"Playing {state.engine.effect_id} @ {int(state.engine.fps)} FPS"}
 
 
+@app.delete("/api/rounds/{round_id}/views/{camera_id:path}")
+async def delete_round_view(round_id: str, camera_id: str):
+    """Delete a single camera shot (ViewObservations) from a round and re-solve the 3D map."""
+    state.require_not_busy()
+    target_round = next((r for r in state.project.rounds if r.round_id == round_id), None)
+    if target_round is None:
+        raise HTTPException(status_code=404, detail="Round not found")
+    before = len(target_round.views)
+    if not any(v.camera_id == camera_id or v.view_id == camera_id for v in target_round.views):
+        raise HTTPException(status_code=404, detail="Camera view not found in round")
+    async with state.scan_lock:
+        target_round.views = [
+            v for v in target_round.views if v.camera_id != camera_id and v.view_id != camera_id
+        ]
+        if len(target_round.views) == before:
+            raise HTTPException(status_code=404, detail="Camera view not found in round")
+        if not target_round.views:
+            state.project.rounds = [r for r in state.project.rounds if r.round_id != round_id]
+        state.begin_work("delete_view", f"Removing {camera_id} from {round_id} & re-solving 3D map...", stage="solving", pct=50)
+        try:
+            prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
+            prev_rot = state.project.map_3d.rotation_euler_deg if state.project.map_3d else [0.0, 0.0, 0.0]
+            state.project.map_3d = await asyncio.to_thread(
+                solve_multi_round_3d,
+                state.project.rounds,
+                state.project.led_table,
+                True,
+                8,
+                prev_scale,
+                prev_rot,
+                state.bridge_controller_ids(),
+            )
+            state.store.save(state.project)
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            summary_text = f"Removed {camera_id} from {round_id} · {m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · {m.median_reproj_px}px"
+            state.finish_work("ok", summary_text)
+            await state.notify_state_changed("rounds")
+            return {"removed_view_id": f"{round_id}:{camera_id}", "summary_text": summary_text, "map_3d": m.model_dump()}
+        except Exception as e:
+            state.finish_work("error", str(e))
+            raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.delete("/api/rounds/{round_id}")
 async def delete_round(round_id: str):
     state.require_not_busy()

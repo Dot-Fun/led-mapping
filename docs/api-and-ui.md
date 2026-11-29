@@ -65,6 +65,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/scan/start` | `{mode="ternary_ecc", label="", brightness=140, settle_ms=110}`. Guards with `scan_lock` (409 if busy), stops engine, enforces append-only `led_table`. `delta_ternary` scans ~15% spaced measured anchors + all non-measured LEDs. Auto-solves 3D map preserving prior scale/rotation, saves, syncs engine, broadcasts `scan_complete`, returns `{round, map_3d, summary_text}`. |
 | | `POST /api/rounds/{round_id}/toggle` | `{enabled}` — Flips round flag and saves (caller invokes `/api/map/solve` to re-solve). |
 | | `POST /api/rounds/undo-last` | Pops last round, re-solves, saves, syncs scene. |
+| | `DELETE /api/rounds/{round_id}/views/{camera_id:path}` | Removes a single camera shot from `round_id` (drops round if empty), re-solves preserving prior scale/rotation, saves, syncs scene. Exposed in Studio via clicking any 3D camera frustum (`Delete Shot`). |
 | | `DELETE /api/rounds/{round_id}` | Removes round, re-solves, saves, syncs scene. |
 | **3D Map & Tools** | `POST /api/map/solve` | `{interpolate_occluded=true, max_interp_gap=8, scale_meters_per_unit=1.0, rotation_euler_deg=[0,0,0]}` — Re-solves, saves, syncs scene. |
 | | `POST /api/map/auto-level` | Re-solves base `[0,0,0]`, RANSAC-fits dominant vertical plane (`\|ny\| < 0.5`, >=10 measured LEDs in component 0), solves exact `Rx(pitch)` + `Ry(yaw)` Euler `[pitch, yaw, 0.0]` so wall faces `+Z`, re-solves, saves, syncs. |

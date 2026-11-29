@@ -280,3 +280,42 @@ def test_asymmetric_fov_clustering_admits_narrow_cam_and_isolates_doorway_peek()
     assert {"wide_out", "narrow_iphone"} in comp_sets
     assert {"indoor_a", "indoor_b"} in comp_sets
     assert len(comp_sets) == 2
+
+
+def test_delete_single_camera_view_endpoint(monkeypatch):
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.models import ProjectData
+
+    orig_proj = server.state.project
+    monkeypatch.setattr(server.state.store, "save", lambda _p: None)
+    try:
+        v1 = ViewObservations(
+            view_id="r1:cam_good", round_id="r1", camera_id="cam_good", camera_name="Good Cam",
+            width=640, height=480,
+            intrinsics=CameraIntrinsics(fx=600, fy=600, cx=320, cy=240, dist=[0.0]*5, source="estimated_fov"),
+            detections={0: [Candidate2D(u=100, v=100, score=0.9)]},
+        )
+        v2 = ViewObservations(
+            view_id="r1:cam_bad", round_id="r1", camera_id="cam_bad", camera_name="Bad Cam",
+            width=640, height=480,
+            intrinsics=CameraIntrinsics(fx=600, fy=600, cx=320, cy=240, dist=[0.0]*5, source="estimated_fov"),
+            detections={0: [Candidate2D(u=200, v=200, score=0.9)]},
+        )
+        server.state.project = ProjectData(
+            name="del_view_test",
+            created_at=1.0,
+            led_table=[LEDDescriptor(global_id=0, controller_id="c1", controller_name="C1", led_index=0)],
+            rounds=[ScanRound(round_id="r1", created_at=1.0, views=[v1, v2])],
+        )
+        server.state.busy = False
+        server.state.scanning = False
+
+        client = TestClient(server.app)
+        resp = client.delete("/api/rounds/r1/views/cam_bad")
+        assert resp.status_code == 200
+        assert resp.json()["removed_view_id"] == "r1:cam_bad"
+        assert len(server.state.project.rounds) == 1
+        assert [v.camera_id for v in server.state.project.rounds[0].views] == ["cam_good"]
+    finally:
+        server.state.project = orig_proj

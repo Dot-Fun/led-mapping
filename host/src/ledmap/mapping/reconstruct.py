@@ -179,6 +179,7 @@ def _enumerate_led_hypotheses(
     max_reproj_px: float = 12.0,
     min_parallax_deg: float = 5.0,
     min_baseline: float = 0.25,
+    max_seed_views: int = 12,
 ) -> list[tuple[np.ndarray, dict[int, int], float, float]]:
     """Generate multi-view 3D hypotheses for one LED from all candidate 2D blobs (including reflections).
 
@@ -201,20 +202,28 @@ def _enumerate_led_hypotheses(
     hypotheses: list[tuple[np.ndarray, dict[int, int], float, float]] = []
     seen_sets: set[frozenset[tuple[int, int]]] = set()
 
-    # Select up to 12 seed views prioritizing DISTINCT 3D camera positions so stationary desk
-    # cameras across 10+ rounds NEVER crowd out moved phone viewpoints (scale-adaptive so indoor
-    # 1m baselines stay distinct even when merged into a 10m+ outdoor yard!).
-    all_c = np.array([centers[vi] for vi in obs_views], dtype=np.float64)
+    # Select up to 16 seed views prioritizing calibrated cameras, high blob scores, and DISTINCT 3D
+    # camera positions so stationary desk cameras across 10+ rounds NEVER crowd out moved phone
+    # viewpoints (scale-adaptive so indoor 1m baselines stay distinct even in a 10m+ outdoor yard!).
+    obs_views_ranked = sorted(
+        obs_views,
+        key=lambda vi: (
+            1 if views[vi].intrinsics.source != "estimated_fov" else 0,
+            views[vi].detections[gid][0].score,
+        ),
+        reverse=True,
+    )
+    all_c = np.array([centers[vi] for vi in obs_views_ranked], dtype=np.float64)
     cam_span = float(np.linalg.norm(all_c.max(axis=0) - all_c.min(axis=0))) if len(all_c) >= 2 else 1.0
     dedup_dist = min(0.20, max(0.03, 0.04 * cam_span))
     seed_views: list[int] = []
-    for vi in obs_views:
+    for vi in obs_views_ranked:
         if all(float(np.linalg.norm(centers[vi] - centers[sv])) >= dedup_dist for sv in seed_views):
             seed_views.append(vi)
-        if len(seed_views) >= 12:
+        if len(seed_views) >= max_seed_views:
             break
     if len(seed_views) < 2:
-        seed_views = obs_views[:12]
+        seed_views = obs_views_ranked[:max_seed_views]
     eff_min_base = min(min_baseline, max(0.03, 0.04 * cam_span))
     for a_idx in range(len(seed_views)):
         va = seed_views[a_idx]
@@ -225,6 +234,7 @@ def _enumerate_led_hypotheses(
             pair_base = float(np.linalg.norm(centers[va] - centers[vb]))
             if pair_base < eff_min_base:
                 continue
+            pair_min_ang = min(min_parallax_deg, 3.0) if views[va].camera_id != views[vb].camera_id else min_parallax_deg
             cands_b = views[vb].detections[gid][:3]
             for ca_i, ca in enumerate(cands_a):
                 na = _undistort_uv((ca.u, ca.v), Ks[va], dists[va])
@@ -237,7 +247,7 @@ def _enumerate_led_hypotheses(
                     z_b = float((P_mats[vb] @ np.append(X0, 1.0))[2])
                     if z_a <= 0.05 or z_b <= 0.05 or z_a > 200.0 or z_b > 200.0:
                         continue
-                    if _triangulation_angle_deg(X0, [centers[va], centers[vb]]) < min_parallax_deg:
+                    if _triangulation_angle_deg(X0, [centers[va], centers[vb]]) < pair_min_ang:
                         continue
                     pa = _project_point(X0, poses[va][0], poses[va][1], Ks[va], dists[va])
                     pb = _project_point(X0, poses[vb][0], poses[vb][1], Ks[vb], dists[vb])
@@ -284,7 +294,8 @@ def _enumerate_led_hypotheses(
                     if X is None or not np.all(np.isfinite(X)):
                         continue
                     ang = _triangulation_angle_deg(X, [centers[v] for v in chosen])
-                    if ang < min_parallax_deg:
+                    chosen_min_ang = min(min_parallax_deg, 3.0) if len({views[v].camera_id for v in chosen}) >= 2 else min_parallax_deg
+                    if ang < chosen_min_ang:
                         continue
 
                     errs = []
@@ -917,7 +928,8 @@ def solve_multi_round_3d(
                 reprojectionError=pnp_thresh,
                 flags=cv2.SOLVEPNP_SQPNP,
             )
-            if not ok or inliers is None or len(inliers) < 4:
+            min_inl = 4 if len(best_matches) < 12 else max(6, int(0.12 * len(best_matches)))
+            if not ok or inliers is None or len(inliers) < min_inl:
                 failed_pnp.add(best_v)
                 continue
             inlier_idx = inliers.ravel()
@@ -933,6 +945,16 @@ def solve_multi_round_3d(
             )
             rv_final = rv2.ravel() if ok2 else rv.ravel()
             tv_final = tv2.ravel() if ok2 else tv.ravel()
+
+            # Reject sloppy PnP fits before adding a camera (prevents teleported poses!)
+            proj_chk, _ = cv2.projectPoints(
+                obj_p[inlier_idx], rv_final.reshape(3, 1), tv_final.reshape(3, 1), Ks[best_v], dists[best_v]
+            )
+            pnp_med_err = float(np.median(np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inlier_idx], axis=1)))
+            max_med_err = 15.0 if comp_views[best_v].intrinsics.source == "estimated_fov" else 6.5
+            if pnp_med_err > max_med_err:
+                failed_pnp.add(best_v)
+                continue
 
             # Hardware gravity sanity gate: reject grossly flipped planar-corner PnP poses (>25 deg off gravity)
             gv_cand = comp_views[best_v].gravity_cam
@@ -962,32 +984,44 @@ def solve_multi_round_3d(
             poses[best_v] = (rv_final, tv_final)
             registered.append(best_v)
 
-            # Only run intermediate BA when adding an uncalibrated webcam (to solve its fx, k1)
-            # — skip redundant BA on already-calibrated Android phones so 10+ round house/forest solves stay fast!
-            for g in best_matches:
+            # Add ONLY PnP-verified inliers to obs_by_gid so outlier detections never poison BA!
+            for ii in inlier_idx:
+                g = best_matches[int(ii)]
                 obs_by_gid.setdefault(g, {})[best_v] = 0
-            if comp_views[best_v].intrinsics.source == "estimated_fov":
+            if (
+                comp_views[best_v].intrinsics.source == "estimated_fov"
+                and len(registered) <= 8
+                and sum(1 for rv_i in registered if comp_views[rv_i].camera_id == comp_views[best_v].camera_id) == 1
+            ):
                 poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-                    registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=30
+                    registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=25
                 )
 
-            # Triangulate newly co-visible LEDs with the expanded camera set
+            # Triangulate newly co-visible LEDs observed by best_v (only LEDs in best_v gained a new view!)
             added_new_pts = 0
-            all_seen = set().union(*(set(comp_views[v].detections.keys()) for v in registered))
-            for gid in all_seen:
+            for gid in comp_views[best_v].detections.keys():
                 if gid in pts_3d:
                     continue
                 hyps = _enumerate_led_hypotheses(
-                    gid, registered, comp_views, poses, Ks, dists, max_reproj_px=20.0, min_parallax_deg=5.0, min_baseline=0.25
+                    gid,
+                    registered,
+                    comp_views,
+                    poses,
+                    Ks,
+                    dists,
+                    max_reproj_px=20.0,
+                    min_parallax_deg=5.0,
+                    min_baseline=0.25,
+                    max_seed_views=8,
                 )
                 if hyps:
                     pts_3d[gid] = hyps[0][0]
                     obs_by_gid[gid] = hyps[0][1]
                     added_new_pts += 1
-            if added_new_pts >= 12:
+            if added_new_pts >= max(12, int(0.10 * len(pts_3d))):
                 # Lock newly bridged room points & bridge camera pose with IMU-constrained BA before chaining further views!
                 poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-                    registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=40, loss="soft_l1"
+                    registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=25, loss="soft_l1"
                 )
             if added_new_pts > 0:
                 failed_pnp.clear()
@@ -1008,7 +1042,7 @@ def solve_multi_round_3d(
         hyps_by_gid: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]] = {}
         for gid in all_seen:
             hyps = _enumerate_led_hypotheses(
-                gid, registered, comp_views, poses, Ks, dists, max_reproj_px=24.0, min_parallax_deg=5.0, min_baseline=0.25
+                gid, registered, comp_views, poses, Ks, dists, max_reproj_px=24.0, min_parallax_deg=5.0, min_baseline=0.25, max_seed_views=10
             )
             if hyps:
                 hyps_by_gid[gid] = hyps
@@ -1021,24 +1055,126 @@ def solve_multi_round_3d(
         # 4. Global Robust Sparse Bundle Adjustment (soft_l1 pulls bridged rooms out of local twists,
         #    then cauchy polishes fine sub-pixel reprojection!)
         poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=60, loss="soft_l1"
+            registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=70, loss="soft_l1"
         )
 
+        # 4.0 Post-BA camera re-localization & garbage-pose eviction:
+        #     Any camera that registered early onto a small bridge and drifted/teleported gets
+        #     re-localized via SQPNP against the full refined 3D map (or evicted if still garbage),
+        #     preventing teleported poses from blowing up cam_span or poisoning triangulation!
+        if len(registered) > 2 and len(pts_3d) >= 12:
+            # Compute reference world gravity from well-fitting cameras
+            ref_gw_reloc = None
+            for rv_i in registered:
+                gv_r = comp_views[rv_i].gravity_cam
+                if gv_r and len(gv_r) == 3:
+                    gr_arr = np.asarray(gv_r, dtype=np.float64)
+                    gn_r = float(np.linalg.norm(gr_arr))
+                    if gn_r > 0.1:
+                        R_ref_p, _ = cv2.Rodrigues(poses[rv_i][0])
+                        ref_gw_reloc = (R_ref_p.T @ (gr_arr / gn_r)).ravel()
+                        break
+
+            evict_views: set[int] = set()
+            for v in list(registered[1:]):
+                vo = comp_views[v]
+                matches_v = [g for g in vo.detections if g in pts_3d and vo.detections[g]]
+                if len(matches_v) < 6:
+                    continue
+                cur_errs = []
+                for g in matches_v:
+                    pr = _project_point(pts_3d[g], poses[v][0], poses[v][1], Ks[v], dists[v])
+                    cur_errs.append(min(float(np.hypot(pr[0] - c.u, pr[1] - c.v)) for c in vo.detections[g][:3]))
+                cur_inl = sum(1 for e in cur_errs if e <= 10.0)
+                cur_med = float(np.median([e for e in cur_errs if e <= 10.0])) if cur_inl > 0 else 999.0
+                needs_reloc = (
+                    (len(matches_v) >= 16 and cur_inl < max(6, int(0.25 * len(matches_v))))
+                    or cur_inl < 4
+                    or cur_med > 5.0
+                )
+                if not needs_reloc:
+                    continue
+                obj_r = np.array([pts_3d[g] for g in matches_v], dtype=np.float64)
+                img_r = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches_v], dtype=np.float64)
+                thresh_r = 18.0 if vo.intrinsics.source == "estimated_fov" else 10.0
+                ok_r, rv_r, tv_r, inl_r = cv2.solvePnPRansac(
+                    obj_r, img_r, Ks[v], dists[v], iterationsCount=400, reprojectionError=thresh_r, flags=cv2.SOLVEPNP_SQPNP
+                )
+                relocalized = False
+                if ok_r and inl_r is not None and len(inl_r) >= max(6, cur_inl + 2):
+                    ii_r = inl_r.ravel()
+                    ok_r2, rv_r2, tv_r2 = cv2.solvePnP(
+                        obj_r[ii_r], img_r[ii_r], Ks[v], dists[v], rv_r, tv_r, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+                    )
+                    rv_f = rv_r2.ravel() if ok_r2 else rv_r.ravel()
+                    tv_f = tv_r2.ravel() if ok_r2 else tv_r.ravel()
+                    pr_r, _ = cv2.projectPoints(obj_r[ii_r], rv_f.reshape(3, 1), tv_f.reshape(3, 1), Ks[v], dists[v])
+                    med_r = float(np.median(np.linalg.norm(pr_r.reshape(-1, 2) - img_r[ii_r], axis=1)))
+                    grav_ok = True
+                    if ref_gw_reloc is not None and vo.gravity_cam and len(vo.gravity_cam) == 3:
+                        gc = np.asarray(vo.gravity_cam, dtype=np.float64)
+                        gcn = float(np.linalg.norm(gc))
+                        if gcn > 0.1:
+                            R_cand, _ = cv2.Rodrigues(rv_f)
+                            cand_gw = (R_cand.T @ (gc / gcn)).ravel()
+                            if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, ref_gw_reloc), -1.0, 1.0)))) > 25.0:
+                                grav_ok = False
+                    if grav_ok and med_r <= (10.0 if vo.intrinsics.source == "estimated_fov" else 6.5):
+                        poses[v] = (rv_f, tv_f)
+                        relocalized = True
+                if not relocalized and (cur_inl < 4 or (len(matches_v) >= 20 and cur_inl < max(6, int(0.10 * len(matches_v))))):
+                    evict_views.add(v)
+
+            if evict_views:
+                registered = [v for v in registered if v not in evict_views]
+                for v in evict_views:
+                    poses.pop(v, None)
+                for g in list(obs_by_gid.keys()):
+                    for v in evict_views:
+                        obs_by_gid[g].pop(v, None)
+
         # 4a. Post-calibration re-triangulation pass: now that lens distortion k1 & fx are solved,
-        #     re-enumerate hypotheses with tight 12px gate so every remaining valid edge LED snaps cleanly!
+        #     re-enumerate hypotheses with tight 12px gate so every remaining valid edge LED snaps cleanly,
+        #     while preserving any already-clean LEDs in pts_3d so lights never flicker out between scans!
         hyps_post: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]] = {}
         for gid in all_seen:
             hyps = _enumerate_led_hypotheses(
-                gid, registered, comp_views, poses, Ks, dists, max_reproj_px=12.0, min_parallax_deg=5.0, min_baseline=0.25
+                gid, registered, comp_views, poses, Ks, dists, max_reproj_px=12.0, min_parallax_deg=5.0, min_baseline=0.25, max_seed_views=10
             )
             if hyps:
                 hyps_post[gid] = hyps
         viterbi_post = _viterbi_select_strip_hypotheses(solver_led_table, hyps_post)
-        if len(viterbi_post) >= max(4, int(0.8 * len(pts_3d))):
+        if len(viterbi_post) >= max(4, int(0.75 * len(pts_3d))):
+            prev_pts = pts_3d
+            prev_obs = obs_by_gid
             pts_3d = {g: val[0] for g, val in viterbi_post.items()}
             obs_by_gid = {g: val[1] for g, val in viterbi_post.items()}
+            # Preserve any previously solved LED that still has >=2 clean registered observations (<=12px, >=3deg)
+            reg_set = set(registered)
+            cam_centers_4a = {}
+            for v in registered:
+                Rv, _ = cv2.Rodrigues(poses[v][0])
+                cam_centers_4a[v] = _cam_center(Rv, poses[v][1])
+            for g, X_prev in prev_pts.items():
+                if g in pts_3d:
+                    continue
+                valid_obs: dict[int, int] = {}
+                for v, ci in prev_obs.get(g, {}).items():
+                    if v not in reg_set or g not in comp_views[v].detections:
+                        continue
+                    cands = comp_views[v].detections[g]
+                    if ci >= len(cands):
+                        continue
+                    pr = _project_point(X_prev, poses[v][0], poses[v][1], Ks[v], dists[v])
+                    if float(np.hypot(pr[0] - cands[ci].u, pr[1] - cands[ci].v)) <= 12.0:
+                        valid_obs[v] = ci
+                if len(valid_obs) >= 2:
+                    ang_p = _triangulation_angle_deg(X_prev, [cam_centers_4a[v] for v in valid_obs])
+                    if ang_p >= 3.0:
+                        pts_3d[g] = X_prev
+                        obs_by_gid[g] = valid_obs
             poses, pts_3d, Ks, dists = _run_sparse_bundle_adjustment(
-                registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=50
+                registered, comp_views, poses, Ks, dists, pts_3d, obs_by_gid, max_nfev=60
             )
 
         # 4b. Post-BA per-observation outlier pruning: drop single noisy/shaken view observations (>6 px)
@@ -1119,6 +1255,7 @@ def solve_multi_round_3d(
     #     scale + rotation + translation Sim(3) mapping Room B -> Room A without leverage distortion,
     #     followed by one global IMU-constrained Sparse BA polish!
     solved_comps.sort(key=lambda sc: len(sc["pts_3d"]), reverse=True)
+    pnp_bridge_cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, list[int]] | None] = {}
     merged_any = True
     while merged_any and len(solved_comps) >= 2:
         merged_any = False
@@ -1128,27 +1265,33 @@ def solve_multi_round_3d(
                 cb = solved_comps[ib]
                 # Find cameras registered in A that see >=6 LEDs of B (or vice versa)
                 bridge_pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, str, list[int]]] = []
-                # Each entry: (R_A, C_A, R_B, C_B, view_idx_in_owner, owner 'A'|'B', inlier_gids)
+                # Each entry: (R_A, C_A, R_B, C_B, view_idx_in_owner, owner 'A'|'B'|'EXT', inlier_gids)
 
                 def _try_pnp_into(
                     vo: ViewObservations,
                     K: np.ndarray,
                     dist: np.ndarray,
-                    target_pts: dict[int, np.ndarray],
-                    target_views: list[ViewObservations],
-                    target_reg: list[int],
-                    target_poses: dict[int, tuple[np.ndarray, np.ndarray]],
+                    target_comp: dict[str, Any],
                 ) -> tuple[np.ndarray, np.ndarray, list[int]] | None:
+                    ckey = (id(target_comp), vo.view_id)
+                    if ckey in pnp_bridge_cache:
+                        return pnp_bridge_cache[ckey]
+                    target_pts = target_comp["pts_3d"]
+                    target_views = target_comp["views"]
+                    target_reg = target_comp["registered"]
+                    target_poses = target_comp["poses"]
                     matches = [g for g in vo.detections if g in target_pts]
-                    if len(matches) < 6:
+                    if len(matches) < 8:
+                        pnp_bridge_cache[ckey] = None
                         return None
                     obj_p = np.array([target_pts[g] for g in matches], dtype=np.float64)
                     img_p = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
                     thresh = 20.0 if vo.intrinsics.source == "estimated_fov" else 10.0
                     ok, rv, tv, inl = cv2.solvePnPRansac(
-                        obj_p, img_p, K, dist, iterationsCount=400, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
+                        obj_p, img_p, K, dist, iterationsCount=200, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
                     )
                     if not ok or inl is None or len(inl) < 8:
+                        pnp_bridge_cache[ckey] = None
                         return None
                     inl_idx = inl.ravel()
                     ok2, rv2, tv2 = cv2.solvePnP(
@@ -1159,7 +1302,9 @@ def solve_multi_round_3d(
                     # Reject sloppy doorway PnP poses before they can distort a Sim(3) merge
                     proj_chk, _ = cv2.projectPoints(obj_p[inl_idx], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
                     pnp_errs = np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inl_idx], axis=1)
-                    if float(np.median(pnp_errs)) > 5.0:
+                    max_bridge_err = 8.0 if vo.intrinsics.source == "estimated_fov" else 6.5
+                    if float(np.median(pnp_errs)) > max_bridge_err:
+                        pnp_bridge_cache[ckey] = None
                         return None
                     R_f, _ = cv2.Rodrigues(rv_f)
                     # IMU gravity sanity check against target component's gravity
@@ -1177,52 +1322,138 @@ def solve_multi_round_3d(
                                         ref_gw = (Rr.T @ (gr / grn)).ravel()
                                         cand_gw = (R_f.T @ (gc / gcn)).ravel()
                                         if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, ref_gw), -1.0, 1.0)))) > 25.0:
+                                            pnp_bridge_cache[ckey] = None
                                             return None
                                         break
-                    return R_f, _cam_center(R_f, tv_f), [matches[i] for i in inl_idx]
+                    res_val = (R_f, _cam_center(R_f, tv_f), [matches[i] for i in inl_idx])
+                    pnp_bridge_cache[ckey] = res_val
+                    return res_val
 
+                seen_bridge_vids: set[str] = set()
                 for va in ca["registered"]:
                     vo = ca["views"][va]
-                    res_b = _try_pnp_into(vo, ca["Ks"][va], ca["dists"][va], cb["pts_3d"], cb["views"], cb["registered"], cb["poses"])
+                    res_b = _try_pnp_into(vo, ca["Ks"][va], ca["dists"][va], cb)
                     if res_b is not None:
                         Ra, _ = cv2.Rodrigues(ca["poses"][va][0])
                         Ca = _cam_center(Ra, ca["poses"][va][1])
                         bridge_pairs.append((Ra, Ca, res_b[0], res_b[1], va, "A", res_b[2]))
+                        seen_bridge_vids.add(vo.view_id)
 
                 for vb in cb["registered"]:
                     vo = cb["views"][vb]
-                    res_a = _try_pnp_into(vo, cb["Ks"][vb], cb["dists"][vb], ca["pts_3d"], ca["views"], ca["registered"], ca["poses"])
+                    if vo.view_id in seen_bridge_vids:
+                        continue
+                    res_a = _try_pnp_into(vo, cb["Ks"][vb], cb["dists"][vb], ca)
                     if res_a is not None:
                         Rb, _ = cv2.Rodrigues(cb["poses"][vb][0])
                         Cb = _cam_center(Rb, cb["poses"][vb][1])
                         bridge_pairs.append((res_a[0], res_a[1], Rb, Cb, vb, "B", res_a[2]))
+                        seen_bridge_vids.add(vo.view_id)
+
+                # Also check unregistered project views seeing >=12 LEDs in BOTH rooms when needed
+                if len(bridge_pairs) < 4:
+                    ca_pts = ca["pts_3d"]
+                    cb_pts = cb["pts_3d"]
+                    for vo in views:
+                        if vo.view_id in seen_bridge_vids:
+                            continue
+                        if sum(1 for g in vo.detections if g in ca_pts) < 12:
+                            continue
+                        if sum(1 for g in vo.detections if g in cb_pts) < 12:
+                            continue
+                        Kv = _K_from_intrinsics(vo.intrinsics)
+                        dv = _dist_from_intrinsics(vo.intrinsics)
+                        res_a = _try_pnp_into(vo, Kv, dv, ca)
+                        if res_a is None:
+                            continue
+                        res_b = _try_pnp_into(vo, Kv, dv, cb)
+                        if res_b is None:
+                            continue
+                        bridge_pairs.append((res_a[0], res_a[1], res_b[0], res_b[1], -1, "EXT", []))
+                        seen_bridge_vids.add(vo.view_id)
 
                 if len(bridge_pairs) < 2:
                     continue
 
-                scales: list[float] = []
+                # Robust Sim(3) consensus over bridge cameras: reject single-camera PnP outliers
+                # (instead of letting 1 noisy bridge view kill a 20-camera consensus merge!).
+                # Require pairwise baseline > 0.20 in both frames for well-conditioned scale ratios.
+                pair_scales: list[tuple[float, int, int]] = []
                 for p1 in range(len(bridge_pairs)):
                     for p2 in range(p1 + 1, len(bridge_pairs)):
                         d_a = float(np.linalg.norm(bridge_pairs[p1][1] - bridge_pairs[p2][1]))
                         d_b = float(np.linalg.norm(bridge_pairs[p1][3] - bridge_pairs[p2][3]))
-                        if d_a > 0.15 and d_b > 0.15:
-                            scales.append(d_a / d_b)
-                if not scales:
-                    continue
-                # Reject inconsistent scale estimates across bridge camera pairs (>1.4x disagreement)
-                if len(scales) >= 2 and (max(scales) / max(min(scales), 1e-6)) > 1.4:
+                        if d_a > 0.20 and d_b > 0.20:
+                            pair_scales.append((d_a / d_b, p1, p2))
+                if not pair_scales:
                     continue
 
-                s_sim = float(np.median(scales))
+                # Find the largest scale-consistent consensus cluster (within 1.35x of candidate scale)
+                best_inlier_bps: set[int] = set()
+                best_s_vals: list[float] = []
+                all_s = [ps[0] for ps in pair_scales]
+                cand_scales = [float(np.median(all_s))] + all_s[::max(1, len(all_s) // 25)]
+                for s_cand in cand_scales:
+                    if not (0.05 < s_cand < 20.0):
+                        continue
+                    in_bps: set[int] = set()
+                    in_s: list[float] = []
+                    for sv, p1, p2 in pair_scales:
+                        ratio = max(sv, s_cand) / max(min(sv, s_cand), 1e-6)
+                        if ratio <= 1.35:
+                            in_bps.add(p1)
+                            in_bps.add(p2)
+                            in_s.append(sv)
+                    if len(in_s) > len(best_s_vals) or (len(in_s) == len(best_s_vals) and len(in_bps) > len(best_inlier_bps)):
+                        best_inlier_bps = in_bps
+                        best_s_vals = in_s
+
+                if len(best_inlier_bps) < 2 or not best_s_vals:
+                    continue
+                # If only 2 bridge cameras exist, require strict single-pair agreement; with >=3,
+                # require at least half of all valid pairs or >=3 consensus pairs to agree.
+                if len(bridge_pairs) == 2 and len(best_s_vals) < 1:
+                    continue
+                if len(bridge_pairs) >= 3 and len(best_s_vals) < max(2, int(0.35 * len(pair_scales))) and len(best_inlier_bps) < 3:
+                    continue
+
+                s_sim = float(np.median(best_s_vals))
                 if not (0.05 < s_sim < 20.0):
                     continue
-                M_rot = sum(bp[0].T @ bp[2] for bp in bridge_pairs)
+
+                # Compute consensus SO(3) rotation and prune any bridge camera >15 deg off consensus
+                cons_bps = [bridge_pairs[idx] for idx in sorted(best_inlier_bps)]
+                R_cands = [bp[0].T @ bp[2] for bp in cons_bps]
+                # Pick rotation medoid first so an outlier rotation cannot skew the SVD average
+                best_med_idx = 0
+                best_med_inliers = -1
+                for ri, R_ref in enumerate(R_cands):
+                    cnt_r = sum(
+                        1
+                        for R_o in R_cands
+                        if float(np.degrees(np.arccos(np.clip((np.trace(R_ref @ R_o.T) - 1.0) * 0.5, -1.0, 1.0)))) <= 15.0
+                    )
+                    if cnt_r > best_med_inliers:
+                        best_med_inliers = cnt_r
+                        best_med_idx = ri
+                R_ref = R_cands[best_med_idx]
+                rot_inlier_bps = [
+                    bp
+                    for bp, R_o in zip(cons_bps, R_cands)
+                    if float(np.degrees(np.arccos(np.clip((np.trace(R_ref @ R_o.T) - 1.0) * 0.5, -1.0, 1.0)))) <= 15.0
+                ]
+                if len(rot_inlier_bps) < 2:
+                    continue
+
+                M_rot = sum(bp[0].T @ bp[2] for bp in rot_inlier_bps)
                 U_s, _, Vt_s = np.linalg.svd(M_rot)
                 R_sim = U_s @ Vt_s
                 if np.linalg.det(R_sim) < 0:
                     U_s[:, -1] *= -1
                     R_sim = U_s @ Vt_s
-                t_sim = np.mean([bp[1] - s_sim * (R_sim @ bp[3]) for bp in bridge_pairs], axis=0)
+                t_cands = np.array([bp[1] - s_sim * (R_sim @ bp[3]) for bp in rot_inlier_bps], dtype=np.float64)
+                t_sim = np.median(t_cands, axis=0)
+                bridge_pairs = rot_inlier_bps
 
                 # Snapshot component A before trial merge so a bad doorway bridge can NEVER corrupt it!
                 def _comp_median_err(sc_dict: dict[str, Any]) -> tuple[float, int]:
@@ -1277,6 +1508,8 @@ def solve_multi_round_3d(
                         trial_obs[gid].update(b_obs)
 
                 for _, _, _, _, v_idx, owner, inl_gids in bridge_pairs:
+                    if owner == "EXT" or v_idx < 0:
+                        continue
                     target_v = v_idx if owner == "A" else (v_offset + v_idx)
                     for g in inl_gids:
                         if g in trial_pts and g in trial_views[target_v].detections:
@@ -1284,7 +1517,7 @@ def solve_multi_round_3d(
 
                 trial_poses, trial_pts, trial_Ks, trial_dists = _run_sparse_bundle_adjustment(
                     trial_reg, trial_views, trial_poses, trial_Ks, trial_dists, trial_pts, trial_obs,
-                    max_nfev=45, loss="cauchy",
+                    max_nfev=65, loss="cauchy",
                 )
 
                 trial_comp = {
@@ -1308,6 +1541,21 @@ def solve_multi_round_3d(
                 break
             if merged_any:
                 break
+
+    # 4.6 Drop tiny redundant duplicate mini-zones (e.g. a stationary webcam seeing 15 LEDs that are
+    #     already cleanly mapped inside the main zone) so they never float off in "+X nowheresville"!
+    #     Genuine unbridged rooms have <50% LED overlap with the main zone and are always preserved.
+    if len(solved_comps) >= 2:
+        solved_comps.sort(key=lambda sc: len(sc["pts_3d"]), reverse=True)
+        primary_gids = set(solved_comps[0]["pts_3d"].keys())
+        kept_comps = [solved_comps[0]]
+        for sc in solved_comps[1:]:
+            sc_gids = set(sc["pts_3d"].keys())
+            overlap_ratio = len(sc_gids & primary_gids) / max(len(sc_gids), 1)
+            if len(sc_gids) <= 40 and overlap_ratio >= 0.50:
+                continue
+            kept_comps.append(sc)
+        solved_comps = kept_comps
 
     # Emit final solved points, cameras, and summaries from merged components
     for comp_id, sc in enumerate(solved_comps):
