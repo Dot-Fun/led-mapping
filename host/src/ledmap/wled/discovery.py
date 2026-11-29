@@ -76,26 +76,44 @@ class WLEDRegistry:
                 if r.status_code != 200:
                     return None
                 data = r.json()
-            if "leds" not in data:
-                return None
+                if "leds" not in data:
+                    return None
+                max_pin_leds = 0
+                try:
+                    rcfg = await client.get(f"http://{ip}/json/cfg", timeout=2.0)
+                    if rcfg.status_code == 200:
+                        buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
+                        for b in buses:
+                            try:
+                                max_pin_leds = max(max_pin_leds, int(b.get("len", 0)))
+                            except (TypeError, ValueError):
+                                pass
+                except Exception:
+                    pass
             mac = str(data.get("mac", ""))
             cid = hint_id or (f"wled-{mac[-6:]}" if len(mac) >= 6 else f"wled-{ip}")
             prev = self.controllers.get(cid)
+            led_count = int(data.get("leds", {}).get("count", 0))
+            if max_pin_leds <= 0 and prev is not None and prev.max_pin_leds > 0:
+                max_pin_leds = prev.max_pin_leds
             ctrl = WLEDController(
                 id=cid,
                 name=str(data.get("name", cid)),
                 ip=ip,
-                led_count=int(data.get("leds", {}).get("count", 0)),
+                led_count=led_count,
                 version=str(data.get("ver", "")),
                 arch=str(data.get("arch", "esp32")),
                 online=True,
                 selected=prev.selected if prev is not None else True,
                 mac=mac,
                 bridge_only=prev.bridge_only if prev is not None else False,
+                max_pin_leds=max_pin_leds,
             )
             self.controllers[cid] = ctrl
             return ctrl
         except Exception:
+            if hint_id and hint_id in self.controllers:
+                self.controllers[hint_id].online = False
             return None
         finally:
             self._pending_ips.discard(ip)

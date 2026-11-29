@@ -148,8 +148,8 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 
 ### DDP v1 Packet Framing & Low-Latency Streaming (`wled/ddp.py`, `wled/optimize.py`)
 
-- **Transport:** Non-blocking UDP to port `:4048` (`DDP_PORT`), configured with `SO_SNDBUF = 262144` and `IP_TOS = 0xA0` (DSCP CS5 / WMM Video-Voice priority over best-effort Wi-Fi traffic).
-- **Zero-alloc scatter (`prepare_layout`):** Precomputes per-controller NumPy `(src_idx, dst_idx)` scatter arrays, reusable `(led_count, 3)` `uint8` buffers, and pre-built 10-byte DDP header `bytearray` packet slots once per scene; interleaves multi-packet chunks across controllers.
+- **Transport:** Non-blocking UDP to port `:4048` (`DDP_PORT`), configured with `SO_SNDBUF = 262144` and default Best-Effort `IP_TOS = 0x00` (`AC_BE`). Never set WMM Video/Voice priority (`0xA0`), which disables or throttles 802.11n/ax A-MPDU aggregation on 2.4 GHz APs and causes severe multi-controller latency spikes and packet loss on ESP32/ESP32-C3 fleets.
+- **Zero-alloc scatter & two-phase synchronized `DDP_PUSH` (`prepare_layout`, `send_global_frame`):** Precomputes per-controller NumPy `(src_idx, dst_idx)` scatter arrays, reusable `(led_count, 3)` `uint8` buffers, and pre-built 10-byte DDP header `bytearray` packet slots once per scene, skipping controllers with zero entries in `led_table`. Phase 1 pre-loads non-final data chunks round-robin with micro-pacing (`~300 µs`, bounded by frame budget) so 2.4 GHz AP / LwIP RX queues never burst-overflow; Phase 2 fires all final `DDP_PUSH` latch packets slowest-bus-first with optional WS2812B bus-latch lead compensation (`max_pin_leds * 30 µs + 300 µs`, probed from `/json/cfg` during discovery/diagnostics) so short and long strips visually latch together.
 - **MTU sizing:** `DDP_MAX_LEDS_PER_PACKET = 480` (`480 * 3 = 1440` RGB bytes + 10-byte header = 1450 bytes, fitting inside 1500-byte MTU without IP fragmentation).
 - **10-byte big-endian header (`!BBBB I H`):**
   - `flags` (`u8`): `0x40` (`DDP_VER1`) `|` (`0x01` `DDP_PUSH` **only on the last packet** of a controller's frame so WLED latches multi-packet frames atomically).

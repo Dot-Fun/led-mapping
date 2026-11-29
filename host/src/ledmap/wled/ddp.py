@@ -1,14 +1,20 @@
 """High-speed multi-controller DDP (Distributed Display Protocol, UDP :4048) streamer.
 
-Optimized for low-jitter 60-120 FPS real-time streaming:
+Optimized for synchronized, low-jitter multi-ESP32 Wi-Fi streaming:
 - Precomputes per-controller NumPy scatter indices & reusable packet bytearrays once per scene.
-- Zero Python per-LED loops and zero per-frame packet header allocations on the hot path.
-- Sets UDP SO_SNDBUF (256 KB) and IP_TOS (DSCP CS5 / WMM priority) so Wi-Fi APs prioritize DDP.
+- Uses default Best-Effort IP_TOS (0x00) instead of WMM AC_VI/AC_VO (0xA0), which disables or
+  throttles 802.11n/ax A-MPDU aggregation on 2.4 GHz APs and causes severe latency spikes on
+  multi-controller ESP32 fleets (especially single-core ESP32-C3 nodes).
+- Two-phase transmission: pre-loads all non-PUSH data chunks with micro-pacing to avoid 2.4 GHz
+  AP / LwIP RX queue bursts, then fires final DDP_PUSH latch packets with optional WS2812B
+  bus-latch lead compensation so short and long strips visually latch at the same instant.
 """
 from __future__ import annotations
 
 import socket
 import struct
+import threading
+import time
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -21,7 +27,49 @@ DDP_MAX_LEDS_PER_PACKET = 480  # 480 * 3 = 1440 bytes (fits cleanly in 1500 MTU)
 DDP_VER1 = 0x40
 DDP_PUSH = 0x01
 DDP_TYPE_RGB = 0x01
-DDP_IP_TOS = 0xA0  # DSCP CS5 (WMM Video/Voice priority over best-effort Wi-Fi traffic)
+DDP_IP_TOS = 0x00  # Best-Effort (AC_BE): preserves 802.11 A-MPDU aggregation & fair 2.4 GHz airtime
+DDP_DEFAULT_PACE_US = 300.0  # Inter-packet micro-pacing for multi-packet pre-load chunks
+DDP_PUSH_SPACING_US = 200.0  # Tiny spacing between concurrent PUSH packets to prevent AP queue drops
+
+
+def estimate_controller_bus_latch_s(ctrl: WLEDController) -> float:
+    """Physical 800 kHz WS2812B wire shift + reset latch time in seconds."""
+    pin_leds = ctrl.max_pin_leds if ctrl.max_pin_leds > 0 else ctrl.led_count
+    pin_leds = max(1, int(pin_leds))
+    return (pin_leds * 30.0 + 300.0) * 1e-6
+
+
+def estimate_controller_sync_fps(ctrl: WLEDController) -> float:
+    """Safe sustained DDP FPS ceiling for one WLED controller without RX queue backlog."""
+    bus_s = estimate_controller_bus_latch_s(ctrl)
+    hw_max_fps = 1.0 / max(bus_s, 1e-4)
+    # Leave ~12% headroom above physical WS2812B shift time for Wi-Fi RX + WLED main loop
+    safe = min(60.0, hw_max_fps * 0.88)
+    arch = (ctrl.arch or "").lower()
+    # Single-core ESP32-C3 / ESP8266 servicing large multi-packet strips (~4-5 UDP pkts/frame)
+    # cannot sustain >25 FPS alongside RMT interrupts without Wi-Fi bufferbloat
+    if ("c3" in arch or "8266" in arch) and ctrl.led_count >= 1000:
+        safe = min(safe, 25.0)
+    elif ctrl.led_count >= 1500:
+        safe = min(safe, 28.0)
+    return max(15.0, float(int(round(safe))))
+
+
+def _busy_or_event_wait(duration_s: float, stop_evt: threading.Event | None = None) -> bool:
+    """Wait accurately for duration_s; returns True if interrupted by stop_evt."""
+    if duration_s <= 0.0:
+        return bool(stop_evt and stop_evt.is_set())
+    deadline = time.perf_counter() + duration_s
+    if duration_s > 0.002:
+        if stop_evt is not None:
+            if stop_evt.wait(duration_s - 0.0012):
+                return True
+        else:
+            time.sleep(duration_s - 0.0012)
+    while time.perf_counter() < deadline:
+        if stop_evt is not None and stop_evt.is_set():
+            return True
+    return False
 
 
 def build_ddp_packets(rgb: np.ndarray, sequence: int = 1) -> list[bytes]:
@@ -61,11 +109,13 @@ def build_ddp_packets(rgb: np.ndarray, sequence: int = 1) -> list[bytes]:
 @dataclass
 class _PreparedController:
     controller_id: str
+    name: str
     addr: tuple[str, int]
     src_idx: np.ndarray  # global_id indices into global_rgb
     dst_idx: np.ndarray  # local led_index into buf
     buf: np.ndarray  # reusable (led_count, 3) uint8
     packets: list[tuple[int, int, bytearray]]  # (byte_offset, byte_len, preallocated packet)
+    bus_latch_s: float = 0.0  # physical WS2812B shift + reset latch time
 
 
 class DDPStreamer:
@@ -79,10 +129,11 @@ class DDPStreamer:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
         except OSError:
             pass
-        try:
-            self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DDP_IP_TOS)
-        except OSError:
-            pass
+        if DDP_IP_TOS:
+            try:
+                self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DDP_IP_TOS)
+            except OSError:
+                pass
         self._seq = 1
         self._layout_sig: tuple | None = None
         self._prepared: list[_PreparedController] = []
@@ -105,7 +156,7 @@ class DDPStreamer:
     ) -> list[_PreparedController]:
         """Precompute vectorized scatter tables and reusable DDP packet buffers for a scene."""
         sig = (
-            tuple((c.id, c.ip, c.led_count, c.online) for c in controllers),
+            tuple((c.id, c.ip, c.led_count, c.online, c.max_pin_leds) for c in controllers),
             len(led_table),
             led_table[0].global_id if led_table else -1,
             led_table[-1].global_id if led_table else -1,
@@ -127,6 +178,9 @@ class DDPStreamer:
         max_bytes = DDP_MAX_LEDS_PER_PACKET * 3
         prepared: list[_PreparedController] = []
         for cid, c in ctrl_by_id.items():
+            # Skip controllers that have zero LEDs in this led_table so we never waste Wi-Fi airtime
+            if not src_lists[cid]:
+                continue
             total_bytes = c.led_count * 3
             pkts: list[tuple[int, int, bytearray]] = []
             for offset in range(0, total_bytes, max_bytes):
@@ -149,13 +203,18 @@ class DDPStreamer:
             prepared.append(
                 _PreparedController(
                     controller_id=cid,
+                    name=c.name,
                     addr=(c.ip, self.port),
                     src_idx=np.asarray(src_lists[cid], dtype=np.intp),
                     dst_idx=np.asarray(dst_lists[cid], dtype=np.intp),
                     buf=np.zeros((c.led_count, 3), dtype=np.uint8),
                     packets=pkts,
+                    bus_latch_s=estimate_controller_bus_latch_s(c),
                 )
             )
+
+        # Sort slowest WS2812B bus first so Phase-2 DDP_PUSH releases long strips before short ones
+        prepared.sort(key=lambda p: (-p.bus_latch_s, p.controller_id))
 
         self._layout_sig = sig
         self._prepared = prepared
@@ -175,8 +234,18 @@ class DDPStreamer:
         led_table: list[LEDDescriptor],
         global_rgb: np.ndarray,
         brightness: float = 1.0,
+        pace_us: float = DDP_DEFAULT_PACE_US,
+        sync_latch: bool = False,
+        frame_budget_s: float = 0.0,
+        stop_evt: threading.Event | None = None,
     ) -> None:
-        """Split a unified (M, 3) RGB array by controller via vectorized scatter and blast UDP packets."""
+        """Split a unified (M, 3) RGB array by controller and transmit with synchronized DDP_PUSH.
+
+        Phase 1 pre-loads all non-PUSH chunks round-robin with light inter-packet pacing so 2.4 GHz
+        AP and ESP32 RX queues never burst-overflow. Phase 2 fires every controller's final DDP_PUSH
+        packet—optionally delaying shorter-bus controllers by (max_bus_latch - ctrl_bus_latch) within
+        frame_budget_s so all strips visually latch their WS2812B LEDs at the same instant.
+        """
         if not controllers or not led_table:
             return
         if brightness < 0.999:
@@ -194,7 +263,8 @@ class DDPStreamer:
 
         seq = self._next_seq()
         n_global = scaled.shape[0]
-        max_chunks = 0
+        max_data_chunks = 0
+        total_data_pkts = 0
 
         for pc in prepared:
             pc.buf.fill(0)
@@ -208,17 +278,63 @@ class DDPStreamer:
             for offset, chunk_len, pkt in pc.packets:
                 pkt[1] = seq
                 pkt[10:] = raw[offset : offset + chunk_len]
-            if len(pc.packets) > max_chunks:
-                max_chunks = len(pc.packets)
+            n_data = max(0, len(pc.packets) - 1)
+            total_data_pkts += n_data
+            if n_data > max_data_chunks:
+                max_data_chunks = n_data
 
-        # Interleave packet chunks across controllers to avoid back-to-back RX bursts on one ESP32
-        for chunk_i in range(max_chunks):
+        t_send_start = time.perf_counter()
+
+        # Phase 1: Pre-load all non-final data chunks interleaved across multi-packet controllers
+        if max_data_chunks > 0:
+            data_pace_s = max(0.0, float(pace_us)) * 1e-6
+            if frame_budget_s > 0.0 and total_data_pkts > 0 and data_pace_s > 0.0:
+                max_phase1_s = min(0.006, frame_budget_s * 0.22)
+                data_pace_s = min(data_pace_s, max_phase1_s / total_data_pkts)
+            sent_data = 0
+            for chunk_i in range(max_data_chunks):
+                for pc in prepared:
+                    if chunk_i < len(pc.packets) - 1:
+                        try:
+                            self._sock.sendto(pc.packets[chunk_i][2], pc.addr)
+                        except OSError:
+                            pass
+                        sent_data += 1
+                        if data_pace_s > 0.0 and sent_data < total_data_pkts:
+                            if _busy_or_event_wait(data_pace_s, stop_evt):
+                                return
+
+        # Phase 2: Synchronized DDP_PUSH latch barrier (slowest WS2812B bus first)
+        push_spacing_s = (DDP_PUSH_SPACING_US * 1e-6) if pace_us > 0.0 else 0.0
+        if sync_latch and frame_budget_s > 0.0 and len(prepared) > 1:
+            elapsed_phase1 = time.perf_counter() - t_send_start
+            push_budget_s = max(0.0, frame_budget_s - elapsed_phase1)
+            max_latch_s = prepared[0].bus_latch_s
+            t_push_0 = time.perf_counter()
+            last_target_s = -1.0
             for pc in prepared:
-                if chunk_i < len(pc.packets):
-                    try:
-                        self._sock.sendto(pc.packets[chunk_i][2], pc.addr)
-                    except OSError:
-                        pass
+                ideal_offset_s = max(0.0, max_latch_s - pc.bus_latch_s)
+                if last_target_s >= 0.0 and ideal_offset_s < last_target_s + push_spacing_s:
+                    ideal_offset_s = last_target_s + push_spacing_s
+                target_s = min(ideal_offset_s, push_budget_s)
+                wait_s = (t_push_0 + target_s) - time.perf_counter()
+                if wait_s > 0.0:
+                    if _busy_or_event_wait(wait_s, stop_evt):
+                        return
+                try:
+                    self._sock.sendto(pc.packets[-1][2], pc.addr)
+                except OSError:
+                    pass
+                last_target_s = target_s
+        else:
+            for idx, pc in enumerate(prepared):
+                try:
+                    self._sock.sendto(pc.packets[-1][2], pc.addr)
+                except OSError:
+                    pass
+                if push_spacing_s > 0.0 and idx + 1 < len(prepared):
+                    if _busy_or_event_wait(push_spacing_s, stop_evt):
+                        return
 
     def blackout(self, controllers: Iterable[WLEDController]) -> None:
         seq = self._next_seq()

@@ -15,7 +15,7 @@ Files live under `projects/` at repo root (`host/src/ledmap/storage.py`, `models
 
 | Model | Key Fields |
 |---|---|
-| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only` |
+| `WLEDController` | `id`, `name`, `ip`, `led_count`, `version`, `arch`, `online`, `selected`, `mac`, `bridge_only`, `max_pin_leds` |
 | `CameraNode` | `id`, `name`, `platform` (`macos\|android\|ios\|web\|http`), `transport` (`local\|wifi\|usb_adb\|browser\|manual`), `base_url`, `device_param`, `width`, `height`, `battery`, `online`, `enabled`, `config_locked_by_other_app`, `intrinsics`, `gravity_cam` |
 | `LEDDescriptor` | `global_id`, `controller_id`, `controller_name`, `led_index` |
 | `ScanRound` | `round_id` (`round_001`), `label`, `mode` (`ternary_ecc\|delta_ternary\|sequential`), `created_at`, `duration_sec`, `enabled`, `views: ViewObservations[]` |
@@ -72,9 +72,9 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan 
 | | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **mapped (`measured`/`interpolated`) + temporary bridges OFF `(0,0,0)`** and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. |
 | | `POST /api/map/blink-led` | `{global_id, duration_ms=1200}` (max 3s). Pauses engine if running, lights single LED white, restores engine or blackouts. |
 | | `GET /api/map/export` | Returns raw `Map3DResult` JSON. |
-| **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects). |
-| | `POST /api/effects/start` | `{effect_id?, fps?, brightness?, params?}` — Syncs scene and starts DDP render loop. |
-| | `POST /api/effects/update` | Live-updates `effect_id`, `fps` (5–120), `brightness` (0.05–1.0), and merges `params` via thread-safe `update_live()`. |
+| **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects, `sync_fps`, `sync_latch`, `recommended_fps`, `effective_fps`, `bottleneck_controller`, `max_bus_latch_ms`). |
+| | `POST /api/effects/start` | `{effect_id?, fps?, brightness?, params?, sync_fps?, sync_latch?}` — Syncs scene and starts DDP render loop. |
+| | `POST /api/effects/update` | Live-updates `effect_id`, `fps` (5–120), `brightness` (0.05–1.0), `sync_fps`, `sync_latch`, and merges `params` via thread-safe `update_live()`. |
 | | `POST /api/effects/stop?blackout=false` | Stops loop; optionally blackouts WLEDs. |
 | | `POST /api/effects/toggle` | Starts or stops engine (`blackout=false`), returns `{running, summary_text}`. |
 | **Mobile Install / Web Cam** | `GET /api/status` | Lightweight Studio work-state payload (`busy`, `scanning`, `task`, `stage`, `pct`, `message`, `work_seq`, `completion_seq`, `last_completion_status`, `last_completion_message`) polled by Android/iOS companions and embedded in `/api/webcam/{register,poll,preview-frame}` so all phones lock action buttons while work is running and play Terran advisor voice announcements on scan start & completion; mutating endpoints return `409 Conflict` while busy. |
@@ -112,7 +112,7 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 
 Source: `host/src/ledmap/engine/effects.py`, `runner.py`.
 
-- **Render Loop (`EffectEngine`):** Dedicated OS thread (`ddp-rt`) decoupled from FastAPI's `asyncio` loop, running at `5–120 FPS` (default `60 FPS`, `brightness` `0.05–1.0`, default `0.75`) with monotonic deadline pacing + sub-ms spin finish, mtime-cached custom effect loading, and live `actual_fps`/`render_ms`/`jitter_ms` telemetry. Evaluates mapped LEDs (`source in {"measured", "interpolated"}`), leaves unmapped LEDs `(0, 0, 0)`, streams via zero-alloc `DDPStreamer.send_global_frame()` (UDP `:4048`, WMM `IP_TOS=0xA0`), and drops the latest frame into a non-blocking slot mirrored over `/ws` at ~20 FPS by a separate asyncio task. Falls back to a synthetic 1D X-axis line `[-1, 1]` if no 3D map is solved yet.
+- **Render Loop (`EffectEngine`):** Dedicated OS thread (`ddp-rt`) decoupled from FastAPI's `asyncio` loop, running at `5–120 FPS` (auto-capped to the fleet's safest sustainable `recommended_fps` when `sync_fps=true`, `brightness` `0.05–1.0`, default `0.75`) with monotonic deadline pacing + sub-ms spin finish, mtime-cached custom effect loading, and live `actual_fps`/`render_ms`/`jitter_ms` telemetry. Evaluates mapped LEDs (`source in {"measured", "interpolated"}`), leaves unmapped LEDs `(0, 0, 0)`, streams via zero-alloc `DDPStreamer.send_global_frame()` (UDP `:4048`, Best-Effort `IP_TOS=0x00`, paced pre-load + bus-latch-aligned `DDP_PUSH` barrier), and drops the latest frame into a non-blocking slot mirrored over `/ws` at ~20 FPS by a separate asyncio task. Falls back to a synthetic 1D X-axis line `[-1, 1]` if no 3D map is solved yet.
 - **Coordinate Normalization:** Built-in shaders call `_normalize_bbox(xyz)` to map arbitrary 3D world coordinates isotropically into `[-1, 1]` (centered on bbox midpoint, scaled by `0.5 * max(hi - lo)`).
 
 ### Built-in Shaders (`BUILTIN_EFFECTS`)

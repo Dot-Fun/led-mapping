@@ -11,7 +11,14 @@ import pytest
 from ledmap.engine.effects import BUILTIN_EFFECTS
 from ledmap.engine.runner import EffectEngine
 from ledmap.models import LEDDescriptor, Map3DResult, MappedLED3D, ProjectData, WLEDController
-from ledmap.wled.ddp import DDP_PUSH, DDP_VER1, DDPStreamer, build_ddp_packets
+from ledmap.wled.ddp import (
+    DDP_IP_TOS,
+    DDP_PUSH,
+    DDP_VER1,
+    DDPStreamer,
+    build_ddp_packets,
+    estimate_controller_sync_fps,
+)
 from ledmap.wled.optimize import (
     _supports_zero_fps_unlock,
     build_wled_2d_ledmap,
@@ -75,11 +82,77 @@ def test_ddp_prepared_layout_fast_and_exact():
         dt_ms = (time.perf_counter() - t0) * 1000.0
         assert dt_ms < 25.0
         assert len(sent) == 3
-        # Verify payload matches reference build_ddp_packets for c2 (last chunk)
+        assert DDP_IP_TOS == 0x00
+        # Two-phase PUSH barrier: non-PUSH data chunks first (c1 chunk 0), then PUSH chunks slowest-bus-first (c1, then c2)
+        assert (sent[0][0][0] & DDP_PUSH) == 0
+        assert (sent[1][0][0] & DDP_PUSH) == DDP_PUSH
+        assert (sent[2][0][0] & DDP_PUSH) == DDP_PUSH
         ref_c2 = build_ddp_packets(rgb[600:], sequence=1)[0]
-        assert sent[1][0] == ref_c2
+        assert sent[2][0] == ref_c2
     finally:
         pass
+
+
+def test_ddp_sync_latch_lead_skips_empty_and_auto_sync_fps():
+    c_big = WLEDController(
+        id="ammo6", name="AMMO6", ip="192.168.0.157", led_count=2000, arch="ESP32-C3", max_pin_leds=1000, online=True
+    )
+    c_small = WLEDController(
+        id="stairs", name="Stairs", ip="192.168.20.87", led_count=250, arch="esp32", max_pin_leds=150, online=True
+    )
+    c_unused = WLEDController(
+        id="ammo4", name="AMMO4", ip="192.168.0.120", led_count=600, arch="esp32", max_pin_leds=600, online=True
+    )
+    table = [
+        LEDDescriptor(global_id=i, controller_id="ammo6", controller_name="AMMO6", led_index=i)
+        for i in range(2000)
+    ] + [
+        LEDDescriptor(global_id=2000 + i, controller_id="stairs", controller_name="Stairs", led_index=i)
+        for i in range(250)
+    ]
+    assert estimate_controller_sync_fps(c_big) == 25.0
+    assert estimate_controller_sync_fps(c_small) == 60.0
+
+    ddp = DDPStreamer()
+    sent: list[tuple[float, str, int]] = []
+    class _TimedSock:
+        def sendto(self, data, addr):
+            sent.append((time.perf_counter(), addr[0], data[0]))
+        def close(self):
+            pass
+    ddp._sock.close()
+    ddp._sock = _TimedSock()  # type: ignore[assignment]
+
+    prepared = ddp.prepare_layout([c_big, c_small, c_unused], table)
+    # Unused controller with 0 entries in led_table is skipped; slowest bus sorted first
+    assert [p.controller_id for p in prepared] == ["ammo6", "stairs"]
+
+    rgb = np.zeros((2250, 3), dtype=np.uint8)
+    ddp.send_global_frame(
+        [c_big, c_small, c_unused],
+        table,
+        rgb,
+        pace_us=100.0,
+        sync_latch=True,
+        frame_budget_s=0.035,
+    )
+    # 4 non-PUSH chunks for AMMO6, then AMMO6 PUSH, then Stairs PUSH delayed by ~25.5ms
+    assert len(sent) == 6
+    assert all((flags & DDP_PUSH) == 0 for _, _, flags in sent[:4])
+    assert sent[4][1] == "192.168.0.157" and (sent[4][2] & DDP_PUSH) == DDP_PUSH
+    assert sent[5][1] == "192.168.20.87" and (sent[5][2] & DDP_PUSH) == DDP_PUSH
+    latch_lead_ms = (sent[5][0] - sent[4][0]) * 1000.0
+    assert 20.0 <= latch_lead_ms <= 32.0
+
+    # Engine auto-caps effective_fps to 25 FPS when sync_fps=True, releases to 60 FPS when False
+    engine = EffectEngine(ddp)
+    engine.set_scene([c_big, c_small, c_unused], table, None)
+    st = engine.state_dict()
+    assert st["recommended_fps"] == 25.0
+    assert st["effective_fps"] == 25.0
+    assert st["bottleneck_controller"] == "AMMO6"
+    engine.update_live(sync_fps=False)
+    assert engine.state_dict()["effective_fps"] == 60.0
 
 
 def test_all_3d_effects_render_fast_for_2000_leds():

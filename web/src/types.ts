@@ -145,6 +145,12 @@ export interface EffectState {
   running: boolean
   effect_id: string
   fps: number
+  effective_fps?: number
+  recommended_fps?: number
+  sync_fps?: boolean
+  sync_latch?: boolean
+  bottleneck_controller?: string
+  max_bus_latch_ms?: number
   brightness: number
   params: Record<string, unknown>
   actual_fps?: number

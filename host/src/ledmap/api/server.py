@@ -281,8 +281,25 @@ class AppState:
 
     def sync_engine_scene(self) -> None:
         bridge_ids = self.bridge_controller_ids()
+        live_by_id = self.wled.controllers
         all_ctrls = self.project.controllers or self.wled.list_controllers()
-        fx_ctrls = [c for c in all_ctrls if c.id not in bridge_ids]
+        fx_ctrls: list[WLEDController] = []
+        for c in all_ctrls:
+            if c.id in bridge_ids:
+                continue
+            live = live_by_id.get(c.id)
+            if live is not None:
+                c.ip = live.ip
+                c.online = live.online
+                if live.arch:
+                    c.arch = live.arch
+                if live.version:
+                    c.version = live.version
+                if live.max_pin_leds > 0:
+                    c.max_pin_leds = live.max_pin_leds
+            elif not c.selected and live_by_id:
+                c = c.model_copy(update={"online": False})
+            fx_ctrls.append(c)
         fx_table = [d for d in self.project.led_table if d.controller_id not in bridge_ids]
         self.engine.set_scene(fx_ctrls, fx_table, self.project.map_3d)
         self.bump_project_rev()
@@ -364,6 +381,8 @@ class EffectStartRequest(BaseModel):
     fps: float | None = None
     brightness: float | None = None
     params: dict[str, Any] | None = None
+    sync_fps: bool | None = None
+    sync_latch: bool | None = None
 
 
 class BlinkLedRequest(BaseModel):
@@ -397,6 +416,7 @@ async def get_controllers():
 @app.post("/api/controllers/refresh")
 async def refresh_controllers():
     ctrls = await state.wled.refresh_all()
+    state.sync_engine_scene()
     return {"controllers": [c.model_dump() for c in ctrls]}
 
 
@@ -474,6 +494,18 @@ async def controllers_diagnostics():
     diags = await asyncio.gather(
         *(inspect_wled_controller(c, state._proxy_client) for c in ctrls)
     )
+    changed = False
+    for c, d in zip(ctrls, diags):
+        reachable = bool(d.get("reachable", False))
+        if c.online != reachable:
+            c.online = reachable
+            changed = True
+        mp = int(d.get("max_pin_leds", 0) or 0)
+        if mp > 0 and c.max_pin_leds != mp:
+            c.max_pin_leds = mp
+            changed = True
+    if changed:
+        state.sync_engine_scene()
     opt_count = sum(1 for d in diags if d.get("optimized"))
     need_count = sum(1 for d in diags if d.get("reachable") and not d.get("optimized"))
     return {
@@ -1324,6 +1356,8 @@ async def start_effect(req: EffectStartRequest):
         brightness=req.brightness,
         params=req.params,
         on_frame=state.broadcast,
+        sync_fps=req.sync_fps,
+        sync_latch=req.sync_latch,
     )
     await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}
@@ -1336,6 +1370,8 @@ async def update_effect(req: EffectStartRequest):
         fps=req.fps,
         brightness=req.brightness,
         params=req.params,
+        sync_fps=req.sync_fps,
+        sync_latch=req.sync_latch,
     )
     await state.notify_state_changed("effects")
     return {"state": state.engine.state_dict()}

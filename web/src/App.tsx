@@ -871,7 +871,12 @@ export default function App() {
                     </label>
                     <label className="slider-row">
                       <span>Target FPS</span>
-                      <strong>{Math.round(effState.fps)} FPS</strong>
+                      <strong>
+                        {Math.round(effState.fps)} FPS
+                        {effState.sync_fps && effState.effective_fps !== undefined && effState.effective_fps < effState.fps
+                          ? ` → ${Math.round(effState.effective_fps)} sync`
+                          : ''}
+                      </strong>
                       <input
                         type="range"
                         min={15}
@@ -881,7 +886,8 @@ export default function App() {
                         onChange={async (ev) => {
                           const fps = parseFloat(ev.target.value)
                           setEffState({ ...effState, fps })
-                          await apiPost('/api/effects/update', { fps })
+                          const res = await apiPost('/api/effects/update', { fps })
+                          if (res?.state) setEffState(res.state)
                         }}
                       />
                     </label>
@@ -892,6 +898,38 @@ export default function App() {
                         <span>Jitter <strong>±{effState.jitter_ms ?? 0}ms</strong></span>
                       </div>
                     )}
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={effState.sync_fps !== false}
+                        onChange={async (e) => {
+                          const sync_fps = e.target.checked
+                          setEffState({ ...effState, sync_fps })
+                          const res = await apiPost('/api/effects/update', { sync_fps })
+                          if (res?.state) setEffState(res.state)
+                        }}
+                      />
+                      <span>
+                        Auto-Sync FPS ({Math.round(effState.recommended_fps ?? 60)} FPS cap
+                        {effState.bottleneck_controller ? ` · ${effState.bottleneck_controller}` : ''})
+                      </span>
+                    </label>
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={effState.sync_latch !== false}
+                        onChange={async (e) => {
+                          const sync_latch = e.target.checked
+                          setEffState({ ...effState, sync_latch })
+                          const res = await apiPost('/api/effects/update', { sync_latch })
+                          if (res?.state) setEffState(res.state)
+                        }}
+                      />
+                      <span>
+                        Align WS2812B strip latch timing
+                        {effState.max_bus_latch_ms ? ` (${effState.max_bus_latch_ms}ms max bus)` : ''}
+                      </span>
+                    </label>
                     <label className="check-row">
                       <input
                         type="checkbox"

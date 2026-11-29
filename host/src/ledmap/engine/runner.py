@@ -13,7 +13,11 @@ import numpy as np
 
 from ledmap.engine.effects import BUILTIN_EFFECTS, load_custom_effects
 from ledmap.models import LEDDescriptor, Map3DResult, WLEDController
-from ledmap.wled.ddp import DDPStreamer
+from ledmap.wled.ddp import (
+    DDPStreamer,
+    estimate_controller_bus_latch_s,
+    estimate_controller_sync_fps,
+)
 
 
 class EffectEngine:
@@ -23,6 +27,8 @@ class EffectEngine:
         self.running = False
         self.effect_id = "sweep_plane"
         self.fps = 60.0
+        self.sync_fps = True  # Auto-cap stream FPS to slowest active controller's safe bus/Wi-Fi ceiling
+        self.sync_latch = True  # Phase-align DDP_PUSH so short & long WS2812B strips visually latch together
         self.brightness = 0.75
         self.params: dict[str, Any] = dict(BUILTIN_EFFECTS["sweep_plane"]["defaults"])
 
@@ -36,6 +42,9 @@ class EffectEngine:
         self._xyz = np.zeros((0, 3), dtype=np.float32)
         self._mapped_mask = np.zeros(0, dtype=bool)
         self._on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self._recommended_fps: float = 60.0
+        self._bottleneck_controller: str = ""
+        self._max_bus_latch_ms: float = 0.0
 
         # Cached custom effects (reloaded only when file mtimes change)
         self._custom_cache: dict[str, dict[str, Any]] = {}
@@ -106,20 +115,53 @@ class EffectEngine:
                 if 0 <= led.global_id < n and led.source in ("measured", "interpolated"):
                     xyz[led.global_id] = (led.x, led.y, led.z)
                     mask[led.global_id] = True
+        # Compute safe fleet-wide sync FPS ceiling & longest WS2812B bus latch time
+        active_cids = {d.controller_id for d in table}
+        active_ctrls = [
+            c for c in ctrls
+            if c.online and c.led_count > 0 and (not active_cids or c.id in active_cids)
+        ]
+        rec_fps = 60.0
+        bottleneck_name = ""
+        max_latch_ms = 0.0
+        for c in active_ctrls:
+            c_fps = estimate_controller_sync_fps(c)
+            latch_ms = estimate_controller_bus_latch_s(c) * 1000.0
+            if latch_ms > max_latch_ms:
+                max_latch_ms = latch_ms
+            if c_fps < rec_fps or (c_fps == rec_fps and not bottleneck_name):
+                rec_fps = c_fps
+                bottleneck_name = c.name
+
         with self._lock:
             self._controllers = ctrls
             self._led_table = table
             self._xyz = xyz
             self._mapped_mask = mask
+            self._recommended_fps = rec_fps
+            self._bottleneck_controller = bottleneck_name
+            self._max_bus_latch_ms = round(max_latch_ms, 1)
             if ctrls and table:
                 self.ddp.prepare_layout(ctrls, table)
 
+    def _effective_fps_locked(self) -> float:
+        if self.sync_fps:
+            return min(self.fps, self._recommended_fps)
+        return self.fps
+
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
+            eff_fps = self._effective_fps_locked()
             return {
                 "running": self.running,
                 "effect_id": self.effect_id,
                 "fps": self.fps,
+                "effective_fps": round(eff_fps, 1),
+                "recommended_fps": round(self._recommended_fps, 1),
+                "sync_fps": self.sync_fps,
+                "sync_latch": self.sync_latch,
+                "bottleneck_controller": self._bottleneck_controller,
+                "max_bus_latch_ms": self._max_bus_latch_ms,
                 "brightness": self.brightness,
                 "params": dict(self.params),
                 "actual_fps": round(self._actual_fps, 1) if self.running else 0.0,
@@ -134,6 +176,8 @@ class EffectEngine:
         fps: float | None = None,
         brightness: float | None = None,
         params: dict[str, Any] | None = None,
+        sync_fps: bool | None = None,
+        sync_latch: bool | None = None,
     ) -> None:
         with self._lock:
             if effect_id is not None:
@@ -144,6 +188,10 @@ class EffectEngine:
                 self.brightness = max(0.05, min(1.0, float(brightness)))
             if params is not None:
                 self.params.update(params)
+            if sync_fps is not None:
+                self.sync_fps = bool(sync_fps)
+            if sync_latch is not None:
+                self.sync_latch = bool(sync_latch)
 
     async def start(
         self,
@@ -152,6 +200,8 @@ class EffectEngine:
         brightness: float | None = None,
         params: dict[str, Any] | None = None,
         on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        sync_fps: bool | None = None,
+        sync_latch: bool | None = None,
     ) -> None:
         effs = self._all_effects(force_custom=True) if effect_id is not None else None
         with self._lock:
@@ -165,6 +215,10 @@ class EffectEngine:
                 self.brightness = max(0.05, min(1.0, float(brightness)))
             if params is not None:
                 self.params.update(params)
+            if sync_fps is not None:
+                self.sync_fps = bool(sync_fps)
+            if sync_latch is not None:
+                self.sync_latch = bool(sync_latch)
             if on_frame is not None:
                 self._on_frame = on_frame
 
@@ -241,9 +295,12 @@ class EffectEngine:
                 eid = self.effect_id
                 params = dict(self.params)
                 brightness = self.brightness
-                target_fps = self.fps
+                target_fps = self._effective_fps_locked()
+                sync_latch = self.sync_latch
 
+            period = 1.0 / max(target_fps, 5.0)
             n = len(table)
+            work_ms = 0.0
             if n > 0:
                 effs = self._all_effects(force_custom=False)
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
@@ -255,7 +312,19 @@ class EffectEngine:
                     synth[:, 0] = np.linspace(-1.0, 1.0, n)
                     rgb = eff["fn"](synth, t, params)
 
-                self.ddp.send_global_frame(ctrls, table, rgb, brightness=brightness)
+                render_s = time.perf_counter() - frame_start
+                work_ms = render_s * 1000.0
+                # Use idle inter-frame budget for paced pre-load + WS2812B bus-latch alignment
+                send_budget_s = max(0.0, period - render_s - 0.0025)
+                self.ddp.send_global_frame(
+                    ctrls,
+                    table,
+                    rgb,
+                    brightness=brightness,
+                    sync_latch=sync_latch,
+                    frame_budget_s=send_budget_s,
+                    stop_evt=self._stop_evt,
+                )
 
                 # Publish latest frame into non-blocking slot for the decoupled 20 FPS WS mirror
                 raw_bytes = rgb.tobytes()
@@ -265,7 +334,6 @@ class EffectEngine:
                     self._latest_seq += 1
                     self._frames_sent += 1
 
-            work_ms = (time.perf_counter() - frame_start) * 1000.0
             render_times.append(work_ms)
             dt = frame_start - last_frame_t
             last_frame_t = frame_start
@@ -283,7 +351,6 @@ class EffectEngine:
                     self._jitter_ms = std_ms
                     self._render_ms = med_work
 
-            period = 1.0 / max(target_fps, 5.0)
             next_t += period
             now = time.perf_counter()
             if next_t < now - period:
