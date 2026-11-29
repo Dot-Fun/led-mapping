@@ -155,11 +155,26 @@ class AppState:
         dead: list[WebSocket] = []
         for ws in list(self.ws_clients):
             try:
-                await ws.send_text(text)
+                await asyncio.wait_for(ws.send_text(text), timeout=0.08)
             except Exception:
                 dead.append(ws)
         for ws in dead:
             self.ws_clients.discard(ws)
+
+    async def broadcast_bytes(self, data: bytes) -> None:
+        if not self.ws_clients:
+            return
+        dead: list[WebSocket] = []
+        for ws in list(self.ws_clients):
+            try:
+                await asyncio.wait_for(ws.send_bytes(data), timeout=0.04)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.discard(ws)
+
+    async def broadcast_effect_state(self) -> None:
+        await self.broadcast({"type": "effect_state", "state": self.engine.state_dict()})
 
     async def emit_scan_progress(self, msg: dict[str, Any]) -> None:
         step = int(msg.get("step", 0))
@@ -1253,12 +1268,16 @@ async def toggle_effect():
     await state.stop_paint_hold()
     if state.engine.running:
         await state.engine.stop(blackout=False)
-        await state.notify_state_changed("effects")
+        await state.broadcast_effect_state()
         return {"running": False, "summary_text": "3D DDP stopped"}
     state.sync_engine_scene()
-    await state.engine.start(on_frame=state.broadcast)
-    await state.notify_state_changed("effects")
-    return {"running": True, "summary_text": f"Playing {state.engine.effect_id} @ {int(state.engine.fps)} FPS"}
+    await state.engine.start(
+        on_frame_bytes=state.broadcast_bytes,
+        has_ws_clients=lambda: bool(state.ws_clients),
+    )
+    await state.broadcast_effect_state()
+    st = state.engine.state_dict()
+    return {"running": True, "summary_text": f"Playing {state.engine.effect_id} @ {int(st['effective_fps'])} FPS"}
 
 
 @app.delete("/api/rounds/{round_id}/views/{camera_id:path}")
@@ -1511,7 +1530,10 @@ async def blink_single_led(req: BlinkLedRequest):
     state.ddp.send_global_frame(state.project.controllers, state.project.led_table, rgb)
     await asyncio.sleep(min(3.0, req.duration_ms / 1000.0))
     if was_running:
-        await state.engine.start(on_frame=state.broadcast)
+        await state.engine.start(
+            on_frame_bytes=state.broadcast_bytes,
+            has_ws_clients=lambda: bool(state.ws_clients),
+        )
     else:
         state.ddp.blackout(state.project.controllers)
     return {"ok": True}
@@ -1540,11 +1562,12 @@ async def start_effect(req: EffectStartRequest):
         fps=req.fps,
         brightness=req.brightness,
         params=req.params,
-        on_frame=state.broadcast,
+        on_frame_bytes=state.broadcast_bytes,
+        has_ws_clients=lambda: bool(state.ws_clients),
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
     )
-    await state.notify_state_changed("effects")
+    await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
 
@@ -1558,7 +1581,7 @@ async def update_effect(req: EffectStartRequest):
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
     )
-    await state.notify_state_changed("effects")
+    await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
 
@@ -1566,7 +1589,7 @@ async def update_effect(req: EffectStartRequest):
 async def stop_effect(blackout: bool = False):
     await state.stop_paint_hold()
     await state.engine.stop(blackout=blackout)
-    await state.notify_state_changed("effects")
+    await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
 
 

@@ -195,6 +195,49 @@ async def test_realtime_effect_thread_pacing_and_telemetry():
     assert st["actual_fps"] >= 45.0
 
 
+@pytest.mark.asyncio
+async def test_effect_engine_continuous_phase_and_binary_ws_mirror():
+    ddp = DDPStreamer()
+    class _SinkSock:
+        def sendto(self, data, addr):
+            return len(data)
+        def close(self):
+            pass
+    ddp._sock.close()
+    ddp._sock = _SinkSock()  # type: ignore[assignment]
+
+    ctrls = [WLEDController(id="c1", name="Test", ip="127.0.0.1", led_count=20, online=True)]
+    table = [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Test", led_index=i) for i in range(20)]
+    engine = EffectEngine(ddp)
+    engine.set_scene(ctrls, table, None)
+
+    # Record binary WS frames only when clients are connected
+    clients_connected = False
+    ws_frames: list[bytes] = []
+    async def on_bytes(raw: bytes) -> None:
+        ws_frames.append(raw)
+
+    await engine.start(
+        effect_id="helix_vortex",
+        fps=50.0,
+        params={"speed": 1.0, "scale": 2.0},
+        on_frame_bytes=on_bytes,
+        has_ws_clients=lambda: clients_connected,
+    )
+    await asyncio.sleep(0.16)
+    assert len(ws_frames) == 0  # Zero wasted WS frame encoding when no browsers connected
+
+    clients_connected = True
+    await asyncio.sleep(0.22)
+    # Change speed mid-stream and verify continuous frames still arrive cleanly without stall
+    engine.update_live(params={"speed": 2.5})
+    await asyncio.sleep(0.18)
+    await engine.stop(blackout=False)
+
+    assert len(ws_frames) >= 2
+    assert all(len(b) == 20 * 3 for b in ws_frames)
+
+
 def test_wled_diagnostics_and_2d_ledmap_export():
     info = {"live": True, "lm": "DDP", "leds": {"count": 426, "fps": 42}, "wifi": {"rssi": -40, "signal": 100}}
     cfg_capped = {

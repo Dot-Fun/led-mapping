@@ -5,7 +5,8 @@ import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
 
 interface Props {
   map3d: Map3DResult | null
-  liveRgb: Uint8Array | null
+  liveRgbRef: React.MutableRefObject<Uint8Array | null>
+  subscribeLiveRgb: (fn: (rgb: Uint8Array) => void) => () => void
   selectedLedId: number | null
   onSelectLed: (led: MappedLED3D) => void
   selectedCameraViewId?: string | null
@@ -47,9 +48,10 @@ function createLedSpriteTexture(): THREE.CanvasTexture {
   return tex
 }
 
-export const Viewport3D: React.FC<Props> = ({
+export const Viewport3D: React.FC<Props> = React.memo(({
   map3d,
-  liveRgb,
+  liveRgbRef,
+  subscribeLiveRgb,
   selectedLedId,
   onSelectLed,
   selectedCameraViewId,
@@ -331,7 +333,48 @@ export const Viewport3D: React.FC<Props> = ({
     requestRenderRef.current()
   }, [map3d, showCameras, selectedCameraViewId])
 
-  // Update LED colors smoothly on liveRgb or mode change + position selection halo
+  // Fast in-place WebGL color-buffer updater (zero React re-renders during live playback!)
+  const applyLiveRgbDirect = useRef<(rgb: Uint8Array) => void>(() => {})
+  applyLiveRgbDirect.current = (rgb: Uint8Array) => {
+    const pts = pointsRef.current
+    if (!pts || colorMode !== 'live') return
+    const colAttr = pts.geometry.getAttribute('color') as THREE.BufferAttribute
+    const arr = colAttr.array as Float32Array
+    const mapped = visibleLedsRef.current
+    const selId = selectedIdRef.current
+    const nBytes = rgb.length
+    for (let i = 0; i < mapped.length; i++) {
+      const gid = mapped[i].global_id
+      const dst = i * 3
+      if (selId === gid) {
+        arr[dst] = 1.0
+        arr[dst + 1] = 0.98
+        arr[dst + 2] = 0.93
+        continue
+      }
+      const src = gid * 3
+      if (src + 2 < nBytes) {
+        const r = rgb[src] / 255
+        const g = rgb[src + 1] / 255
+        const b = rgb[src + 2] / 255
+        arr[dst] = r > 0.14 ? r : 0.14
+        arr[dst + 1] = g > 0.11 ? g : 0.11
+        arr[dst + 2] = b > 0.09 ? b : 0.09
+      }
+    }
+    colAttr.needsUpdate = true
+    requestRenderRef.current()
+  }
+
+  // Subscribe directly to binary WebSocket RGB stream without re-rendering React
+  useEffect(() => {
+    if (colorMode !== 'live') return
+    return subscribeLiveRgb((rgb) => {
+      applyLiveRgbDirect.current(rgb)
+    })
+  }, [colorMode, subscribeLiveRgb])
+
+  // Update LED colors on mode / map / selection change + position selection halo
   useEffect(() => {
     const pts = pointsRef.current
     const halo = selectHaloRef.current
@@ -345,6 +388,7 @@ export const Viewport3D: React.FC<Props> = ({
     let nextIdx = 0
     const tmpColor = new THREE.Color()
     let foundSelected = false
+    const liveRgb = liveRgbRef.current
 
     for (let i = 0; i < mapped.length; i++) {
       const led = mapped[i]
@@ -383,7 +427,7 @@ export const Viewport3D: React.FC<Props> = ({
     }
     colAttr.needsUpdate = true
     requestRenderRef.current()
-  }, [liveRgb, map3d, colorMode, selectedLedId])
+  }, [liveRgbRef, map3d, colorMode, selectedLedId])
 
   return <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
-}
+})

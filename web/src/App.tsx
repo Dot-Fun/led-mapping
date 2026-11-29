@@ -63,7 +63,17 @@ export default function App() {
   const [project, setProject] = useState<ProjectData | null>(null)
   const [effects, setEffects] = useState<EffectMeta[]>([])
   const [effState, setEffState] = useState<EffectState | null>(null)
-  const [liveRgb, setLiveRgb] = useState<Uint8Array | null>(null)
+  const liveRgbRef = useRef<Uint8Array | null>(null)
+  const liveRgbListenersRef = useRef<Set<(rgb: Uint8Array) => void>>(new Set())
+  const subscribeLiveRgb = useCallback((fn: (rgb: Uint8Array) => void) => {
+    liveRgbListenersRef.current.add(fn)
+    return () => {
+      liveRgbListenersRef.current.delete(fn)
+    }
+  }, [])
+  const pendingEffectPatchRef = useRef<Record<string, unknown> | null>(null)
+  const effectFlushTimerRef = useRef<number | null>(null)
+  const effectInFlightRef = useRef<boolean>(false)
 
   const [scanMsg, setScanMsg] = useState<string>('')
   const [scanPct, setScanPct] = useState<number>(0)
@@ -203,14 +213,28 @@ export default function App() {
     const connect = () => {
       if (closed) return
       ws = new WebSocket(`${proto}://${window.location.host}/ws`)
+      ws.binaryType = 'arraybuffer'
       ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          if (document.hidden) return
+          const arr = new Uint8Array(ev.data)
+          liveRgbRef.current = arr
+          liveRgbListenersRef.current.forEach((fn) => fn(arr))
+          return
+        }
         try {
           const msg = JSON.parse(ev.data)
           if (msg.type === 'live_rgb' && msg.rgb_b64) {
+            if (document.hidden) return
             const bin = atob(msg.rgb_b64)
             const arr = new Uint8Array(bin.length)
             for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-            setLiveRgb(arr)
+            liveRgbRef.current = arr
+            liveRgbListenersRef.current.forEach((fn) => fn(arr))
+          } else if (msg.type === 'effect_state' && msg.state) {
+            if (!pendingEffectPatchRef.current && !effectInFlightRef.current) {
+              setEffState(msg.state)
+            }
           } else if (msg.type === 'sync_status') {
             if (msg.scanning && msg.scan_progress) {
               applyProgress(msg.scan_progress)
@@ -282,6 +306,64 @@ export default function App() {
       return data
     },
     [notify]
+  )
+
+  // Coalesce rapid slider drags so at most one /api/effects/update runs per ~65ms (zero HTTP storm)
+  const queueEffectUpdate = useCallback(
+    (patch: Record<string, unknown>) => {
+      const cur = pendingEffectPatchRef.current || {}
+      const mergedParams =
+        patch.params && cur.params
+          ? { ...(cur.params as Record<string, unknown>), ...(patch.params as Record<string, unknown>) }
+          : patch.params ?? cur.params
+      pendingEffectPatchRef.current = {
+        ...cur,
+        ...patch,
+        ...(mergedParams !== undefined ? { params: mergedParams } : {}),
+      }
+
+      const flush = async () => {
+        if (effectInFlightRef.current) {
+          if (effectFlushTimerRef.current === null) {
+            effectFlushTimerRef.current = window.setTimeout(() => {
+              effectFlushTimerRef.current = null
+              void flush()
+            }, 65)
+          }
+          return
+        }
+        const payload = pendingEffectPatchRef.current
+        if (!payload) return
+        pendingEffectPatchRef.current = null
+        effectInFlightRef.current = true
+        try {
+          const res = await apiPost('/api/effects/update', payload)
+          if (res?.state && !pendingEffectPatchRef.current) {
+            setEffState(res.state)
+          }
+        } catch {
+          // error toast handled by apiPost
+        } finally {
+          effectInFlightRef.current = false
+          if (pendingEffectPatchRef.current && effectFlushTimerRef.current === null) {
+            effectFlushTimerRef.current = window.setTimeout(() => {
+              effectFlushTimerRef.current = null
+              void flush()
+            }, 65)
+          }
+        }
+      }
+
+      if (effectFlushTimerRef.current === null && !effectInFlightRef.current) {
+        void flush()
+      } else if (effectFlushTimerRef.current === null) {
+        effectFlushTimerRef.current = window.setTimeout(() => {
+          effectFlushTimerRef.current = null
+          void flush()
+        }, 65)
+      }
+    },
+    [apiPost]
   )
 
   const handleStartScan = useCallback(async () => {
@@ -619,7 +701,8 @@ export default function App() {
       <div className="stage-canvas">
         <Viewport3D
           map3d={map3d}
-          liveRgb={liveRgb}
+          liveRgbRef={liveRgbRef}
+          subscribeLiveRgb={subscribeLiveRgb}
           selectedLedId={selectedLed?.global_id ?? null}
           onSelectLed={handleSelectLed}
           selectedCameraViewId={selectedCamera?.view_id ?? null}
@@ -845,10 +928,10 @@ export default function App() {
                         max={1}
                         step={0.05}
                         value={effState.brightness}
-                        onChange={async (ev) => {
+                        onChange={(ev) => {
                           const b = parseFloat(ev.target.value)
                           setEffState({ ...effState, brightness: b })
-                          await apiPost('/api/effects/update', { brightness: b })
+                          queueEffectUpdate({ brightness: b })
                         }}
                       />
                     </label>
@@ -861,11 +944,11 @@ export default function App() {
                         max={3.0}
                         step={0.1}
                         value={Number(effState.params.speed ?? 0.8)}
-                        onChange={async (ev) => {
+                        onChange={(ev) => {
                           const speed = parseFloat(ev.target.value)
                           const params = { ...effState.params, speed }
                           setEffState({ ...effState, params })
-                          await apiPost('/api/effects/update', { params })
+                          queueEffectUpdate({ params })
                         }}
                       />
                     </label>
@@ -883,11 +966,10 @@ export default function App() {
                         max={120}
                         step={5}
                         value={Math.round(effState.fps)}
-                        onChange={async (ev) => {
+                        onChange={(ev) => {
                           const fps = parseFloat(ev.target.value)
                           setEffState({ ...effState, fps })
-                          const res = await apiPost('/api/effects/update', { fps })
-                          if (res?.state) setEffState(res.state)
+                          queueEffectUpdate({ fps })
                         }}
                       />
                     </label>

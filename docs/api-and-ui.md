@@ -104,9 +104,10 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 | `scan_progress` | `round_id`, `stage` (`starting\|preamble\|coding\|decoding\|diffused_recovery\|solving\|sequential`), `step`, `total`, `pct`, `message` | Each stage/frame during `start_scan_round()` and `run_scan_round()`. |
 | `scan_complete` | `round_id` | After scan round solves & saves. |
 | `scan_failed` | `message` | When a scan raises an error so all tabs clear scanning state cleanly. |
-| `state_changed` | `reason` | After controller/project/round/map/effect mutations so all open tabs sync immediately. |
+| `state_changed` | `reason` | After controller/project/round/map mutations so all open tabs sync immediately. |
+| `effect_state` | `state` | Lightweight effect state push after `/api/effects/{start,update,stop,toggle}` (avoids re-fetching `/api/project` during live slider drags). |
 | `cal_progress` | `camera_id`, `step`, `total`, `message` | Each frame during ChArUco capture. |
-| `live_rgb` | `rgb_b64` (base64 flat `uint8` `N*3` bytes), `count` (`N`) | ~20 FPS (`>= 0.05s` throttle) while `EffectEngine` runs. |
+| *(binary frame)* / `live_rgb` | Raw flat `uint8` `N*3` bytes over binary WS (zero base64/JSON overhead) | ~15 FPS (`>= 0.066s` throttle) while `EffectEngine` runs and at least one WS client is connected; applied directly to Three.js `BufferAttribute` without React re-renders. |
 
 ---
 
@@ -114,7 +115,7 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 
 Source: `host/src/ledmap/engine/effects.py`, `runner.py`.
 
-- **Render Loop (`EffectEngine`):** Dedicated OS thread (`ddp-rt`) decoupled from FastAPI's `asyncio` loop, running at `5–120 FPS` (auto-capped to the fleet's safest sustainable `recommended_fps` when `sync_fps=true`, `brightness` `0.05–1.0`, default `0.75`) with monotonic deadline pacing + sub-ms spin finish, mtime-cached custom effect loading, and live `actual_fps`/`render_ms`/`jitter_ms` telemetry. Evaluates mapped LEDs (`source in {"measured", "interpolated"}`), leaves unmapped LEDs `(0, 0, 0)`, streams via zero-alloc `DDPStreamer.send_global_frame()` (UDP `:4048`, Best-Effort `IP_TOS=0x00`, paced pre-load + bus-latch-aligned `DDP_PUSH` barrier), and drops the latest frame into a non-blocking slot mirrored over `/ws` at ~20 FPS by a separate asyncio task. Falls back to a synthetic 1D X-axis line `[-1, 1]` if no 3D map is solved yet.
+- **Render Loop (`EffectEngine`):** Dedicated OS thread (`ddp-rt`) decoupled from FastAPI's `asyncio` loop, running at `5–120 FPS` (auto-capped to the fleet's safest sustainable `recommended_fps` when `sync_fps=true`, `brightness` `0.05–1.0`, default `0.75`) with monotonic deadline pacing + sub-ms spin finish, a continuous integrated phase clock (`phase_t += dt * speed` so changing Speed never teleports animation phase), mtime-cached custom effect loading, and live `actual_fps`/`render_ms`/`jitter_ms` telemetry. Evaluates mapped LEDs (`source in {"measured", "interpolated"}`), leaves unmapped LEDs `(0, 0, 0)`, streams via zero-alloc `DDPStreamer.send_global_frame()` (UDP `:4048`, Best-Effort `IP_TOS=0x00`, paced pre-load + bus-latch-aligned `DDP_PUSH` barrier), and mirrors raw binary RGB frames over `/ws` at ~15 FPS only when browser clients are connected. Falls back to a synthetic 1D X-axis line `[-1, 1]` if no 3D map is solved yet.
 - **Coordinate Normalization:** Built-in shaders call `_normalize_bbox(xyz)` to map arbitrary 3D world coordinates isotropically into `[-1, 1]` (centered on bbox midpoint, scaled by `0.5 * max(hi - lo)`).
 
 ### Built-in Shaders (`BUILTIN_EFFECTS`)

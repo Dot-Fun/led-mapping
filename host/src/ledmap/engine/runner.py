@@ -42,6 +42,8 @@ class EffectEngine:
         self._xyz = np.zeros((0, 3), dtype=np.float32)
         self._mapped_mask = np.zeros(0, dtype=bool)
         self._on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self._on_frame_bytes: Callable[[bytes], Awaitable[None]] | None = None
+        self._has_ws_clients: Callable[[], bool] | None = None
         self._recommended_fps: float = 60.0
         self._bottleneck_controller: str = ""
         self._max_bus_latch_ms: float = 0.0
@@ -200,6 +202,8 @@ class EffectEngine:
         brightness: float | None = None,
         params: dict[str, Any] | None = None,
         on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_frame_bytes: Callable[[bytes], Awaitable[None]] | None = None,
+        has_ws_clients: Callable[[], bool] | None = None,
         sync_fps: bool | None = None,
         sync_latch: bool | None = None,
     ) -> None:
@@ -221,6 +225,10 @@ class EffectEngine:
                 self.sync_latch = bool(sync_latch)
             if on_frame is not None:
                 self._on_frame = on_frame
+            if on_frame_bytes is not None:
+                self._on_frame_bytes = on_frame_bytes
+            if has_ws_clients is not None:
+                self._has_ws_clients = has_ws_clients
 
         if self.running and self._thread and self._thread.is_alive():
             return
@@ -275,17 +283,18 @@ class EffectEngine:
         return rgb
 
     def _rt_thread_loop(self) -> None:
-        """Dedicated OS thread: monotonic deadline pacing + zero-blocking UDP DDP blast."""
+        """Dedicated OS thread: monotonic deadline pacing + continuous integrated phase clock + UDP DDP."""
         t0 = time.perf_counter()
         next_t = t0
         last_frame_t = t0
+        phase_t = 0.0
         intervals: deque[float] = deque(maxlen=60)
         render_times: deque[float] = deque(maxlen=60)
         last_stat_t = t0
 
         while not self._stop_evt.is_set():
             frame_start = time.perf_counter()
-            t = frame_start - t0
+            dt_phase = max(0.0, min(0.25, frame_start - last_frame_t))
 
             with self._lock:
                 ctrls = self._controllers
@@ -298,6 +307,16 @@ class EffectEngine:
                 target_fps = self._effective_fps_locked()
                 sync_latch = self.sync_latch
 
+            # Integrate continuous phase so dragging the Speed slider smoothly accelerates/decelerates
+            # without phase-teleporting t * speed by dozens of seconds!
+            try:
+                speed_mult = float(params.get("speed", 1.0))
+            except (TypeError, ValueError):
+                speed_mult = 1.0
+            phase_t += dt_phase * speed_mult
+            render_params = dict(params)
+            render_params["speed"] = 1.0
+
             period = 1.0 / max(target_fps, 5.0)
             n = len(table)
             work_ms = 0.0
@@ -306,11 +325,11 @@ class EffectEngine:
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
                 rgb = np.zeros((n, 3), dtype=np.uint8)
                 if np.any(mask):
-                    rgb[mask] = eff["fn"](xyz[mask], t, params)
+                    rgb[mask] = eff["fn"](xyz[mask], phase_t, render_params)
                 else:
                     synth = np.zeros((n, 3), dtype=np.float32)
                     synth[:, 0] = np.linspace(-1.0, 1.0, n)
-                    rgb = eff["fn"](synth, t, params)
+                    rgb = eff["fn"](synth, phase_t, render_params)
 
                 render_s = time.perf_counter() - frame_start
                 work_ms = render_s * 1000.0
@@ -326,12 +345,14 @@ class EffectEngine:
                     stop_evt=self._stop_evt,
                 )
 
-                # Publish latest frame into non-blocking slot for the decoupled 20 FPS WS mirror
-                raw_bytes = rgb.tobytes()
+                # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected
+                has_ws = self._has_ws_clients
+                raw_bytes = rgb.tobytes() if (has_ws is None or has_ws()) else None
                 with self._lock:
-                    self._latest_rgb = raw_bytes
-                    self._latest_count = n
-                    self._latest_seq += 1
+                    if raw_bytes is not None:
+                        self._latest_rgb = raw_bytes
+                        self._latest_count = n
+                        self._latest_seq += 1
                     self._frames_sent += 1
 
             render_times.append(work_ms)
@@ -364,17 +385,28 @@ class EffectEngine:
                 pass
 
     async def _ws_mirror_loop(self) -> None:
-        """Mirror the latest RGB frame to browser Three.js clients at ~20 FPS without ever blocking DDP."""
+        """Mirror the latest RGB frame to browser Three.js clients at ~15 FPS via raw binary WS frames."""
         last_sent_seq = -1
         while self.running:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.066)
+            has_ws = self._has_ws_clients
+            if has_ws is not None and not has_ws():
+                continue
             with self._lock:
                 seq = self._latest_seq
                 raw = self._latest_rgb
                 count = self._latest_count
+                cb_bytes = self._on_frame_bytes
                 cb = self._on_frame
-            if cb and raw is not None and seq != last_sent_seq:
-                last_sent_seq = seq
+            if raw is None or seq == last_sent_seq:
+                continue
+            last_sent_seq = seq
+            if cb_bytes is not None:
+                try:
+                    await asyncio.wait_for(cb_bytes(raw), timeout=0.05)
+                except Exception:
+                    pass
+            elif cb is not None:
                 b64 = base64.b64encode(raw).decode("ascii")
                 try:
                     await asyncio.wait_for(
