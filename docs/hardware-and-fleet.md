@@ -8,7 +8,7 @@ Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP
 
 ## 1. Unified Camera Node Protocol
 
-All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (`OPTIONS` → `204`, `Connection: close`). The macOS bridge does not emit cross-origin response headers; Studio accesses it server-to-server.
+All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (`OPTIONS` → `204`, `Connection: close`). Camera nodes emit no CORS (`Access-Control-*`) response headers; Studio accesses them server-to-server.
 
 - **Default ports:** Android & iOS `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; Android runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `127.0.0.1:8781` (`--port <n>`, with explicit `--bind <address>` for remote bridges).
 
@@ -28,7 +28,11 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
   - `X-Capture-Timestamp-Ns`: Monotonic capture timestamp in nanoseconds (`SystemClock.elapsedRealtimeNanos()` on Android; `DispatchTime.now().uptimeNanoseconds` on iOS & macOS).
   - `X-Frame-Width`, `X-Frame-Height`: Captured JPEG dimensions in pixels.
 - **Request (Host → Node):**
-  - `X-Studio-Host: http://<lan-ip>:8780`: Sent on every `CameraFleetManager` request. Android & iOS `CameraHttpServer` record this header as `studioHostUrl` to enable on-phone field remote buttons (and trigger `/api/apk-version` checks on Android).
+  - `X-Studio-Host: http://<lan-ip>:8780` (or `https://<tailnet-host>`): Sent on every `CameraFleetManager` request. Android & iOS `CameraHttpServer` record validated values as `studioHostUrl` (with trailing `/` stripped) to enable on-phone field remote buttons (and trigger `/api/apk-version` checks on Android).
+- **Mobile HTTP Hardening & Trust Boundary (`android-cam/`, `ios-cam/`):**
+  - **No CORS headers & `Origin` rejection:** Mobile camera HTTP servers emit no `Access-Control-*` headers on any response (JSON, JPEG, MJPEG `/preview`, `OPTIONS`, or errors) and reject any request carrying a non-empty `Origin` header with `403 Forbidden` before endpoint handling or `X-Studio-Host` processing.
+  - **`X-Studio-Host` URL policy:** Accepted (and also enforced on iOS manual Studio URL entry) only when `<= 256` chars, free of whitespace/CRLF/control characters, `http` or `https` only, with a valid host and port (`1..65535`), no userinfo, no query, no fragment, and path empty or `/`. `https://` is allowed to any valid host/IP; cleartext `http://` is restricted strictly to RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Tailscale CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`, `localhost`), or `*.local`.
+  - **Trust boundary:** This is browser-origin hardening and URL validation, **not** client authentication — any non-browser client already on the trusted LAN or allowed Tailnet can still call the unauthenticated camera API directly and submit any syntactically valid `https://` Studio URL. Network isolation (trusted LAN or Tailscale grants/ACLs) remains the authorization boundary.
 
 ### Discovery & Transports (`host/src/ledmap/cameras/manager.py`)
 
