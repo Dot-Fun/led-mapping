@@ -54,13 +54,15 @@ TS_IP=$(ssh "$HOST" 'tailscale ip -4 2>/dev/null || ipconfig getifaddr en0 2>/de
 ALREADY_LIVE=$(ssh "$HOST" "curl -fsS http://127.0.0.1:${PORT}/health >/dev/null 2>&1 && echo 1 || echo 0")
 
 launch_remote_viewer() {
+  local viewer_host="${1:-127.0.0.1}"
   if [[ "$HEADLESS" == "1" ]]; then
     echo "Skipping desktop Camera View window (--headless requested)."
     return 0
   fi
-  ssh "$HOST" bash -s -- "$PORT" <<'VIEWER_EOF'
+  ssh "$HOST" bash -s -- "$PORT" "$viewer_host" <<'VIEWER_EOF'
 set -euo pipefail
 PORT="$1"
+VIEWER_HOST="$2"
 UID_NUM="$(id -u)"
 LABEL="com.ledmapping.macos-cam-view"
 PLIST="/tmp/${LABEL}.${UID_NUM}.plist"
@@ -81,7 +83,7 @@ if launchctl print "gui/${UID_NUM}" >/dev/null 2>&1; then
   <array>
     <string>${HOME}/ledmap-macos-cam</string>
     <string>--viewer</string>
-    <string>http://127.0.0.1:${PORT}</string>
+    <string>http://${VIEWER_HOST}:${PORT}</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -100,10 +102,10 @@ PLIST_EOF
 
   if launchctl bootstrap "gui/${UID_NUM}" "$PLIST" 2>/dev/null; then
     echo "Started native Camera View window on remote desktop."
-  elif open "http://127.0.0.1:${PORT}/" 2>/dev/null; then
-    echo "Opened browser Camera View at http://127.0.0.1:${PORT}/ on remote desktop."
+  elif open "http://${VIEWER_HOST}:${PORT}/" 2>/dev/null; then
+    echo "Opened browser Camera View at http://${VIEWER_HOST}:${PORT}/ on remote desktop."
   else
-    echo "NOTE: Could not open local desktop window; open http://127.0.0.1:${PORT}/ on the remote Mac."
+    echo "NOTE: Could not open local desktop window; open http://${VIEWER_HOST}:${PORT}/ on the remote Mac."
   fi
 else
   echo "NOTE: No active desktop GUI session on remote Mac; running headless."
@@ -114,19 +116,24 @@ VIEWER_EOF
 echo "Deployed ~/ledmap-macos-cam to $HOST (IP: ${TS_IP:-unknown}, ssh camera auth rawValue=$AUTH, bridge live=$ALREADY_LIVE)."
 
 if [[ "$AUTH" == "3" ]]; then
+  if [[ -z "$TS_IP" ]]; then
+    echo "No Tailscale or LAN address found on $HOST; refusing to expose the camera bridge on every interface." >&2
+    exit 1
+  fi
   echo "Starting ~/ledmap-macos-cam on $HOST:$PORT ..."
-  ssh "$HOST" bash -s -- "$PORT" <<'START_EOF'
+  ssh "$HOST" bash -s -- "$PORT" "$TS_IP" <<'START_EOF'
 set -euo pipefail
 PORT="$1"
+BIND_HOST="$2"
 UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/com.ledmapping.macos-cam-view" 2>/dev/null || true
 pkill -f '[l]edmap-macos-cam' 2>/dev/null || true
 sleep 0.3
 
-nohup "$HOME/ledmap-macos-cam" --port "$PORT" --headless >/tmp/ledmap-macos-cam.log 2>&1 </dev/null &
+nohup "$HOME/ledmap-macos-cam" --port "$PORT" --bind "$BIND_HOST" --headless >/tmp/ledmap-macos-cam.log 2>&1 </dev/null &
 
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  if curl -fsS "http://${BIND_HOST}:${PORT}/health" >/dev/null 2>&1; then
     exit 0
   fi
   sleep 0.15
@@ -134,7 +141,7 @@ done
 echo "WARNING: macos-cam did not answer /health on :${PORT}; check /tmp/ledmap-macos-cam.log on remote host." >&2
 exit 1
 START_EOF
-  launch_remote_viewer
+  launch_remote_viewer "$TS_IP"
   echo "Live devices on $HOST:"
   curl -s "http://${TS_IP:-$HOST}:$PORT/devices" | head -c 400; echo ""
   echo "Camera view URL: http://${TS_IP:-$HOST}:$PORT/"

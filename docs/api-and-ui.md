@@ -31,7 +31,7 @@ Once `project.led_table` exists, `POST /api/scan/start` refreshes `ip`/`online` 
 
 ## 2. FastAPI REST & WebSocket Contract
 
-Server entry: `host/src/ledmap/api/server.py` (port `8780`, CORS `*`). Lifespan starts `WLEDRegistry` + `CameraFleetManager`, syncs the effect scene, and cleanly stops engine/fleet/DDP on shutdown. Camera routes use `{camera_id:path}` so IDs containing colons or slashes route safely.
+Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WLEDRegistry` + `CameraFleetManager`, syncs the effect scene, and cleanly stops engine/fleet/DDP on shutdown. The browser API is same-origin: cross-origin writes and WebSockets are rejected, while native camera clients without a browser `Origin` header remain supported. Camera routes use `{camera_id:path}` so IDs containing colons or slashes route safely. Browser-camera JPEG uploads are capped at 20 MiB for captures and 4 MiB for previews.
 
 ### REST Endpoints
 
@@ -187,4 +187,4 @@ Ignored when focus is in `INPUT`/`TEXTAREA`/`SELECT` or when `⌘K` is open:
 - **QR Modal Prefetch & Retry:** `loadInstallUrls()` fetches `/api/install-urls` on initial mount and again on `openQrModal()`. On failure, it automatically retries once after `600ms` (handling backend restarts) and provides a manual Retry button.
 
 ### Vite Dev Proxy (`web/vite.config.ts`, port `5173`) & Built UI on `:8780`
-Dev mode binds `0.0.0.0:5173` (`allowedHosts: true`) and proxies `/api`, `/download`, `/install`, and `/ws` to `127.0.0.1:8780`. FastAPI also mounts `web/dist` at `/` on port `8780` when built, providing single-port Tailnet/LAN access (`http://<host>:8780`).
+Dev mode binds to loopback by default and proxies `/api`, `/download`, `/install`, and `/ws` to `127.0.0.1:8780`. FastAPI also mounts `web/dist` at `/` on port `8780`. `scripts/serve-tailnet.sh` disables the self-signed sidecar, binds FastAPI to loopback, and publishes it through private Tailscale Serve HTTPS; tailnet grants remain the authorization boundary. For a trusted isolated LAN only, `LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh` restores direct LAN access.

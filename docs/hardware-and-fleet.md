@@ -8,9 +8,9 @@ Authoritative protocol, device, and runtime reference for camera nodes, WLED DDP
 
 ## 1. Unified Camera Node Protocol
 
-All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (CORS `*`, `OPTIONS` → `204`, `Connection: close`).
+All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera nodes expose the same HTTP/1.1 interface (`OPTIONS` → `204`, `Connection: close`). The macOS bridge does not emit cross-origin response headers; Studio accesses it server-to-server.
 
-- **Default ports:** Android & iOS `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; Android runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `:8781` (`--port <n>`).
+- **Default ports:** Android & iOS `:8788` (binds first free port in `8788..8798`, else ephemeral `:0`; Android runs `ServerSocket.accept()` on a dedicated daemon thread with exception-isolated supervised client coroutines so dropped `/preview` streams never wedge the listener); macOS `127.0.0.1:8781` (`--port <n>`, with explicit `--bind <address>` for remote bridges).
 
 | Endpoint | Method | Behavior |
 |---|---|---|
@@ -119,6 +119,7 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
 ### Zero-Install Safari / Browser Web Cam (`GET /cam`, HTTPS `:8443`)
 
 - **Auto-HTTPS sidecar (`host/src/ledmap/api/tls.py`):** Studio `lifespan` automatically generates a self-signed LAN TLS certificate in `projects/.tls/` (covering all current LAN IPs + `localhost`) via `openssl` and starts a companion HTTPS `uvicorn` listener on `:8443` sharing the same FastAPI `app` (`LEDMAP_DISABLE_HTTPS=1` disables it).
+- **Tailnet HTTPS:** `scripts/serve-tailnet.sh` requires a connected Tailscale client, disables the LAN self-signed sidecar, binds Studio to `127.0.0.1:8780`, and configures private Tailscale Serve HTTPS. Tailscale grants control which tailnet identities can connect.
 - **Zero-install iPhone onboarding:** Scanning the **Instant Web Cam (HTTPS)** QR code (`https://<lan-ip>:8443/cam`) in iPhone Camera opens Safari directly (tap *Show Details → visit this website* once for the local cert), calls `getUserMedia({ facingMode: 'environment' })`, registers via `POST /api/webcam/register` (`transport="browser"`), and serves fresh captures via same-origin HTTPS long-polling (`GET /api/webcam/{id}/poll` + `POST /api/webcam/{id}/frame`) so self-signed certs work reliably even on iOS 15 Safari and MDM-locked phones where USB pairing is blocked. Unlocks Web Audio and preloads `/api/audio/{scan_started,scan_complete}.mp3` on the Start Camera tap, disables all controls (except `Dim`) while Studio is busy (showing `"Scanning in progress — do not move cameras"`), and plays the Terran advisor clips on scan start & completion.
 
 ---
@@ -131,7 +132,7 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
   - By default when a desktop GUI session (`CGSessionCopyCurrentDictionary()`) is active (and `--headless`/`--no-preview` is not passed), `macos-cam` opens a dark-room-friendly native AppKit `NSWindow` backed directly by `AVCaptureVideoPreviewLayer` (`resizeAspect`, zero cropping) with camera picker, exact FOV boundary + rule-of-thirds/crosshair overlay (`Grid`), horizontal `Mirror`, and always-on-top `Pin`. Gracefully stays headless when no WindowServer session is active.
   - `--viewer <base_url>` opens only the native AppKit viewfinder streaming MJPEG from an already-running `macos-cam` HTTP bridge (touching no `AVFoundation`/TCC state); closing the viewer window exits only the viewer while leaving the background bridge running.
   - `GET /` (and `GET /view`) serves the matching self-contained HTML viewfinder in any browser.
-  - Local Studio (`CameraFleetManager`) spawns `macos-cam --port 8781 --headless`. Optional `--device <unique_id|name>` picks the initial preview camera.
+  - Local Studio (`CameraFleetManager`) spawns `macos-cam --port 8781 --headless`, which is loopback-only by default. Optional `--device <unique_id|name>` picks the initial preview camera.
 - **EMEET STUDIO `lockForConfiguration` fallback:** Probes `device.lockForConfiguration()` on init, `/devices`, and `/config`. If another app (e.g., EMEET STUDIO controlling an EMEET PIXY) owns hardware config, `macos-cam` sets `config_locked_by_other_app = true` and `supports_manual_exposure = false`, keeps streaming frames normally, and returns HTTP `200` on `/config` with `{"ok": true, "applied_hardware_config": false, "config_locked_by_other_app": true, ...}`.
 - **LAN discovery beacon:** `MacOSDiscoveryBeacon` broadcasts `type: "ledcam_macos_host"` (`host_name`, `ip`, `port`, `platform: "macos"`, `device_count`) to `255.255.255.255:8089` every 2.5 s (skipping `127.*` and `169.254.*`).
 - **Remote MacBook deployment (`scripts/deploy-macos-cam.sh`):**
@@ -140,7 +141,7 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
   ```
   Builds release binary, atomically copies it to `<host>:~/ledmap-macos-cam`, and queries `AVCaptureDevice.authorizationStatus(for: .video).rawValue` + `/health` over SSH:
   - **One-time desktop TCC approval:** If `rawValue != 3` (`.authorized`) and no bridge is running on `<port>`, macOS blocks headless SSH camera authorization. Open Terminal **once on that Mac's desktop GUI**, run `~/ledmap-macos-cam --port <port>`, and click **Allow** on the Camera prompt (opening the live Camera View window automatically).
-  - If `rawValue == 3`, the script starts the bridge headless (`nohup ~/ledmap-macos-cam --port <port> --headless >/tmp/ledmap-macos-cam.log 2>&1 </dev/null &`), verifies `/health`, and (unless `--headless`) bootstraps an ephemeral Aqua LaunchAgent (`com.ledmapping.macos-cam-view` in `/tmp/com.ledmapping.macos-cam-view.<uid>.plist`) running `~/ledmap-macos-cam --viewer http://127.0.0.1:<port>` into `gui/<uid>` (falling back to `open http://127.0.0.1:<port>/` if `launchctl` fails, or staying headless if no GUI session is logged in).
+  - If `rawValue == 3`, the script starts the bridge headless bound to the detected Tailscale address (or the specific LAN address fallback), verifies `/health`, and (unless `--headless`) bootstraps an ephemeral Aqua LaunchAgent (`com.ledmapping.macos-cam-view` in `/tmp/com.ledmapping.macos-cam-view.<uid>.plist`) running `~/ledmap-macos-cam --viewer http://127.0.0.1:<port>` into `gui/<uid>` (falling back to `open http://127.0.0.1:<port>/` if `launchctl` fails, or staying headless if no GUI session is logged in).
   - If `rawValue != 3` over SSH but a desktop-launched bridge is already serving `/health` on `<port>`, the script preserves that bridge's desktop TCC permission and still launches/refreshes the Aqua Camera View window (`--viewer`). On Tailscale-only hosts, register via Studio `POST /api/cameras/add` (`http://<tailscale-ip>:<port>`).
 
 ---

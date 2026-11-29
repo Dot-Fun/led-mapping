@@ -11,13 +11,12 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 import numpy as np
 import qrcode
-from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -420,12 +419,24 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="3D WLED Mapping Studio", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+def _same_origin(origin: str, host: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and parsed.netloc.casefold() == host.casefold()
+
+
+@app.middleware("http")
+async def reject_cross_origin_writes(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and not _same_origin(
+        origin, request.headers.get("host", "")
+    ):
+        return Response(status_code=403, content="Cross-origin request rejected")
+    return await call_next(request)
 
 
 # ── Request Bodies ──────────────────────────────────────────────────────────
@@ -516,6 +527,22 @@ class WebCamRegisterRequest(BaseModel):
     height: int = 720
     intrinsics: dict[str, Any] | None = None
     gravity_cam: list[float] | None = None
+
+
+async def _read_limited_body(request: Request, limit: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > limit:
+                raise HTTPException(status_code=413, detail="JPEG body too large")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length") from None
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(status_code=413, detail="JPEG body too large")
+        body.extend(chunk)
+    return bytes(body)
 
 
 # ── WLED Controllers ────────────────────────────────────────────────────────
@@ -1017,7 +1044,7 @@ async def upload_webcam_frame(
     w: int = 0,
     h: int = 0,
 ):
-    body = await request.body()
+    body = await _read_limited_body(request, 20 * 1024 * 1024)
     if not body:
         raise HTTPException(status_code=400, detail="Empty JPEG body")
     ok = state.fleet.submit_webcam_frame(
@@ -1043,7 +1070,7 @@ async def upload_webcam_preview(
     gy: float | None = None,
     gz: float | None = None,
 ):
-    body = await request.body()
+    body = await _read_limited_body(request, 4 * 1024 * 1024)
     if not body:
         return {"ok": False}
     grav = [gx, gy, gz] if (gx is not None and gy is not None and gz is not None) else None
@@ -1898,7 +1925,19 @@ async def download_ios_ipa():
 
 def _request_origin(request: Request) -> tuple[str, bool]:
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    if not host or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]" for c in host):
+        raise HTTPException(status_code=400, detail="Invalid forwarded origin")
+    try:
+        parsed = urlsplit(f"//{host}")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid forwarded origin") from None
+    if proto not in {"http", "https"} or not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username:
+        raise HTTPException(status_code=400, detail="Invalid forwarded origin")
+    try:
+        parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid forwarded origin") from None
     return f"{proto}://{host}", (proto == "https")
 
 
@@ -2071,6 +2110,10 @@ async def install_landing_page(request: Request, platform: str | None = None):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    origin = ws.headers.get("origin")
+    if origin and not _same_origin(origin, ws.headers.get("host", "")):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     state.ws_clients.add(ws)
     try:

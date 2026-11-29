@@ -6,6 +6,8 @@ import json
 
 import httpx
 import numpy as np
+import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from ledmap.cameras.manager import CameraFleetManager
 from ledmap.mapping.reconstruct import _dist_from_intrinsics
@@ -151,6 +153,40 @@ def test_install_qr_auto_routes_iphone_vs_android(tmp_path, monkeypatch):
     assert r_cam.status_code == 200
     assert "getUserMedia" in r_cam.text
     assert "/api/webcam/register" in r_cam.text
+
+    poisoned = client.get(
+        "/install",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "studio.example/<script>"},
+    )
+    assert poisoned.status_code == 400
+
+
+def test_api_rejects_cross_origin_writes_and_oversized_webcam_frames():
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+
+    client = TestClient(server.app)
+    cross_origin = client.post(
+        "/api/webcam/register",
+        json={"id": "blocked", "name": "Blocked"},
+        headers={"Origin": "https://attacker.example"},
+    )
+    assert cross_origin.status_code == 403
+
+    oversized = client.post(
+        "/api/webcam/missing/preview-frame",
+        content=b"x",
+        headers={"Content-Length": str(4 * 1024 * 1024 + 1)},
+    )
+    assert oversized.status_code == 413
+
+    assert server._same_origin("https://studio.example.ts.net", "studio.example.ts.net")
+    assert not server._same_origin("https://attacker.example", "studio.example.ts.net")
+
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect("/ws", headers={"Origin": "https://attacker.example"}):
+            pass
+    assert closed.value.code == 1008
 
 
 def test_browser_webcam_longpoll_capture_and_tls_cert(tmp_path):
