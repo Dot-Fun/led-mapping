@@ -638,6 +638,7 @@ class StudioSettingsPatch(BaseModel):
     scan_brightness: int | None = None
     scan_settle_ms: int | None = None
     walk_interval_sec: int | None = None
+    diffused_recovery: bool | None = None
 
 
 class ScanStartRequest(BaseModel):
@@ -645,6 +646,7 @@ class ScanStartRequest(BaseModel):
     label: str = ""
     brightness: int = 140
     settle_ms: int = 110
+    diffused_recovery: bool | None = None
 
 
 class SolveRequest(BaseModel):
@@ -1680,6 +1682,19 @@ async def start_scan_round(req: ScanStartRequest):
                 if not active_ids:
                     active_ids = None
 
+            # Auto-lock manual/low exposure on enabled cameras before scanning so phones never
+            # blow out R/G/B LEDs to clipped white after a reconnect or Studio restart!
+            try:
+                await state.fleet.lock_all_for_leds()
+            except Exception:
+                pass
+
+            use_diffused = (
+                bool(req.diffused_recovery)
+                if req.diffused_recovery is not None
+                else bool(state.studio_settings.diffused_recovery)
+            )
+
             rnd = await run_scan_round(
                 round_id=round_id,
                 label=req.label or f"Round {round_num}",
@@ -1691,6 +1706,7 @@ async def start_scan_round(req: ScanStartRequest):
                 active_global_ids=active_ids,
                 brightness=req.brightness,
                 settle_ms=req.settle_ms,
+                diffused_recovery=use_diffused,
                 on_progress=state.emit_scan_progress,
             )
             state.project.rounds.append(rnd)

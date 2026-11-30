@@ -123,6 +123,7 @@ export default function App() {
   const [scanMode, setScanMode] = useState<'ternary_ecc' | 'patch_update' | 'delta_ternary' | 'sequential'>('ternary_ecc')
   const [brightness, setBrightness] = useState(140)
   const [settleMs, setSettleMs] = useState(110)
+  const [diffusedRecovery, setDiffusedRecovery] = useState(false)
 
   const [selectedLed, setSelectedLed] = useState<MappedLED3D | null>(null)
   const [selectedCamera, setSelectedCamera] = useState<SolvedCameraPose | null>(null)
@@ -206,6 +207,7 @@ export default function App() {
     if (typeof s.scan_brightness === 'number') setBrightness(s.scan_brightness)
     if (typeof s.scan_settle_ms === 'number') setSettleMs(s.scan_settle_ms)
     if (typeof s.walk_interval_sec === 'number') setWalkIntervalSec(s.walk_interval_sec)
+    if (typeof s.diffused_recovery === 'boolean') setDiffusedRecovery(s.diffused_recovery)
   }, [])
 
   const patchStudioSettings = useCallback(
@@ -481,12 +483,13 @@ export default function App() {
         mode: scanMode,
         brightness,
         settle_ms: settleMs,
+        diffused_recovery: diffusedRecovery,
       })
       await refreshAll()
     } catch {
       setScanning(false)
     }
-  }, [apiPost, brightness, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs])
+  }, [apiPost, brightness, diffusedRecovery, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs])
 
   const togglePlay = useCallback(async () => {
     if (effState?.running) {
@@ -3065,6 +3068,14 @@ export default function App() {
                     <span>Rolling-Shutter Settle</span>
                     <strong>{settleMs} ms</strong>
                     <input type="range" min={60} max={300} step={10} value={settleMs} onChange={(e) => void patchStudioSettings({ scan_settle_ms: parseInt(e.target.value, 10) })} />
+                  </label>
+                  <label className="check-row" title="Enable 3 extra strided passes ONLY when scanning milky silicone neon tubes or dense COB strips">
+                    <input
+                      type="checkbox"
+                      checked={diffusedRecovery}
+                      onChange={(e) => void patchStudioSettings({ diffused_recovery: e.target.checked })}
+                    />
+                    <span>Diffused / Neon Tube Recovery (slower, 3 extra passes)</span>
                   </label>
                   {sceneLocked && (
                     <div className="warn-box">

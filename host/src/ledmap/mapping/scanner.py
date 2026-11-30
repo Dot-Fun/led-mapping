@@ -340,12 +340,12 @@ def detect_unexplained_diffused_pixels(
     b_dom = b_diff[:, :, 2] - np.maximum(b_diff[:, :, 0], b_diff[:, :, 1])
 
     lit_mask = (
-        (r_diff[:, :, 0] >= 35.0)
-        & (g_diff[:, :, 1] >= 35.0)
-        & (b_diff[:, :, 2] >= 35.0)
-        & (r_dom >= 18.0)
-        & (g_dom >= 18.0)
-        & (b_dom >= 18.0)
+        (r_diff[:, :, 0] >= 115.0)
+        & (g_diff[:, :, 1] >= 115.0)
+        & (b_diff[:, :, 2] >= 115.0)
+        & (r_dom >= 50.0)
+        & (g_dom >= 50.0)
+        & (b_dom >= 50.0)
     )
     total_lit = int(np.count_nonzero(lit_mask))
     if total_lit == 0:
@@ -372,6 +372,7 @@ async def run_scan_round(
     active_global_ids: list[int] | None = None,
     brightness: int = 140,
     settle_ms: int = 110,
+    diffused_recovery: bool = False,
     on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> ScanRound:
     """Execute one full multi-camera optical scan round across all enabled cameras & selected WLEDs."""
@@ -563,26 +564,23 @@ async def run_scan_round(
         decoded = await asyncio.gather(*[asyncio.to_thread(_decode_one, cid) for cid in cam_ids])
         views = [v for v in decoded if v is not None]
 
-        # Automatic diffused / dense-strip recovery:
-        # Check if any camera saw a bright RGB-switching fixture in the preamble whose pixels went
-        # largely undecoded in Pass 1 (typical of milky silicone neon tubes / dense COB strips where
-        # adjacent R/G/B diodes blend into white). When detected, automatically run 3 spatially
-        # strided ternary passes (stride=6, offsets 0/2/4 -> 5 dark neighbors around every lit LED)
-        # reusing the already-captured dark + R/G/B calibration preamble!
+        # Opt-in diffused / dense-strip recovery (disabled by default for discrete LED strings):
+        # Only runs when diffused_recovery=True (e.g. milky silicone neon tubes / COB strips).
         view_by_cid = {v.camera_id: v for v in views}
         recovery_cids: list[str] = []
-        for cid, view in view_by_cid.items():
-            if cid not in dark_frames or any(cid not in cap for cap in cal_captures):
-                continue
-            cal_t = (cal_captures[0][cid][0], cal_captures[1][cid][0], cal_captures[2][cid][0])
-            unexplained, total_lit = await asyncio.to_thread(
-                detect_unexplained_diffused_pixels,
-                dark_frames[cid][0],
-                cal_t,
-                view.detections,
-            )
-            if total_lit >= 250 and unexplained >= 250 and (unexplained / max(total_lit, 1)) >= 0.35:
-                recovery_cids.append(cid)
+        if diffused_recovery:
+            for cid, view in view_by_cid.items():
+                if cid not in dark_frames or any(cid not in cap for cap in cal_captures):
+                    continue
+                cal_t = (cal_captures[0][cid][0], cal_captures[1][cid][0], cal_captures[2][cid][0])
+                unexplained, total_lit = await asyncio.to_thread(
+                    detect_unexplained_diffused_pixels,
+                    dark_frames[cid][0],
+                    cal_t,
+                    view.detections,
+                )
+                if total_lit >= 250 and unexplained >= 250 and (unexplained / max(total_lit, 1)) >= 0.35:
+                    recovery_cids.append(cid)
 
         if recovery_cids:
             desc_by_gid = {d.global_id: d for d in led_table}

@@ -209,6 +209,7 @@ export interface StudioSettings {
   scan_brightness: number
   scan_settle_ms: number
   walk_interval_sec: number
+  diffused_recovery?: boolean
 }
 
 export interface PinTrimBusReport {

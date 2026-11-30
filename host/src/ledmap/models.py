@@ -174,6 +174,7 @@ class StudioSettings(BaseModel):
     scan_brightness: int = 140
     scan_settle_ms: int = 110
     walk_interval_sec: int = 8
+    diffused_recovery: bool = False
     last_online_wled_macs: list[str] = Field(default_factory=list)
 
 
