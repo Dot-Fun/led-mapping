@@ -483,7 +483,7 @@ class AppState:
         all_ctrls = self.project.controllers or self.wled.list_controllers()
         fx_ctrls: list[WLEDController] = []
         for c in all_ctrls:
-            if c.id in bridge_ids:
+            if c.id in bridge_ids or not c.selected:
                 continue
             live = live_by_id.get(c.id)
             if live is not None:
@@ -497,10 +497,9 @@ class AppState:
                     c.max_pin_leds = live.max_pin_leds
                 if live.bus_lengths:
                     c.bus_lengths = list(live.bus_lengths)
-            elif not c.selected and live_by_id:
-                c = c.model_copy(update={"online": False})
             fx_ctrls.append(c)
-        fx_table = [d for d in self.project.led_table if d.controller_id not in bridge_ids]
+        active_ids = {c.id for c in fx_ctrls}
+        fx_table = [d for d in self.project.led_table if d.controller_id in active_ids]
         scene_effects_dir = self.store.project_path(self.project.name).parent / "effects"
         self.engine.set_scene(
             fx_ctrls,

@@ -42,10 +42,11 @@ async def test_announcer_bleep_then_terran_clip_and_fallback(tmp_path: Path) -> 
 
     transport = httpx.MockTransport(handler)
     announcer = WLEDAnnouncer(
-        tts_url="http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?format=wav",
+        tts_url="http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?speed=1.6&format=wav",
         bleep_path=str(bleep),
         player_sock=str(tmp_path / "missing.sock"),
         playback_rate=1.5,
+        volume=0.33,
         muted=False,
     )
 
@@ -54,15 +55,21 @@ async def test_announcer_bleep_then_terran_clip_and_fallback(tmp_path: Path) -> 
         played.append((Path(path).suffix, volume, rate))
         return True
 
+    async def fake_render(src: str, dst: str, *, rate: float, volume: float) -> bool:
+        assert rate == 1.5 and volume == 0.33
+        Path(dst).write_bytes(b"RIFF" + b"0" * 64)
+        return True
+
     announcer._play_clip = fake_play_clip  # type: ignore[method-assign]
+    announcer._render_tempo_wav = fake_render  # type: ignore[method-assign]
 
     async with httpx.AsyncClient(transport=transport) as client:
         ok = await announcer.speak_once("Ammo 11 online.", client=client)
 
     assert ok is True
-    assert played == [(".mp3", 1.0, 1.0), (".wav", 1.0, 1.5)]
+    assert played == [(".mp3", 0.33, 1.0), (".wav", 1.0, 1.0)]
 
-    # Fallback to system speech when local TTS server is unreachable
+    # By default when local TTS is configured, transient failures do NOT degrade into wrong-voice macOS `say`
     fallback_texts: list[str] = []
 
     def fail_handler(request: httpx.Request) -> httpx.Response:
@@ -73,6 +80,14 @@ async def test_announcer_bleep_then_terran_clip_and_fallback(tmp_path: Path) -> 
         return True
 
     announcer._speak_system_fallback = fake_fallback  # type: ignore[method-assign]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+        ok_default_fb = await announcer.speak_once("Perl 4 online.", client=client)
+
+    assert ok_default_fb is False
+    assert fallback_texts == []
+
+    # Explicit opt-in system speech fallback still works when requested
+    announcer.allow_system_fallback = True
     async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
         ok_fb = await announcer.speak_once("Perl 4 online.", client=client)
 

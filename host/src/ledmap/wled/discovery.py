@@ -82,7 +82,7 @@ class WLEDRegistry:
         *,
         gossip_interval_sec: float = 5.0,
         heartbeat_interval_sec: float = 10.0,
-        offline_miss_threshold: int = 6,
+        offline_miss_threshold: int = 9,
         startup_warmup_sec: float = 3.5,
         enable_mdns: bool = True,
     ) -> None:
@@ -267,7 +267,7 @@ class WLEDRegistry:
     async def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._http_client is not None and not self._http_client.is_closed:
             return self._http_client, False
-        return httpx.AsyncClient(timeout=2.5), True
+        return httpx.AsyncClient(timeout=5.0), True
 
     async def probe_ip(
         self,
@@ -279,38 +279,18 @@ class WLEDRegistry:
     ) -> WLEDController | None:
         client, owns_client = await self._get_client()
         try:
-            r = await client.get(f"http://{ip}/json/info", timeout=2.5)
+            r = await client.get(f"http://{ip}/json/info", timeout=5.0)
             if r.status_code != 200:
                 return None
             data = r.json()
             if not isinstance(data, dict) or "leds" not in data:
                 return None
-            max_pin_leds = 0
-            bus_lengths: list[int] = []
-            try:
-                rcfg = await client.get(f"http://{ip}/json/cfg", timeout=2.0)
-                if rcfg.status_code == 200:
-                    buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
-                    for b in buses:
-                        try:
-                            blen = int(b.get("len", 0))
-                            if blen > 0:
-                                bus_lengths.append(blen)
-                                max_pin_leds = max(max_pin_leds, blen)
-                        except (TypeError, ValueError):
-                            pass
-            except Exception:
-                pass
 
             mac = str(data.get("mac", ""))
             existing_id = self._find_existing_id(mac, ip, hint_id)
             cid = existing_id or hint_id or (f"wled-{_norm_mac(mac)[-6:]}" if len(_norm_mac(mac)) >= 6 else f"wled-{ip}")
             prev = self.controllers.get(cid)
             led_count = int(data.get("leds", {}).get("count", 0))
-            if max_pin_leds <= 0 and prev is not None and prev.max_pin_leds > 0:
-                max_pin_leds = prev.max_pin_leds
-            if not bus_lengths and prev is not None and prev.bus_lengths:
-                bus_lengths = list(prev.bus_lengths)
 
             key = _controller_key(mac, ip)
             was_online = key in self._online_keys
@@ -326,6 +306,36 @@ class WLEDRegistry:
                 self._last_uptime[key] = uptime
             self._missed_checks[key] = 0
             self._online_keys.add(key)
+
+            # Avoid hammering /json/cfg on every 10s heartbeat for busy cross-VLAN ESP32s;
+            # fetch /json/cfg only on first sight, missing bus_lengths, length change, or reboot.
+            need_cfg = (
+                prev is None
+                or not prev.bus_lengths
+                or prev.led_count != led_count
+                or rebooted
+            )
+            max_pin_leds = 0
+            bus_lengths: list[int] = []
+            if need_cfg:
+                try:
+                    rcfg = await client.get(f"http://{ip}/json/cfg", timeout=3.0)
+                    if rcfg.status_code == 200:
+                        buses = ((rcfg.json().get("hw") or {}).get("led") or {}).get("ins") or []
+                        for b in buses:
+                            try:
+                                blen = int(b.get("len", 0))
+                                if blen > 0:
+                                    bus_lengths.append(blen)
+                                    max_pin_leds = max(max_pin_leds, blen)
+                            except (TypeError, ValueError):
+                                pass
+                except Exception:
+                    pass
+            if max_pin_leds <= 0 and prev is not None and prev.max_pin_leds > 0:
+                max_pin_leds = prev.max_pin_leds
+            if not bus_lengths and prev is not None and prev.bus_lengths:
+                bus_lengths = list(prev.bus_lengths)
 
             is_new_event = bool(allow_announce and self._armed and not was_online)
 

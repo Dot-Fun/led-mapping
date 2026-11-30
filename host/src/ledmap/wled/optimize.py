@@ -62,6 +62,8 @@ def evaluate_wled_issues(info: dict[str, Any], cfg: dict[str, Any]) -> tuple[boo
         issues.append("Live UDP/DDP receive disabled")
     if not no_gc:
         issues.append("Live gamma correction on (adds per-frame CPU overhead)")
+    if hw_led.get("ld") is False:
+        issues.append("LED output driver disabled (hw.led.ld=false)")
 
     meta = {
         "live": bool(info.get("live", False)),
@@ -142,6 +144,7 @@ async def optimize_wled_controller(
     hw_led = dict(hw_cfg.get("led") or {})
     target_fps = 0 if _supports_zero_fps_unlock(ctrl.version) else 120
     hw_led["fps"] = target_fps  # 0 unlocks on WLED 0.15.1+; 120 is the max on 0.14.x / 0.15.0
+    hw_led["ld"] = True
     hw_cfg["led"] = hw_led
 
     if_cfg = dict(cfg.get("if") or {})

@@ -18,8 +18,51 @@ import httpx
 
 logger = logging.getLogger("ledmap.wled.announcer")
 
-DEFAULT_TTS_URL = "http://127.0.0.1:5002/v1/text-to-speech/terran-advisor?format=wav"
+DEFAULT_TTS_URL = "http://127.0.0.1:5002/v1/text-to-speech/terran-advisor/stream?speed=1.6&format=wav"
 DEFAULT_TTS_RATE = 1.5
+DEFAULT_TTS_VOLUME = 0.33
+
+
+def _read_claude_env_value(key: str) -> str | None:
+    """Optionally read a non-secret playback setting (TTS_VOLUME, TERRAN_ADVISOR_TTS_PLAYBACK_RATE) from ~/.claude/.env."""
+    env_path = Path.home() / ".claude" / ".env"
+    try:
+        if not env_path.is_file():
+            return None
+        prefix = f"{key}="
+        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or not line.startswith(prefix):
+                continue
+            val = line[len(prefix) :]
+            val = re.sub(r"\s+#.*$", "", val).strip()
+            if val:
+                return val
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_ffmpeg() -> str | None:
+    home = Path.home()
+    for candidate in (
+        shutil.which("ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        str(home / ".homebrew" / "bin" / "ffmpeg"),
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _default_allow_system_fallback(tts_url: str) -> bool:
+    raw = os.environ.get("LEDMAP_TTS_SYSTEM_FALLBACK", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return not bool((tts_url or "").strip())
 
 
 def format_name_for_speech(name: str, hostname: str = "") -> str:
@@ -64,6 +107,8 @@ class WLEDAnnouncer:
         bleep_path: str | None = None,
         player_sock: str | None = None,
         playback_rate: float | None = None,
+        volume: float | None = None,
+        allow_system_fallback: bool | None = None,
         muted: bool | None = None,
     ) -> None:
         home = Path.home()
@@ -87,10 +132,24 @@ class WLEDAnnouncer:
         if playback_rate is not None:
             self.playback_rate = float(playback_rate)
         else:
+            raw_rate = os.environ.get("LEDMAP_TTS_RATE") or _read_claude_env_value("TERRAN_ADVISOR_TTS_PLAYBACK_RATE")
             try:
-                self.playback_rate = float(os.environ.get("LEDMAP_TTS_RATE", str(DEFAULT_TTS_RATE)))
+                self.playback_rate = float(raw_rate) if raw_rate is not None else DEFAULT_TTS_RATE
             except ValueError:
                 self.playback_rate = DEFAULT_TTS_RATE
+        if volume is not None:
+            self.volume = float(volume)
+        else:
+            raw_vol = os.environ.get("LEDMAP_TTS_VOLUME") or _read_claude_env_value("TTS_VOLUME")
+            try:
+                self.volume = float(raw_vol) if raw_vol is not None else DEFAULT_TTS_VOLUME
+            except ValueError:
+                self.volume = DEFAULT_TTS_VOLUME
+        self.allow_system_fallback = (
+            _default_allow_system_fallback(self.tts_url)
+            if allow_system_fallback is None
+            else bool(allow_system_fallback)
+        )
         self.muted = _default_muted() if muted is None else bool(muted)
 
         self._queue: asyncio.Queue[str] | None = None
@@ -205,15 +264,48 @@ class WLEDAnnouncer:
                 return proc.returncode == 0
         return False
 
+    async def _render_tempo_wav(self, src_wav: str, dst_wav: str, *, rate: float, volume: float) -> bool:
+        """Apply pitch-preserving ffmpeg atempo + volume filter (matching the Stop hook pipeline)."""
+        ffmpeg = _resolve_ffmpeg()
+        if not ffmpeg:
+            return False
+        clamped_rate = max(0.5, min(2.0, float(rate)))
+        clamped_vol = max(0.05, min(4.0, float(volume)))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "wav",
+                "-i",
+                src_wav,
+                "-af",
+                f"atempo={clamped_rate},volume={clamped_vol}",
+                "-f",
+                "wav",
+                dst_wav,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=10.0)
+            return proc.returncode == 0 and os.path.isfile(dst_wav) and os.path.getsize(dst_wav) > 44
+        except Exception as exc:
+            logger.debug("ffmpeg atempo render failed (%r); using direct player rate", exc)
+            return False
+
     async def speak_once(self, text: str, client: httpx.AsyncClient | None = None) -> bool:
         if self.muted or not text.strip():
             return False
 
         wav_path: str | None = None
+        rendered_path: str | None = None
         try:
             if self.tts_url:
                 if client is None:
-                    async with httpx.AsyncClient(timeout=20.0) as tmp_client:
+                    async with httpx.AsyncClient(timeout=60.0) as tmp_client:
                         resp = await tmp_client.post(self.tts_url, json={"text": text})
                 else:
                     resp = await client.post(self.tts_url, json={"text": text})
@@ -222,25 +314,42 @@ class WLEDAnnouncer:
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
                         f.write(resp.content)
                         wav_path = f.name
+                    play_wav = wav_path
+                    play_vol = self.volume
+                    play_rate = self.playback_rate
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as rf:
+                        rendered_path = rf.name
+                    if await self._render_tempo_wav(
+                        wav_path,
+                        rendered_path,
+                        rate=self.playback_rate,
+                        volume=self.volume,
+                    ):
+                        play_wav = rendered_path
+                        play_vol = 1.0
+                        play_rate = 1.0
                     if self.bleep_path and os.path.isfile(self.bleep_path):
-                        await self._play_clip(self.bleep_path, volume=1.0, rate=1.0)
-                    played = await self._play_clip(wav_path, volume=1.0, rate=self.playback_rate)
+                        await self._play_clip(self.bleep_path, volume=self.volume, rate=1.0)
+                    played = await self._play_clip(play_wav, volume=play_vol, rate=play_rate)
                     if played:
                         return True
         except Exception as exc:
-            logger.debug("Local TTS unavailable (%r); falling back to system speech", exc)
+            logger.debug("Local TTS unavailable (%r)", exc)
         finally:
-            if wav_path:
-                try:
-                    os.unlink(wav_path)
-                except OSError:
-                    pass
+            for p in (wav_path, rendered_path):
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
 
-        return await self._speak_system_fallback(text)
+        if self.allow_system_fallback:
+            return await self._speak_system_fallback(text)
+        return False
 
     async def _worker(self) -> None:
         assert self._queue is not None
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             while self._running:
                 text = await self._queue.get()
                 try:
