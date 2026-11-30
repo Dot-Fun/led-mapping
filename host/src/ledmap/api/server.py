@@ -1957,9 +1957,22 @@ async def delete_round(round_id: str):
     if not any(r.round_id == round_id for r in state.project.rounds):
         raise HTTPException(status_code=404, detail="Round not found")
     async with state.scan_lock:
+        removed_round = next((r for r in state.project.rounds if r.round_id == round_id), None)
         state.project.rounds = [r for r in state.project.rounds if r.round_id != round_id]
         if len(state.project.rounds) == before:
             raise HTTPException(status_code=404, detail="Round not found")
+        # Never run a destructive full global re-solve when deleting a patch_update / delta_ternary
+        # round on an already-calibrated map — keep the existing map_3d intact so zones never split!
+        is_patch_round = removed_round is not None and removed_round.mode in ("patch_update", "delta_ternary")
+        if is_patch_round and state.project.map_3d is not None:
+            state.store.save(state.project)
+            state.bump_project_rev()
+            state.sync_engine_scene()
+            m = state.project.map_3d
+            state.finish_work("ok", f"Deleted patch round {round_id} (kept calibrated 3D map intact)")
+            await state.notify_state_changed("rounds")
+            return {"map_3d": m.model_dump()}
+
         state.begin_work("delete_round", f"Deleting {round_id} & re-solving 3D map...", stage="solving", pct=50)
         try:
             state.project.map_3d = await asyncio.to_thread(

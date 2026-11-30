@@ -6,7 +6,6 @@ import type {
   CameraNode,
   EffectMeta,
   EffectState,
-  GroupShape,
   LEDGroup,
   MappedLED3D,
   PinTrimPreview,
@@ -17,7 +16,6 @@ import type {
   WLEDController,
   WLEDDiagnostics,
 } from './types'
-import { captureLedIdsInShape, fitBoxForLeds, fitSphereForLeds } from './utils/groupGeometry'
 import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanStarted } from './utils/sound'
 
 type DrawerMode = 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed'
@@ -87,7 +85,6 @@ export default function App() {
   const [groups, setGroups] = useState<LEDGroup[]>([])
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null)
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
-  const [showGroups3d, setShowGroups3d] = useState(true)
   const [newGroupName, setNewGroupName] = useState('')
   const [captureMode, setCaptureMode] = useState<CaptureToolMode>('orbit')
   const [brushRadiusPx, setBrushRadiusPx] = useState(48)
@@ -1095,14 +1092,6 @@ export default function App() {
     }
   }, [editingGroupId, flushGroupPatch, groupPreviewMode, effState, queueEffectUpdate])
 
-  const handleSelectGroupFrom3d = useCallback((gid: string) => {
-    setSelectedGroupId(gid)
-    setDrawer('effects')
-    window.setTimeout(() => {
-      document.getElementById(`group-item-${gid}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    }, 60)
-  }, [])
-
   const handleCreateGroup = useCallback(async () => {
     const name = newGroupName.trim()
     if (!name) return
@@ -1117,7 +1106,7 @@ export default function App() {
       }
       const playRes = await apiPost('/api/groups/play', {})
       setEffState(playRes.state)
-      notify('celebrate', `Created "${name}" — click polygon corners in 3D to capture LEDs, or pick 3D Prism / Box / Brush!`)
+      notify('celebrate', `Created "${name}" — draw a polygon, brush LEDs in 3D, or tap a Box/Pin chip to add lights!`)
     } catch (e) {
       notify('error', `Could not create group: ${String(e)}`)
     }
@@ -1157,53 +1146,6 @@ export default function App() {
     [map3d, patchGroupLive]
   )
 
-  const applyShapeAndCapture = useCallback(
-    (gid: string, shape: GroupShape, immediate = false) => {
-      const nextIds = map3d ? captureLedIdsInShape(map3d.leds, shape) : []
-      patchGroupLive(gid, { shape, led_ids: nextIds, clear_shape: false }, immediate)
-      return nextIds
-    },
-    [map3d, patchGroupLive]
-  )
-
-  const handleFinishPrism = useCallback(
-    (polygonXZ: [number, number][], yMin: number, yMax: number) => {
-      if (!editingGroup || polygonXZ.length < 3) return
-      let cx = 0
-      let cz = 0
-      for (const [x, z] of polygonXZ) {
-        cx += x
-        cz += z
-      }
-      cx /= polygonXZ.length
-      cz /= polygonXZ.length
-      const prismShape: GroupShape = {
-        kind: 'prism',
-        center: [Math.round(cx * 1000) / 1000, Math.round(0.5 * (yMin + yMax) * 1000) / 1000, Math.round(cz * 1000) / 1000],
-        size: [0.5, Math.max(0.1, yMax - yMin), 0.5],
-        yaw_deg: 0,
-        radius: 0.35,
-        polygon_xz: polygonXZ,
-        y_min: Math.round(yMin * 1000) / 1000,
-        y_max: Math.round(yMax * 1000) / 1000,
-      }
-      const nextIds = applyShapeAndCapture(editingGroup.id, prismShape, true)
-      if (nextIds.length >= 2) {
-        autoFitGroupPlanes(editingGroup, undefined, nextIds)
-      }
-      setCaptureMode('orbit')
-      notify('celebrate', `3D Prism captured ${nextIds.length} LEDs for "${editingGroup.name}"!`)
-    },
-    [editingGroup, applyShapeAndCapture, autoFitGroupPlanes, notify]
-  )
-
-  const handleMoveGroupShape = useCallback(
-    (gid: string, nextShape: GroupShape) => {
-      applyShapeAndCapture(gid, nextShape, false)
-    },
-    [applyShapeAndCapture]
-  )
-
   const handlePaintLeds = useCallback(
     (mode: 'add' | 'erase', hitIds: number[]) => {
       if (!editingGroupId || hitIds.length === 0) return
@@ -1241,30 +1183,6 @@ export default function App() {
     },
     [editingGroupId, flushGroupPatch]
   )
-
-  const sceneYBounds = useMemo(() => {
-    if (!map3d) return { minY: -0.6, maxY: 0.6, minX: -1.5, maxX: 1.5, minZ: -1.5, maxZ: 1.5 }
-    let minX = Infinity, minY = Infinity, minZ = Infinity
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
-    for (const l of map3d.leds) {
-      if (l.source === 'unmapped') continue
-      if (l.x < minX) minX = l.x
-      if (l.y < minY) minY = l.y
-      if (l.z < minZ) minZ = l.z
-      if (l.x > maxX) maxX = l.x
-      if (l.y > maxY) maxY = l.y
-      if (l.z > maxZ) maxZ = l.z
-    }
-    if (!Number.isFinite(minY)) return { minY: -0.6, maxY: 0.6, minX: -1.5, maxX: 1.5, minZ: -1.5, maxZ: 1.5 }
-    return {
-      minX: Math.floor((minX - 0.3) * 100) / 100,
-      maxX: Math.ceil((maxX + 0.3) * 100) / 100,
-      minY: Math.floor((minY - 0.15) * 100) / 100,
-      maxY: Math.ceil((maxY + 0.15) * 100) / 100,
-      minZ: Math.floor((minZ - 0.3) * 100) / 100,
-      maxZ: Math.ceil((maxZ + 0.3) * 100) / 100,
-    }
-  }, [map3d])
 
   const editingGroupBounds = useMemo(() => {
     if (!editingGroup || !map3d || editingGroup.led_ids.length === 0) return null
@@ -1315,16 +1233,14 @@ export default function App() {
   }, [editingGroup, map3d, editingGroupNormal])
 
   const captureTool = useMemo<CaptureToolState | null>(() => {
-    if (!editingGroup || captureMode === 'orbit') return null
+    if (!editingGroup) return null
     return {
       mode: captureMode,
       radiusPx: brushRadiusPx,
       groupLedIds: new Set(editingGroup.led_ids),
       color: editingGroup.color,
-      prismYMin: editingGroup.shape?.kind === 'prism' ? editingGroup.shape.y_min : sceneYBounds.minY,
-      prismYMax: editingGroup.shape?.kind === 'prism' ? editingGroup.shape.y_max : sceneYBounds.maxY,
     }
-  }, [editingGroup, captureMode, brushRadiusPx, sceneYBounds])
+  }, [editingGroup, captureMode, brushRadiusPx])
 
   const isPlaneMode = effState?.effect_id === 'plane_corridor'
   const planeNormal = useMemo<[number, number, number]>(() => {
@@ -1540,15 +1456,8 @@ export default function App() {
           offlineControllerIds={offlineControllerIds}
           planeEditor={planeEditor}
           onChangePlanes={handleViewportPlanesChange}
-          groups={groups}
-          showGroups3d={showGroups3d}
-          selectedGroupId={selectedGroupId}
-          editingGroupId={editingGroupId}
-          onSelectGroup={handleSelectGroupFrom3d}
           captureTool={captureTool}
           onPaintLeds={handlePaintLeds}
-          onFinishPrism={handleFinishPrism}
-          onMoveGroupShape={handleMoveGroupShape}
         />
       </div>
 
@@ -1796,27 +1705,18 @@ export default function App() {
                     <div className="section-label" style={{ marginBottom: 0 }}>
                       LED Groups ({groups.filter((g) => g.enabled).length}/{groups.length} on)
                     </div>
-                    <div className="inline-btns" style={{ gap: 4 }}>
-                      <button
-                        className={`mini-btn ${showGroups3d ? 'primary' : ''}`}
-                        onClick={() => setShowGroups3d((v) => !v)}
-                        title="Show or hide group 3D outlines & clickable labels in the viewport"
-                      >
-                        {showGroups3d ? '3D Shapes ✓' : '3D Shapes'}
-                      </button>
-                      <button
-                        className={`mini-btn ${effState?.effect_id === 'group_show' && effState?.running ? 'primary' : ''}`}
-                        disabled={groups.length === 0}
-                        onClick={async () => {
-                          const res = await apiPost('/api/groups/play', {})
-                          setEffState(res.state)
-                          setGroupPreviewMode('')
-                          void patchStudioSettings({ color_mode: 'live' })
-                        }}
-                      >
-                        {effState?.effect_id === 'group_show' && effState?.running ? 'Playing Groups' : 'Play All'}
-                      </button>
-                    </div>
+                    <button
+                      className={`mini-btn ${effState?.effect_id === 'group_show' && effState?.running ? 'primary' : ''}`}
+                      disabled={groups.length === 0}
+                      onClick={async () => {
+                        const res = await apiPost('/api/groups/play', {})
+                        setEffState(res.state)
+                        setGroupPreviewMode('')
+                        void patchStudioSettings({ color_mode: 'live' })
+                      }}
+                    >
+                      {effState?.effect_id === 'group_show' && effState?.running ? 'Playing Groups' : 'Play All'}
+                    </button>
                   </div>
                   <div className="plane-preset-save-row" style={{ marginTop: 6 }}>
                     <input
@@ -1835,7 +1735,7 @@ export default function App() {
 
                   {groups.length === 0 ? (
                     <div className="tiny muted">
-                      Create groups for your Tree, Sidewalk, Bushes, or Inside lights—capture LEDs with a 3D Polygon, 3D Prism/Box/Sphere, Brush, or Pin chips, then assign any animation or custom scene to each group.
+                      Create groups for your Tree, Sidewalk, Bushes, or Inside lights—assign LEDs with Polygon Lasso, Paint Brush, or Box/Pin chips, then pick any animation or custom scene per group.
                     </div>
                   ) : (
                     <div className="group-list">
@@ -1870,10 +1770,7 @@ export default function App() {
                                 <span className="group-dot" style={{ background: grp.color }} />
                               </label>
                               <div className="group-meta">
-                                <strong>
-                                  {grp.name}
-                                  {grp.shape && <span className="group-shape-tag">{grp.shape.kind}</span>}
-                                </strong>
+                                <strong>{grp.name}</strong>
                                 <small>
                                   {grp.led_ids.length} LEDs · {grp.animation.replace(/_/g, ' ')}
                                 </small>
@@ -1918,20 +1815,20 @@ export default function App() {
                             {isEditing && (
                               <div className="group-editor">
                                 <div className="tiny muted" style={{ marginBottom: 4 }}>
-                                  1. Capture LEDs in 3D ({grp.led_ids.length} selected)
+                                  1. Select LEDs for {grp.name} ({grp.led_ids.length} selected)
                                 </div>
                                 <div className="inline-btns">
                                   <button
                                     className={`mini-btn ${captureMode === 'orbit' ? 'primary' : ''}`}
                                     onClick={() => setCaptureMode('orbit')}
-                                    title="Orbit camera, drag 3D shape orb, & drag Ceiling/Floor planes"
+                                    title="Orbit camera & drag this group's Ceiling/Floor planes"
                                   >
                                     Orbit &amp; Planes
                                   </button>
                                   <button
                                     className={`mini-btn ${captureMode === 'poly_add' ? 'primary' : ''}`}
                                     onClick={() => setCaptureMode('poly_add')}
-                                    title="Click corners around an area in 3D to capture LEDs inside polygon"
+                                    title="Click corners around an area in 3D to add LEDs inside polygon"
                                   >
                                     ⬟ + Polygon
                                   </button>
@@ -1958,57 +1855,6 @@ export default function App() {
                                   </button>
                                 </div>
 
-                                <div className="inline-btns" style={{ marginTop: 4 }}>
-                                  <button
-                                    className={`mini-btn ${captureMode === 'draw_prism' ? 'primary' : ''}`}
-                                    onClick={() => setCaptureMode('draw_prism')}
-                                    title="Click 3+ floor corners in 3D to extrude a persistent 3D Polygon Prism volume"
-                                  >
-                                    ⬡ Draw 3D Prism
-                                  </button>
-                                  <button
-                                    className={`mini-btn ${grp.shape?.kind === 'box' ? 'primary' : ''}`}
-                                    onClick={() => {
-                                      if (!map3d) return
-                                      const mapped = map3d.leds.filter((l) => l.source !== 'unmapped')
-                                      const idSet = new Set(grp.led_ids)
-                                      const target = mapped.filter((l) => idSet.has(l.global_id))
-                                      const box = fitBoxForLeds(target, mapped)
-                                      applyShapeAndCapture(grp.id, box, true)
-                                      setCaptureMode('orbit')
-                                      setShowGroups3d(true)
-                                    }}
-                                    title="Place an editable 3D Box volume (drag center orb or tune sliders to capture LEDs)"
-                                  >
-                                    ▢ 3D Box
-                                  </button>
-                                  <button
-                                    className={`mini-btn ${grp.shape?.kind === 'sphere' ? 'primary' : ''}`}
-                                    onClick={() => {
-                                      if (!map3d) return
-                                      const mapped = map3d.leds.filter((l) => l.source !== 'unmapped')
-                                      const idSet = new Set(grp.led_ids)
-                                      const target = mapped.filter((l) => idSet.has(l.global_id))
-                                      const sph = fitSphereForLeds(target, mapped)
-                                      applyShapeAndCapture(grp.id, sph, true)
-                                      setCaptureMode('orbit')
-                                      setShowGroups3d(true)
-                                    }}
-                                    title="Place an editable 3D Sphere volume to capture LEDs inside"
-                                  >
-                                    ◯ 3D Sphere
-                                  </button>
-                                  {grp.shape && (
-                                    <button
-                                      className="mini-btn"
-                                      onClick={() => patchGroupLive(grp.id, { shape: null, clear_shape: true }, true)}
-                                      title="Detach 3D volume shape while keeping currently captured LEDs"
-                                    >
-                                      Clear Shape
-                                    </button>
-                                  )}
-                                </div>
-
                                 {(captureMode === 'paint_add' || captureMode === 'paint_erase') && (
                                   <label className="slider-row" style={{ marginTop: 5 }}>
                                     <span>Brush Size</span>
@@ -2022,110 +1868,6 @@ export default function App() {
                                       onChange={(ev) => setBrushRadiusPx(parseInt(ev.target.value, 10))}
                                     />
                                   </label>
-                                )}
-
-                                {grp.shape && (
-                                  <div className="group-shape-panel">
-                                    <div className="tiny muted" style={{ marginBottom: 4 }}>
-                                      3D {grp.shape.kind.toUpperCase()} Volume (drag orb in 3D or tune sliders — auto-captures LEDs)
-                                    </div>
-                                    {grp.shape.kind === 'prism' && (
-                                      <>
-                                        <label className="slider-row">
-                                          <span>Bottom Y</span>
-                                          <strong>{grp.shape.y_min.toFixed(2)}</strong>
-                                          <input
-                                            type="range"
-                                            min={sceneYBounds.minY - 0.3}
-                                            max={Math.max(sceneYBounds.minY, grp.shape.y_max - 0.05)}
-                                            step={0.02}
-                                            value={grp.shape.y_min}
-                                            onChange={(ev) =>
-                                              applyShapeAndCapture(grp.id, {
-                                                ...grp.shape!,
-                                                y_min: parseFloat(ev.target.value),
-                                              })
-                                            }
-                                          />
-                                        </label>
-                                        <label className="slider-row">
-                                          <span>Top Y</span>
-                                          <strong>{grp.shape.y_max.toFixed(2)}</strong>
-                                          <input
-                                            type="range"
-                                            min={Math.min(sceneYBounds.maxY, grp.shape.y_min + 0.05)}
-                                            max={sceneYBounds.maxY + 0.3}
-                                            step={0.02}
-                                            value={grp.shape.y_max}
-                                            onChange={(ev) =>
-                                              applyShapeAndCapture(grp.id, {
-                                                ...grp.shape!,
-                                                y_max: parseFloat(ev.target.value),
-                                              })
-                                            }
-                                          />
-                                        </label>
-                                      </>
-                                    )}
-                                    {grp.shape.kind === 'box' && (
-                                      <>
-                                        {(['Width X', 'Height Y', 'Depth Z'] as const).map((lbl, axisIdx) => (
-                                          <label key={lbl} className="slider-row">
-                                            <span>{lbl}</span>
-                                            <strong>{grp.shape!.size[axisIdx].toFixed(2)}</strong>
-                                            <input
-                                              type="range"
-                                              min={0.08}
-                                              max={3.0}
-                                              step={0.02}
-                                              value={grp.shape!.size[axisIdx]}
-                                              onChange={(ev) => {
-                                                const nextSize: [number, number, number] = [...grp.shape!.size]
-                                                nextSize[axisIdx] = parseFloat(ev.target.value)
-                                                applyShapeAndCapture(grp.id, { ...grp.shape!, size: nextSize })
-                                              }}
-                                            />
-                                          </label>
-                                        ))}
-                                        <label className="slider-row">
-                                          <span>Rotate Yaw</span>
-                                          <strong>{Math.round(grp.shape.yaw_deg)}°</strong>
-                                          <input
-                                            type="range"
-                                            min={-180}
-                                            max={180}
-                                            step={2}
-                                            value={grp.shape.yaw_deg}
-                                            onChange={(ev) =>
-                                              applyShapeAndCapture(grp.id, {
-                                                ...grp.shape!,
-                                                yaw_deg: parseFloat(ev.target.value),
-                                              })
-                                            }
-                                          />
-                                        </label>
-                                      </>
-                                    )}
-                                    {grp.shape.kind === 'sphere' && (
-                                      <label className="slider-row">
-                                        <span>Radius</span>
-                                        <strong>{grp.shape.radius.toFixed(2)}</strong>
-                                        <input
-                                          type="range"
-                                          min={0.08}
-                                          max={2.2}
-                                          step={0.02}
-                                          value={grp.shape.radius}
-                                          onChange={(ev) =>
-                                            applyShapeAndCapture(grp.id, {
-                                              ...grp.shape!,
-                                              radius: parseFloat(ev.target.value),
-                                            })
-                                          }
-                                        />
-                                      </label>
-                                    )}
-                                  </div>
                                 )}
 
                                 <div className="inline-btns" style={{ marginTop: 5 }}>

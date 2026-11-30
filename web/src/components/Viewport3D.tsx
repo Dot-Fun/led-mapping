@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { GroupShape, LEDGroup, Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
-import { convexHullXZ, pointInPolygon2D, shapeCenter, translateShape } from '../utils/groupGeometry'
+import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
+import { pointInPolygon2D } from '../utils/groupGeometry'
 
 export interface PlaneEditorState {
   visible: boolean
@@ -13,21 +13,13 @@ export interface PlaneEditorState {
   focusSpan?: number
 }
 
-export type CaptureToolMode =
-  | 'orbit'
-  | 'paint_add'
-  | 'paint_erase'
-  | 'poly_add'
-  | 'poly_erase'
-  | 'draw_prism'
+export type CaptureToolMode = 'orbit' | 'paint_add' | 'paint_erase' | 'poly_add' | 'poly_erase'
 
 export interface CaptureToolState {
   mode: CaptureToolMode
   radiusPx: number
   groupLedIds: Set<number>
   color: string
-  prismYMin: number
-  prismYMax: number
 }
 
 interface Props {
@@ -43,15 +35,8 @@ interface Props {
   offlineControllerIds: Set<string>
   planeEditor?: PlaneEditorState | null
   onChangePlanes?: (patch: { d_start?: number; d_end?: number }) => void
-  groups?: LEDGroup[]
-  showGroups3d?: boolean
-  selectedGroupId?: string | null
-  editingGroupId?: string | null
-  onSelectGroup?: (groupId: string) => void
   captureTool?: CaptureToolState | null
   onPaintLeds?: (mode: 'add' | 'erase', ids: number[]) => void
-  onFinishPrism?: (polygonXZ: [number, number][], yMin: number, yMax: number) => void
-  onMoveGroupShape?: (groupId: string, nextShape: GroupShape) => void
 }
 
 // Warm-forward high-contrast palette anchored on dotfun vermilion & gold
@@ -87,32 +72,6 @@ function createLedSpriteTexture(): THREE.CanvasTexture {
   return tex
 }
 
-function buildExtrudedPrismGeometry(polyXZ: [number, number][], yMin: number, yMax: number): THREE.ExtrudeGeometry {
-  const sh = new THREE.Shape()
-  sh.moveTo(polyXZ[0][0], -polyXZ[0][1])
-  for (let i = 1; i < polyXZ.length; i++) {
-    sh.lineTo(polyXZ[i][0], -polyXZ[i][1])
-  }
-  sh.closePath()
-  const height = Math.max(0.04, yMax - yMin)
-  const geom = new THREE.ExtrudeGeometry(sh, { depth: height, bevelEnabled: false })
-  // rotateX(-PI/2) maps (x, -z, h) -> (x, +h, +z), matching world coordinates 1:1
-  geom.rotateX(-Math.PI / 2)
-  geom.translate(0, yMin, 0)
-  return geom
-}
-
-function disposeObject3D(obj: THREE.Object3D) {
-  obj.traverse((child) => {
-    const mesh = child as THREE.Mesh
-    if (mesh.geometry) mesh.geometry.dispose()
-    if (mesh.material) {
-      if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose())
-      else mesh.material.dispose()
-    }
-  })
-}
-
 export const Viewport3D: React.FC<Props> = React.memo(({
   map3d,
   liveRgbRef,
@@ -126,26 +85,15 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   offlineControllerIds,
   planeEditor,
   onChangePlanes,
-  groups = [],
-  showGroups3d = true,
-  selectedGroupId = null,
-  editingGroupId = null,
-  onSelectGroup,
   captureTool,
   onPaintLeds,
-  onFinishPrism,
-  onMoveGroupShape,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const brushRingRef = useRef<HTMLDivElement | null>(null)
   const polySvgRef = useRef<SVGSVGElement | null>(null)
-  const labelRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
-  const groupAnchorsRef = useRef<Map<string, THREE.Vector3>>(new Map())
-
   const pointsRef = useRef<THREE.Points | null>(null)
   const camGroupRef = useRef<THREE.Group | null>(null)
   const planeGroupRef = useRef<THREE.Group | null>(null)
-  const groupVolsRef = useRef<THREE.Group | null>(null)
   const selectHaloRef = useRef<THREE.Mesh | null>(null)
   const visibleLedsRef = useRef<MappedLED3D[]>([])
   const sceneBoundsRef = useRef<{ center: THREE.Vector3; span: number }>({
@@ -163,27 +111,13 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   planeEditorRef.current = planeEditor
   const onChangePlanesRef = useRef(onChangePlanes)
   onChangePlanesRef.current = onChangePlanes
-  const groupsRef = useRef<LEDGroup[]>(groups)
-  groupsRef.current = groups
-  const showGroups3dRef = useRef<boolean>(showGroups3d)
-  showGroups3dRef.current = showGroups3d
-  const editingGroupIdRef = useRef<string | null>(editingGroupId)
-  editingGroupIdRef.current = editingGroupId
-  const onSelectGroupRef = useRef(onSelectGroup)
-  onSelectGroupRef.current = onSelectGroup
   const captureToolRef = useRef<CaptureToolState | null | undefined>(captureTool)
   captureToolRef.current = captureTool
   const onPaintLedsRef = useRef(onPaintLeds)
   onPaintLedsRef.current = onPaintLeds
-  const onFinishPrismRef = useRef(onFinishPrism)
-  onFinishPrismRef.current = onFinishPrism
-  const onMoveGroupShapeRef = useRef(onMoveGroupShape)
-  onMoveGroupShapeRef.current = onMoveGroupShape
   const requestRenderRef = useRef<() => void>(() => {})
 
-  // Polygon / 3D Prism drawing state (refs for 60fps SVG redraw + tiny counter for toolbar)
   const polyScreenPtsRef = useRef<[number, number][]>([])
-  const prismWorldPtsRef = useRef<[number, number][]>([])
   const polyCursorRef = useRef<[number, number] | null>(null)
   const [polyCount, setPolyCount] = useState(0)
 
@@ -192,24 +126,21 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const cancelPolyRef = useRef<() => void>(() => {})
   const undoPolyRef = useRef<() => void>(() => {})
 
-  // Reset in-progress polygon whenever capture tool mode changes
   useEffect(() => {
     polyScreenPtsRef.current = []
-    prismWorldPtsRef.current = []
     polyCursorRef.current = null
     setPolyCount(0)
     syncPolySvgRef.current()
-  }, [captureTool?.mode, editingGroupId])
+  }, [captureTool?.mode])
 
   useEffect(() => {
     selectedIdRef.current = selectedLedId
     requestRenderRef.current()
   }, [selectedLedId])
 
-  // Keyboard shortcuts while drawing polygon / 3D prism
   useEffect(() => {
     const mode = captureTool?.mode
-    if (mode !== 'poly_add' && mode !== 'poly_erase' && mode !== 'draw_prism') return
+    if (mode !== 'poly_add' && mode !== 'poly_erase') return
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Enter') {
         ev.preventDefault()
@@ -261,11 +192,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const camGroup = new THREE.Group()
     scene.add(camGroup)
     camGroupRef.current = camGroup
-
-    // 3D Group Volumes (translucent wireframes & clickable group zones)
-    const groupVols = new THREE.Group()
-    scene.add(groupVols)
-    groupVolsRef.current = groupVols
 
     // Interactive Parallel Planes (Start/Ceiling = Ice Cyan, End/Floor = Warm Coral)
     const planeGroup = new THREE.Group()
@@ -363,7 +289,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       dirArrow.setLength(Math.min(gap * 0.85, Math.max(0.25, gap)), 0.09, 0.055)
     }
 
-    // Pulsing vermilion selection halo around the active LED
     const haloGeo = new THREE.RingGeometry(0.032, 0.048, 28)
     const haloMat = new THREE.MeshBasicMaterial({
       color: 0xff3c00,
@@ -382,67 +307,17 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const pointer = new THREE.Vector2()
     const projVec = new THREE.Vector3()
 
-    const projectWorldToScreen = (wx: number, wy: number, wz: number): [number, number, number] => {
-      const rect = renderer.domElement.getBoundingClientRect()
-      projVec.set(wx, wy, wz).project(camera)
-      return [
-        (projVec.x * 0.5 + 0.5) * rect.width,
-        (-projVec.y * 0.5 + 0.5) * rect.height,
-        projVec.z,
-      ]
-    }
-
-    const updateGroupLabels = () => {
-      const visible = showGroups3dRef.current
-      const rect = renderer.domElement.getBoundingClientRect()
-      const anchors = groupAnchorsRef.current
-      labelRefs.current.forEach((btn, gid) => {
-        if (!visible) {
-          btn.style.display = 'none'
-          return
-        }
-        const pt = anchors.get(gid)
-        if (!pt) {
-          btn.style.display = 'none'
-          return
-        }
-        projVec.copy(pt).project(camera)
-        if (projVec.z < -1 || projVec.z > 1) {
-          btn.style.display = 'none'
-          return
-        }
-        const sx = (projVec.x * 0.5 + 0.5) * rect.width
-        const sy = (-projVec.y * 0.5 + 0.5) * rect.height
-        if (sx < -80 || sx > rect.width + 80 || sy < -40 || sy > rect.height + 40) {
-          btn.style.display = 'none'
-          return
-        }
-        btn.style.display = 'inline-flex'
-        btn.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -100%)`
-      })
-    }
-
     const syncPolySvg = () => {
       const svg = polySvgRef.current
       if (!svg) return
       const ct = captureToolRef.current
       const mode = ct?.mode
-      const isPoly = mode === 'poly_add' || mode === 'poly_erase' || mode === 'draw_prism'
-      if (!isPoly) {
+      if (mode !== 'poly_add' && mode !== 'poly_erase') {
         svg.innerHTML = ''
         return
       }
       const color = mode === 'poly_erase' ? '#f87171' : ct?.color || '#38bdf8'
-      let screenPts: [number, number][] = []
-      if (mode === 'draw_prism') {
-        const yMid = 0.5 * ((ct?.prismYMin ?? -0.5) + (ct?.prismYMax ?? 0.5))
-        screenPts = prismWorldPtsRef.current.map(([wx, wz]) => {
-          const [sx, sy] = projectWorldToScreen(wx, yMid, wz)
-          return [sx, sy] as [number, number]
-        })
-      } else {
-        screenPts = polyScreenPtsRef.current
-      }
+      const screenPts = polyScreenPtsRef.current
       const cur = polyCursorRef.current
       if (screenPts.length === 0 && !cur) {
         svg.innerHTML = ''
@@ -462,8 +337,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         )
         if (screenPts.length >= 3) {
           const first = screenPts[0]
-          const closeDist = Math.hypot(cur[0] - first[0], cur[1] - first[1])
-          if (closeDist <= 16) {
+          if (Math.hypot(cur[0] - first[0], cur[1] - first[1]) <= 16) {
             parts.push(
               `<circle cx="${first[0].toFixed(1)}" cy="${first[1].toFixed(1)}" r="10" fill="${color}" fill-opacity="0.28" stroke="#ffffff" stroke-width="2" />`
             )
@@ -503,10 +377,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         selectHaloRef.current.quaternion.copy(cameraRef.current.quaternion)
       }
       renderer.render(scene, camera)
-      updateGroupLabels()
-      if (captureToolRef.current?.mode === 'draw_prism' && prismWorldPtsRef.current.length > 0) {
-        syncPolySvg()
-      }
       if (dragging || dampFrames > 0 || haloActive) {
         if (!dragging && dampFrames > 0) dampFrames -= 1
         scheduleFrame()
@@ -542,8 +412,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const dragNormal = new THREE.Vector3(0, -1, 0)
     const dragVirtualPlane = new THREE.Plane()
     const dragCurPt = new THREE.Vector3()
-    let dragShapeGroupId: string | null = null
-    let dragShapeInitial: GroupShape | null = null
     let suppressNextClick = false
     let paintingStroke = false
 
@@ -577,51 +445,37 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const finishPolygon = () => {
       const ct = captureToolRef.current
-      if (!ct) return
-      if (ct.mode === 'draw_prism') {
-        const pts = prismWorldPtsRef.current
-        if (pts.length >= 3) {
-          onFinishPrismRef.current?.(pts.slice(), ct.prismYMin, ct.prismYMax)
-        }
-        prismWorldPtsRef.current = []
-        polyCursorRef.current = null
-        setPolyCount(0)
-        syncPolySvg()
-        return
-      }
-      if (ct.mode === 'poly_add' || ct.mode === 'poly_erase') {
-        const poly = polyScreenPtsRef.current
-        const cb = onPaintLedsRef.current
-        const cam = cameraRef.current
-        if (poly.length >= 3 && cb && cam) {
-          const rect = renderer.domElement.getBoundingClientRect()
-          const mapped = visibleLedsRef.current
-          const hitIds: number[] = []
-          for (let i = 0; i < mapped.length; i++) {
-            const led = mapped[i]
-            projVec.set(led.x, led.y, led.z).project(cam)
-            if (projVec.z < -1 || projVec.z > 1) continue
-            const sx = (projVec.x * 0.5 + 0.5) * rect.width
-            const sy = (-projVec.y * 0.5 + 0.5) * rect.height
-            if (pointInPolygon2D(sx, sy, poly)) {
-              hitIds.push(led.global_id)
-            }
-          }
-          if (hitIds.length > 0) {
-            cb(ct.mode === 'poly_erase' ? 'erase' : 'add', hitIds)
+      if (!ct || (ct.mode !== 'poly_add' && ct.mode !== 'poly_erase')) return
+      const poly = polyScreenPtsRef.current
+      const cb = onPaintLedsRef.current
+      const cam = cameraRef.current
+      if (poly.length >= 3 && cb && cam) {
+        const rect = renderer.domElement.getBoundingClientRect()
+        const mapped = visibleLedsRef.current
+        const hitIds: number[] = []
+        for (let i = 0; i < mapped.length; i++) {
+          const led = mapped[i]
+          projVec.set(led.x, led.y, led.z).project(cam)
+          if (projVec.z < -1 || projVec.z > 1) continue
+          const sx = (projVec.x * 0.5 + 0.5) * rect.width
+          const sy = (-projVec.y * 0.5 + 0.5) * rect.height
+          if (pointInPolygon2D(sx, sy, poly)) {
+            hitIds.push(led.global_id)
           }
         }
-        polyScreenPtsRef.current = []
-        polyCursorRef.current = null
-        setPolyCount(0)
-        syncPolySvg()
+        if (hitIds.length > 0) {
+          cb(ct.mode === 'poly_erase' ? 'erase' : 'add', hitIds)
+        }
       }
+      polyScreenPtsRef.current = []
+      polyCursorRef.current = null
+      setPolyCount(0)
+      syncPolySvg()
     }
     finishPolyRef.current = finishPolygon
 
     const cancelPolygon = () => {
       polyScreenPtsRef.current = []
-      prismWorldPtsRef.current = []
       polyCursorRef.current = null
       setPolyCount(0)
       syncPolySvg()
@@ -629,14 +483,8 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     cancelPolyRef.current = cancelPolygon
 
     const undoPolygon = () => {
-      const mode = captureToolRef.current?.mode
-      if (mode === 'draw_prism') {
-        prismWorldPtsRef.current = prismWorldPtsRef.current.slice(0, -1)
-        setPolyCount(prismWorldPtsRef.current.length)
-      } else {
-        polyScreenPtsRef.current = polyScreenPtsRef.current.slice(0, -1)
-        setPolyCount(polyScreenPtsRef.current.length)
-      }
+      polyScreenPtsRef.current = polyScreenPtsRef.current.slice(0, -1)
+      setPolyCount(polyScreenPtsRef.current.length)
       syncPolySvg()
     }
     undoPolyRef.current = undoPolygon
@@ -680,26 +528,12 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       return null
     }
 
-    const hitTestShapeHandle = (): { groupId: string; point: THREE.Vector3 } | null => {
-      if (!groupVolsRef.current || !editingGroupIdRef.current || !cameraRef.current) return null
-      raycaster.setFromCamera(pointer, cameraRef.current)
-      const hits = raycaster.intersectObjects(groupVolsRef.current.children, true)
-      for (const h of hits) {
-        const gid = h.object.userData?.dragShapeGroupId as string | undefined
-        if (gid && gid === editingGroupIdRef.current) {
-          return { groupId: gid, point: h.point.clone() }
-        }
-      }
-      return null
-    }
-
     const handlePointerDown = (ev: PointerEvent) => {
       downX = ev.clientX
       downY = ev.clientY
       setPointerFromEvent(ev)
       const ct = captureToolRef.current
 
-      // 1. Brush paint/erase
       if ((ct?.mode === 'paint_add' || ct?.mode === 'paint_erase') && ev.button === 0) {
         paintingStroke = true
         controls.enabled = false
@@ -715,8 +549,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         return
       }
 
-      // 2. Polygon Lasso / 3D Prism vertex placement (left-click adds point; right-drag still orbits!)
-      if ((ct?.mode === 'poly_add' || ct?.mode === 'poly_erase' || ct?.mode === 'draw_prism') && ev.button === 0) {
+      if ((ct?.mode === 'poly_add' || ct?.mode === 'poly_erase') && ev.button === 0) {
         const rect = renderer.domElement.getBoundingClientRect()
         const sx = ev.clientX - rect.left
         const sy = ev.clientY - rect.top
@@ -726,72 +559,22 @@ export const Viewport3D: React.FC<Props> = React.memo(({
           controls.enabled = true
         }, 0)
 
-        if (ct.mode === 'draw_prism') {
-          const yMid = 0.5 * (ct.prismYMin + ct.prismYMax)
-          const existing = prismWorldPtsRef.current
-          if (existing.length >= 3) {
-            const [fSx, fSy] = projectWorldToScreen(existing[0][0], yMid, existing[0][1])
-            if (Math.hypot(sx - fSx, sy - fSy) <= 16) {
-              finishPolygon()
-              ev.stopPropagation()
-              return
-            }
-          }
-          raycaster.setFromCamera(pointer, camera)
-          const horizPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -yMid)
-          const hit = new THREE.Vector3()
-          if (raycaster.ray.intersectPlane(horizPlane, hit)) {
-            const rx = Math.round(hit.x * 1000) / 1000
-            const rz = Math.round(hit.z * 1000) / 1000
-            prismWorldPtsRef.current = [...existing, [rx, rz]]
-            setPolyCount(prismWorldPtsRef.current.length)
-            syncPolySvg()
-          }
-        } else {
-          const existing = polyScreenPtsRef.current
-          if (existing.length >= 3) {
-            const [fSx, fSy] = existing[0]
-            if (Math.hypot(sx - fSx, sy - fSy) <= 16) {
-              finishPolygon()
-              ev.stopPropagation()
-              return
-            }
-          }
-          polyScreenPtsRef.current = [...existing, [sx, sy]]
-          setPolyCount(polyScreenPtsRef.current.length)
-          syncPolySvg()
-        }
-        ev.stopPropagation()
-        return
-      }
-
-      // 3. Draggable 3D Shape center handle (when editing a group that has a 3D Box / Sphere / Prism)
-      if (ev.button === 0 && editingGroupIdRef.current) {
-        const shHit = hitTestShapeHandle()
-        if (shHit && cameraRef.current) {
-          const grp = groupsRef.current.find((g) => g.id === shHit.groupId)
-          if (grp?.shape) {
-            dragShapeGroupId = grp.id
-            dragShapeInitial = JSON.parse(JSON.stringify(grp.shape)) as GroupShape
-            dragHitPoint.copy(shHit.point)
-            const camDir = new THREE.Vector3()
-            cameraRef.current.getWorldDirection(camDir)
-            dragVirtualPlane.setFromNormalAndCoplanarPoint(camDir.negate(), dragHitPoint)
-            controls.enabled = false
-            suppressNextClick = true
-            renderer.domElement.style.cursor = 'grabbing'
-            try {
-              renderer.domElement.setPointerCapture(ev.pointerId)
-            } catch {
-              // ignore
-            }
+        const existing = polyScreenPtsRef.current
+        if (existing.length >= 3) {
+          const [fSx, fSy] = existing[0]
+          if (Math.hypot(sx - fSx, sy - fSy) <= 16) {
+            finishPolygon()
             ev.stopPropagation()
             return
           }
         }
+        polyScreenPtsRef.current = [...existing, [sx, sy]]
+        setPolyCount(polyScreenPtsRef.current.length)
+        syncPolySvg()
+        ev.stopPropagation()
+        return
       }
 
-      // 4. Draggable Cyan/Coral Parallel Planes (only when editing)
       const pe = planeEditorRef.current
       if (pe?.visible && ev.button === 0) {
         const hit = hitTestPlanes()
@@ -824,16 +607,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const handleDoubleClick = (ev: MouseEvent) => {
       const mode = captureToolRef.current?.mode
-      if (mode === 'poly_add' || mode === 'poly_erase' || mode === 'draw_prism') {
+      if (mode === 'poly_add' || mode === 'poly_erase') {
         ev.preventDefault()
         ev.stopPropagation()
-        // Double-click already fired pointerdown twice, so remove the duplicate last point if identical
-        if (mode === 'draw_prism' && prismWorldPtsRef.current.length > 3) {
-          const arr = prismWorldPtsRef.current
-          const a = arr[arr.length - 1]
-          const b = arr[arr.length - 2]
-          if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.02) arr.pop()
-        } else if (polyScreenPtsRef.current.length > 3) {
+        if (polyScreenPtsRef.current.length > 3) {
           const arr = polyScreenPtsRef.current
           const a = arr[arr.length - 1]
           const b = arr[arr.length - 2]
@@ -856,22 +633,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       }
       updateBrushRing(null)
 
-      if (ct?.mode === 'poly_add' || ct?.mode === 'poly_erase' || ct?.mode === 'draw_prism') {
+      if (ct?.mode === 'poly_add' || ct?.mode === 'poly_erase') {
         const rect = renderer.domElement.getBoundingClientRect()
         polyCursorRef.current = [ev.clientX - rect.left, ev.clientY - rect.top]
         renderer.domElement.style.cursor = 'crosshair'
         syncPolySvg()
-        return
-      }
-
-      if (dragShapeGroupId && dragShapeInitial && cameraRef.current) {
-        raycaster.setFromCamera(pointer, cameraRef.current)
-        if (raycaster.ray.intersectPlane(dragVirtualPlane, dragCurPt)) {
-          const delta = dragCurPt.clone().sub(dragHitPoint)
-          const moved = translateShape(dragShapeInitial, delta.x, delta.y, delta.z)
-          onMoveGroupShapeRef.current?.(dragShapeGroupId, moved)
-          scheduleFrame()
-        }
         return
       }
 
@@ -899,9 +665,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         return
       }
 
-      if (editingGroupIdRef.current && hitTestShapeHandle()) {
-        renderer.domElement.style.cursor = 'grab'
-      } else if (planeGroup.visible && hitTestPlanes()) {
+      if (planeGroup.visible && hitTestPlanes()) {
         renderer.domElement.style.cursor = 'ns-resize'
       } else if (renderer.domElement.style.cursor) {
         renderer.domElement.style.cursor = ''
@@ -917,19 +681,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         } catch {
           // ignore
         }
-        return
-      }
-      if (dragShapeGroupId) {
-        dragShapeGroupId = null
-        dragShapeInitial = null
-        controls.enabled = true
-        renderer.domElement.style.cursor = ''
-        try {
-          renderer.domElement.releasePointerCapture(ev.pointerId)
-        } catch {
-          // ignore
-        }
-        scheduleFrame()
         return
       }
       if (dragPlaneRole) {
@@ -961,7 +712,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       setPointerFromEvent(ev)
       raycaster.setFromCamera(pointer, cameraRef.current)
 
-      // 1. Camera frustums
       if (camGroupRef.current && camGroupRef.current.children.length > 0 && onSelectCameraRef.current) {
         const camHits = raycaster.intersectObjects(camGroupRef.current.children, true)
         for (const h of camHits) {
@@ -976,31 +726,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         }
       }
 
-      // 2. Individual LED point
-      if (pointsRef.current) {
-        const hits = raycaster.intersectObject(pointsRef.current)
-        if (hits.length > 0 && hits[0].index !== undefined) {
-          const led = visibleLedsRef.current[hits[0].index]
-          if (led) {
-            onSelectLed(led)
-            return
-          }
-        }
-      }
-
-      // 3. Clickable 3D Group volumes
-      if (showGroups3dRef.current && groupVolsRef.current && onSelectGroupRef.current) {
-        const volHits = raycaster.intersectObjects(groupVolsRef.current.children, true)
-        for (const h of volHits) {
-          let cur: THREE.Object3D | null = h.object
-          while (cur) {
-            if (typeof cur.userData?.ledGroupId === 'string') {
-              onSelectGroupRef.current(cur.userData.ledGroupId)
-              return
-            }
-            cur = cur.parent
-          }
-        }
+      if (!pointsRef.current) return
+      const hits = raycaster.intersectObject(pointsRef.current)
+      if (hits.length > 0 && hits[0].index !== undefined) {
+        const led = visibleLedsRef.current[hits[0].index]
+        if (led) onSelectLed(led)
       }
     }
 
@@ -1062,7 +792,14 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
     while (camGroup.children.length > 0) {
       const ch = camGroup.children.pop()!
-      disposeObject3D(ch)
+      ch.traverse((obj) => {
+        const mesh = obj as THREE.Mesh
+        if (mesh.geometry) mesh.geometry.dispose()
+        if (mesh.material) {
+          if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose())
+          else mesh.material.dispose()
+        }
+      })
       camGroup.remove(ch)
     }
 
@@ -1141,145 +878,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     requestRenderRef.current()
   }, [map3d, showCameras, selectedCameraViewId])
 
-  // Rebuild 3D Group Volumes & Label Anchors whenever groups / selection / editing / visibility change
-  useEffect(() => {
-    const volRoot = groupVolsRef.current
-    if (!volRoot) return
-    while (volRoot.children.length > 0) {
-      const ch = volRoot.children.pop()!
-      disposeObject3D(ch)
-      volRoot.remove(ch)
-    }
-    const anchors = new Map<string, THREE.Vector3>()
-    groupAnchorsRef.current = anchors
-
-    if (!showGroups3d || groups.length === 0) {
-      requestRenderRef.current()
-      return
-    }
-
-    const ledById = new Map<number, MappedLED3D>()
-    if (map3d) {
-      for (const l of map3d.leds) {
-        if (l.source !== 'unmapped') ledById.set(l.global_id, l)
-      }
-    }
-
-    for (const grp of groups) {
-      const isEdit = grp.id === editingGroupId
-      const isSel = grp.id === selectedGroupId || isEdit
-      const col = new THREE.Color(grp.color || '#38bdf8')
-      const fillOpacity = isEdit ? 0.16 : isSel ? 0.11 : grp.enabled ? 0.055 : 0.02
-      const edgeOpacity = isEdit ? 0.96 : isSel ? 0.78 : grp.enabled ? 0.45 : 0.18
-
-      const holder = new THREE.Group()
-      holder.userData.ledGroupId = grp.id
-      let meshGeom: THREE.BufferGeometry | null = null
-      let anchorPos: THREE.Vector3 | null = null
-      let handlePos: THREE.Vector3 | null = null
-
-      const sh = grp.shape
-      if (sh && sh.kind === 'box') {
-        meshGeom = new THREE.BoxGeometry(
-          Math.max(0.05, sh.size[0]),
-          Math.max(0.05, sh.size[1]),
-          Math.max(0.05, sh.size[2])
-        )
-        holder.position.set(sh.center[0], sh.center[1], sh.center[2])
-        holder.rotation.y = (sh.yaw_deg * Math.PI) / 180
-        anchorPos = new THREE.Vector3(sh.center[0], sh.center[1] + sh.size[1] * 0.5 + 0.05, sh.center[2])
-        handlePos = new THREE.Vector3(0, 0, 0)
-      } else if (sh && sh.kind === 'sphere') {
-        const r = Math.max(0.05, sh.radius)
-        meshGeom = new THREE.SphereGeometry(r, 24, 16)
-        holder.position.set(sh.center[0], sh.center[1], sh.center[2])
-        anchorPos = new THREE.Vector3(sh.center[0], sh.center[1] + r + 0.05, sh.center[2])
-        handlePos = new THREE.Vector3(0, 0, 0)
-      } else if (sh && sh.kind === 'prism' && sh.polygon_xz.length >= 3) {
-        meshGeom = buildExtrudedPrismGeometry(sh.polygon_xz, sh.y_min, sh.y_max)
-        const c = shapeCenter(sh)
-        anchorPos = new THREE.Vector3(c[0], Math.max(sh.y_min, sh.y_max) + 0.05, c[2])
-        handlePos = new THREE.Vector3(c[0], c[1], c[2])
-      } else if (grp.led_ids.length > 0) {
-        // Auto-compute tight extruded 2D XZ convex hull around this group's mapped LEDs
-        const ptsXZ: [number, number][] = []
-        let minY = Infinity, maxY = -Infinity
-        let sumX = 0, sumZ = 0
-        for (const gid of grp.led_ids) {
-          const led = ledById.get(gid)
-          if (!led) continue
-          ptsXZ.push([led.x, led.z])
-          if (led.y < minY) minY = led.y
-          if (led.y > maxY) maxY = led.y
-          sumX += led.x
-          sumZ += led.z
-        }
-        if (ptsXZ.length >= 3) {
-          const hull = convexHullXZ(ptsXZ, 0.03)
-          if (hull.length >= 3) {
-            const yLo = minY - 0.025
-            const yHi = Math.max(yLo + 0.06, maxY + 0.025)
-            meshGeom = buildExtrudedPrismGeometry(hull, yLo, yHi)
-            let hx = 0, hz = 0
-            for (const [x, z] of hull) {
-              hx += x
-              hz += z
-            }
-            anchorPos = new THREE.Vector3(hx / hull.length, yHi + 0.05, hz / hull.length)
-          }
-        }
-        if (!meshGeom && ptsXZ.length > 0) {
-          const cx = sumX / ptsXZ.length
-          const cz = sumZ / ptsXZ.length
-          const cy = 0.5 * (minY + maxY)
-          meshGeom = new THREE.BoxGeometry(0.18, Math.max(0.12, maxY - minY + 0.06), 0.18)
-          holder.position.set(cx, cy, cz)
-          anchorPos = new THREE.Vector3(cx, maxY + 0.08, cz)
-        }
-      }
-
-      if (!meshGeom) continue
-
-      const fillMat = new THREE.MeshBasicMaterial({
-        color: col,
-        transparent: true,
-        opacity: fillOpacity,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      })
-      const mesh = new THREE.Mesh(meshGeom, fillMat)
-      mesh.userData.ledGroupId = grp.id
-      holder.add(mesh)
-
-      const edgeGeom = new THREE.EdgesGeometry(meshGeom, sh?.kind === 'sphere' ? 22 : 12)
-      const edgeMat = new THREE.LineBasicMaterial({
-        color: col,
-        transparent: true,
-        opacity: edgeOpacity,
-      })
-      const edges = new THREE.LineSegments(edgeGeom, edgeMat)
-      edges.userData.ledGroupId = grp.id
-      holder.add(edges)
-
-      // Draggable center orb when editing a group with an explicit 3D shape
-      if (isEdit && sh && handlePos) {
-        const orb = new THREE.Mesh(
-          new THREE.SphereGeometry(0.055, 16, 16),
-          new THREE.MeshBasicMaterial({ color: col })
-        )
-        orb.position.copy(handlePos)
-        orb.userData.dragShapeGroupId = grp.id
-        orb.userData.ledGroupId = grp.id
-        holder.add(orb)
-      }
-
-      volRoot.add(holder)
-      if (anchorPos) anchors.set(grp.id, anchorPos)
-    }
-
-    requestRenderRef.current()
-  }, [groups, map3d, showGroups3d, selectedGroupId, editingGroupId])
-
   // Fast in-place WebGL color-buffer updater (zero React re-renders during live playback!)
   const applyLiveRgbDirect = useRef<(rgb: Uint8Array) => void>(() => {})
   applyLiveRgbDirect.current = (rgb: Uint8Array) => {
@@ -1329,7 +927,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     })
   }, [colorMode, subscribeLiveRgb])
 
-  // Update LED colors on mode / map / selection / capture tool change
+  // Update LED colors on mode / map / selection / group-edit highlight change
   useEffect(() => {
     const pts = pointsRef.current
     const halo = selectHaloRef.current
@@ -1400,27 +998,17 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     requestRenderRef.current()
   }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool])
 
-  // Keep 3D Parallel Planes synchronized with editor state
   useEffect(() => {
     planeGroupRef.current?.userData.sync?.(planeEditor)
     requestRenderRef.current()
   }, [planeEditor])
 
-  const bindLabelRef = useCallback((gid: string) => (el: HTMLButtonElement | null) => {
-    if (el) labelRefs.current.set(gid, el)
-    else labelRefs.current.delete(gid)
-  }, [])
-
-  const polyActive =
-    captureTool?.mode === 'poly_add' ||
-    captureTool?.mode === 'poly_erase' ||
-    captureTool?.mode === 'draw_prism'
+  const polyActive = captureTool?.mode === 'poly_add' || captureTool?.mode === 'poly_erase'
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: 480, overflow: 'hidden' }}>
       <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
 
-      {/* Interactive SVG overlay for Polygon Lasso & 3D Extruded Prism drawing */}
       <svg
         ref={polySvgRef}
         style={{
@@ -1433,7 +1021,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         }}
       />
 
-      {/* Circular Paint/Erase Brush Cursor Ring */}
       <div
         ref={brushRingRef}
         style={{
@@ -1446,51 +1033,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         }}
       />
 
-      {/* Floating 3D Group Name Badges (clickable to select group!) */}
-      {showGroups3d && groups.length > 0 && (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            pointerEvents: 'none',
-            overflow: 'hidden',
-          }}
-        >
-          {groups.map((grp) => {
-            const isEdit = grp.id === editingGroupId
-            const isSel = grp.id === selectedGroupId || isEdit
-            return (
-              <button
-                key={grp.id}
-                ref={bindLabelRef(grp.id)}
-                type="button"
-                className={`group-3d-badge ${isSel ? 'selected' : ''} ${isEdit ? 'editing' : ''} ${!grp.enabled ? 'disabled' : ''}`}
-                style={{
-                  display: 'none',
-                  borderColor: isSel ? grp.color : undefined,
-                }}
-                onClick={(ev) => {
-                  ev.stopPropagation()
-                  onSelectGroup?.(grp.id)
-                }}
-                title={`${grp.name} (${grp.led_ids.length} LEDs · ${grp.animation.replace(/_/g, ' ')}) — Click to select`}
-              >
-                <span className="group-dot" style={{ background: grp.color }} />
-                <span className="group-3d-name">{grp.name}</span>
-                <span className="group-3d-anim">{grp.animation.replace(/_/g, ' ')}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-
-      {/* Floating helper bar while drawing a Polygon Lasso or 3D Prism */}
       {polyActive && (
         <div className="poly-draw-hud">
           <span>
-            {captureTool?.mode === 'draw_prism'
-              ? `Draw 3D Prism (${polyCount} pts): click floor outline · right-drag to orbit`
-              : captureTool?.mode === 'poly_erase'
+            {captureTool?.mode === 'poly_erase'
               ? `Erase Polygon (${polyCount} pts): click around LEDs to remove`
               : `Polygon Lasso (${polyCount} pts): click corners around area to capture`}
           </span>
