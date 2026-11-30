@@ -129,6 +129,11 @@ class EffectEngine:
             for e in all_eff.values()
         ]
 
+    def set_groups(self, groups: list[dict[str, Any]]) -> None:
+        """Hot-update active scene LED groups without resetting running animation states."""
+        with self._lock:
+            self._ctx_template.groups = [dict(g) for g in groups]
+
     def set_scene(
         self,
         controllers: list[WLEDController],
@@ -137,6 +142,7 @@ class EffectEngine:
         *,
         scene_name: str | None = None,
         scene_effects_dir: Path | None = None,
+        groups: list[dict[str, Any]] | None = None,
     ) -> None:
         ctrls = list(controllers)
         table = list(led_table)
@@ -175,6 +181,7 @@ class EffectEngine:
             bus_lengths=bus_lengths,
             masks_by_name=masks_by_name,
             masks_by_id=masks_by_id,
+            groups=[dict(g) for g in groups] if groups is not None else list(self._ctx_template.groups),
         )
 
         # Compute safe fleet-wide sync FPS ceiling & longest WS2812B bus latch time
@@ -351,6 +358,7 @@ class EffectEngine:
                 bus_lengths=ctx_template.bus_lengths,
                 masks_by_name=ctx_template.masks_by_name,
                 masks_by_id=ctx_template.masks_by_id,
+                groups=ctx_template.groups,
                 state=st,
                 dt=dt,
             )

@@ -6,6 +6,7 @@ import type {
   CameraNode,
   EffectMeta,
   EffectState,
+  LEDGroup,
   MappedLED3D,
   PinTrimPreview,
   ProjectData,
@@ -78,9 +79,17 @@ export default function App() {
 
   const [controllers, setControllers] = useState<WLEDController[]>([])
   const [wledWatching, setWledWatching] = useState(true)
-  const [showPlanes, setShowPlanes] = useState(true)
+  const [showPlanes, setShowPlanes] = useState(false)
   const [planePresetName, setPlanePresetName] = useState('')
   const [planeSaving, setPlaneSaving] = useState(false)
+  const [groups, setGroups] = useState<LEDGroup[]>([])
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
+  const [newGroupName, setNewGroupName] = useState('')
+  const [brushMode, setBrushMode] = useState<'orbit' | 'add' | 'erase'>('orbit')
+  const [brushRadiusPx, setBrushRadiusPx] = useState(48)
+  const [groupPreviewMode, setGroupPreviewMode] = useState<'' | 'paint' | 'planes'>('')
+  const groupPatchTimerRef = useRef<number | null>(null)
+  const groupPatchPendingRef = useRef<Record<string, Partial<LEDGroup>>>({})
   const [wledDiags, setWledDiags] = useState<Record<string, WLEDDiagnostics>>({})
   const [diagLoading, setDiagLoading] = useState(false)
   const [optimizingId, setOptimizingId] = useState<string | null>(null)
@@ -978,6 +987,257 @@ export default function App() {
   const optimizedCount = diagList.filter((d) => d.optimized).length
   const pipPausedForFx = autoPausePip && Boolean(effState?.running)
 
+  // Sync local groups from active project when no local edit patch is pending
+  useEffect(() => {
+    if (Object.keys(groupPatchPendingRef.current).length === 0) {
+      setGroups(project?.led_groups || [])
+    }
+  }, [project?.led_groups])
+
+  const PLANE_ANIM_IDS = useMemo(
+    () => new Set(['icy_shooting_stars', 'matrix_rain', 'fire_embers', 'prism_comets', 'laser_pulse', 'aurora_curtain']),
+    []
+  )
+  const editingGroup = useMemo(
+    () => (editingGroupId ? groups.find((g) => g.id === editingGroupId) || null : null),
+    [editingGroupId, groups]
+  )
+
+  const flushGroupPatch = useCallback(async (gid: string) => {
+    const patch = groupPatchPendingRef.current[gid]
+    if (!patch) return
+    delete groupPatchPendingRef.current[gid]
+    try {
+      await fetch(`/api/groups/${encodeURIComponent(gid)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+    } catch {
+      // ignore transient drag patch error
+    }
+  }, [])
+
+  const patchGroupLive = useCallback(
+    (gid: string, patch: Partial<LEDGroup>, immediate = false) => {
+      setGroups((prev) =>
+        prev.map((g) => {
+          if (g.id !== gid) return g
+          return {
+            ...g,
+            ...patch,
+            corridor: patch.corridor ? { ...g.corridor, ...patch.corridor } : g.corridor,
+            params: patch.params ? { ...g.params, ...patch.params } : g.params,
+          }
+        })
+      )
+      const prevPending = groupPatchPendingRef.current[gid] || {}
+      groupPatchPendingRef.current[gid] = {
+        ...prevPending,
+        ...patch,
+        ...(patch.corridor
+          ? { corridor: { ...(prevPending.corridor || {}), ...patch.corridor } as LEDGroup['corridor'] }
+          : {}),
+        ...(patch.params ? { params: { ...(prevPending.params || {}), ...patch.params } } : {}),
+      }
+      if (groupPatchTimerRef.current !== null) {
+        window.clearTimeout(groupPatchTimerRef.current)
+        groupPatchTimerRef.current = null
+      }
+      if (immediate) {
+        void flushGroupPatch(gid)
+      } else {
+        groupPatchTimerRef.current = window.setTimeout(() => {
+          groupPatchTimerRef.current = null
+          void flushGroupPatch(gid)
+        }, 85)
+      }
+    },
+    [flushGroupPatch]
+  )
+
+  const setGroupPhysicalPreview = useCallback(
+    async (gid: string, mode: '' | 'paint' | 'planes') => {
+      setGroupPreviewMode(mode)
+      try {
+        const res = await apiPost('/api/effects/start', {
+          effect_id: 'group_show',
+          params: { preview_group_id: mode ? gid : '', preview_mode: mode },
+        })
+        setEffState(res.state)
+      } catch {
+        // ignore
+      }
+    },
+    []
+  )
+
+  const closeGroupEditor = useCallback(() => {
+    const prevGid = editingGroupId
+    setEditingGroupId(null)
+    setBrushMode('orbit')
+    if (prevGid) {
+      void flushGroupPatch(prevGid)
+    }
+    if (groupPreviewMode) {
+      setGroupPreviewMode('')
+      if (effState?.effect_id === 'group_show') {
+        queueEffectUpdate({ params: { ...effState.params, preview_group_id: '', preview_mode: '' } })
+      }
+    }
+  }, [editingGroupId, flushGroupPatch, groupPreviewMode, effState, queueEffectUpdate])
+
+  const handleCreateGroup = useCallback(async () => {
+    const name = newGroupName.trim()
+    if (!name) return
+    try {
+      const res = await apiPost('/api/groups', { name, animation: 'icy_shooting_stars' })
+      setNewGroupName('')
+      setGroups(res.groups || [])
+      if (res.group?.id) {
+        setEditingGroupId(res.group.id)
+        setBrushMode('add')
+      }
+      // Ensure Multi-Group Show is playing so changes show up immediately
+      const playRes = await apiPost('/api/groups/play', {})
+      setEffState(playRes.state)
+      notify('celebrate', `Created group "${name}" — brush LEDs in 3D or tap a box to add lights!`)
+    } catch (e) {
+      notify('error', `Could not create group: ${String(e)}`)
+    }
+  }, [newGroupName, notify])
+
+  const autoFitGroupPlanes = useCallback(
+    (grp: LEDGroup, overrideNormal?: [number, number, number], overrideLedIds?: number[]) => {
+      if (!map3d) return
+      const n = overrideNormal || grp.corridor.normal
+      const idList = overrideLedIds ?? grp.led_ids
+      const idSet = idList.length > 0 ? new Set(idList) : null
+      const dots: number[] = []
+      for (const l of map3d.leds) {
+        if (l.source === 'unmapped') continue
+        if (idSet && !idSet.has(l.global_id)) continue
+        dots.push(l.x * n[0] + l.y * n[1] + l.z * n[2])
+      }
+      if (dots.length < 2) return
+      dots.sort((a, b) => a - b)
+      const pLo = dots[Math.floor(dots.length * 0.04)]
+      const pHi = dots[Math.min(dots.length - 1, Math.floor(dots.length * 0.86))]
+      const dStart = Math.round(pLo * 1000) / 1000
+      const dEnd = Math.round(Math.max(pLo + 0.06, pHi) * 1000) / 1000
+      patchGroupLive(
+        grp.id,
+        {
+          corridor: {
+            ...grp.corridor,
+            normal: [n[0], n[1], n[2]],
+            d_start: dStart,
+            d_end: dEnd,
+          },
+        },
+        true
+      )
+    },
+    [map3d, patchGroupLive]
+  )
+
+  const handlePaintLeds = useCallback(
+    (mode: 'add' | 'erase', hitIds: number[]) => {
+      if (!editingGroupId || hitIds.length === 0) return
+      setGroups((prev) => {
+        const target = prev.find((g) => g.id === editingGroupId)
+        if (!target) return prev
+        const s = new Set(target.led_ids)
+        let changed = false
+        for (const id of hitIds) {
+          if (mode === 'add') {
+            if (!s.has(id)) {
+              s.add(id)
+              changed = true
+            }
+          } else {
+            if (s.has(id)) {
+              s.delete(id)
+              changed = true
+            }
+          }
+        }
+        if (!changed) return prev
+        const nextIds = Array.from(s).sort((a, b) => a - b)
+        groupPatchPendingRef.current[editingGroupId] = {
+          ...(groupPatchPendingRef.current[editingGroupId] || {}),
+          led_ids: nextIds,
+        }
+        if (groupPatchTimerRef.current !== null) window.clearTimeout(groupPatchTimerRef.current)
+        groupPatchTimerRef.current = window.setTimeout(() => {
+          groupPatchTimerRef.current = null
+          void flushGroupPatch(editingGroupId)
+        }, 120)
+        return prev.map((g) => (g.id === editingGroupId ? { ...g, led_ids: nextIds } : g))
+      })
+    },
+    [editingGroupId, flushGroupPatch]
+  )
+
+  const editingGroupBounds = useMemo(() => {
+    if (!editingGroup || !map3d || editingGroup.led_ids.length === 0) return null
+    const idSet = new Set(editingGroup.led_ids)
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    let count = 0
+    for (const l of map3d.leds) {
+      if (l.source === 'unmapped' || !idSet.has(l.global_id)) continue
+      if (l.x < minX) minX = l.x
+      if (l.y < minY) minY = l.y
+      if (l.z < minZ) minZ = l.z
+      if (l.x > maxX) maxX = l.x
+      if (l.y > maxY) maxY = l.y
+      if (l.z > maxZ) maxZ = l.z
+      count += 1
+    }
+    if (count === 0) return null
+    return {
+      center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5] as [number, number, number],
+      span: Math.max(0.45, maxX - minX, maxY - minY, maxZ - minZ),
+    }
+  }, [editingGroup, map3d])
+
+  const editingGroupNormal = useMemo<[number, number, number]>(() => {
+    if (!editingGroup) return [0, -1, 0]
+    const raw = editingGroup.corridor.normal
+    const len = Math.hypot(raw[0], raw[1], raw[2])
+    return len > 1e-6 ? [raw[0] / len, raw[1] / len, raw[2] / len] : [0, -1, 0]
+  }, [editingGroup])
+
+  const editingGroupPlaneRange = useMemo(() => {
+    if (!editingGroup || !map3d) return { min: -2.0, max: 2.0 }
+    const idSet = editingGroup.led_ids.length > 0 ? new Set(editingGroup.led_ids) : null
+    const n = editingGroupNormal
+    let lo = Infinity
+    let hi = -Infinity
+    for (const l of map3d.leds) {
+      if (l.source === 'unmapped') continue
+      if (idSet && !idSet.has(l.global_id)) continue
+      const d = l.x * n[0] + l.y * n[1] + l.z * n[2]
+      if (d < lo) lo = d
+      if (d > hi) hi = d
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: -2.0, max: 2.0 }
+    const pad = Math.max(0.2, (hi - lo) * 0.25)
+    return { min: Math.floor((lo - pad) * 100) / 100, max: Math.ceil((hi + pad) * 100) / 100 }
+  }, [editingGroup, map3d, editingGroupNormal])
+
+  const paintTool = useMemo(() => {
+    if (!editingGroup || brushMode === 'orbit') return null
+    return {
+      active: true,
+      mode: brushMode,
+      radiusPx: brushRadiusPx,
+      groupLedIds: new Set(editingGroup.led_ids),
+      color: editingGroup.color,
+    }
+  }, [editingGroup, brushMode, brushRadiusPx])
+
   const isPlaneMode = effState?.effect_id === 'plane_corridor'
   const planeNormal = useMemo<[number, number, number]>(() => {
     const raw = effState?.params?.normal
@@ -999,7 +1259,19 @@ export default function App() {
     ? (effState?.params?.controller_ids as string[])
     : []
 
+  // Planes are ONLY shown when actively editing a group (in Orbit/Planes mode) or explicitly toggled in legacy plane_corridor!
   const planeEditor = useMemo(() => {
+    if (editingGroup) {
+      if (brushMode !== 'orbit' || !PLANE_ANIM_IDS.has(editingGroup.animation)) return null
+      return {
+        visible: true,
+        normal: editingGroupNormal,
+        d_start: editingGroup.corridor.d_start,
+        d_end: editingGroup.corridor.d_end,
+        focusCenter: editingGroupBounds?.center,
+        focusSpan: editingGroupBounds?.span,
+      }
+    }
     if (!isPlaneMode || !showPlanes) return null
     return {
       visible: true,
@@ -1007,7 +1279,40 @@ export default function App() {
       d_start: planeDStart,
       d_end: planeDEnd,
     }
-  }, [isPlaneMode, showPlanes, planeNormal, planeDStart, planeDEnd])
+  }, [
+    editingGroup,
+    brushMode,
+    PLANE_ANIM_IDS,
+    editingGroupNormal,
+    editingGroupBounds,
+    isPlaneMode,
+    showPlanes,
+    planeNormal,
+    planeDStart,
+    planeDEnd,
+  ])
+
+  const handleViewportPlanesChange = useCallback(
+    (patch: { d_start?: number; d_end?: number }) => {
+      if (editingGroup) {
+        patchGroupLive(editingGroup.id, {
+          corridor: {
+            ...editingGroup.corridor,
+            ...(patch.d_start !== undefined ? { d_start: patch.d_start } : {}),
+            ...(patch.d_end !== undefined ? { d_end: patch.d_end } : {}),
+          },
+        })
+        return
+      }
+      setEffState((prev) => {
+        if (!prev) return prev
+        const params = { ...prev.params, ...patch }
+        queueEffectUpdate({ params })
+        return { ...prev, params }
+      })
+    },
+    [editingGroup, patchGroupLive, queueEffectUpdate]
+  )
 
   const updatePlaneParams = useCallback(
     (patch: Record<string, unknown>) => {
@@ -1146,7 +1451,9 @@ export default function App() {
           colorMode={colorMode}
           offlineControllerIds={offlineControllerIds}
           planeEditor={planeEditor}
-          onChangePlanes={updatePlaneParams}
+          onChangePlanes={handleViewportPlanesChange}
+          paintTool={paintTool}
+          onPaintLeds={handlePaintLeds}
         />
       </div>
 
@@ -1389,7 +1696,436 @@ export default function App() {
           <div className="drawer-body">
             {drawer === 'effects' && (
               <>
-                <div className="section-label">Spatial Shaders (UDP DDP :4048)</div>
+                <div className="card-block groups-studio-card">
+                  <div className="groups-head">
+                    <div className="section-label" style={{ marginBottom: 0 }}>
+                      LED Groups ({groups.filter((g) => g.enabled).length}/{groups.length} on)
+                    </div>
+                    <button
+                      className={`mini-btn ${effState?.effect_id === 'group_show' && effState?.running ? 'primary' : ''}`}
+                      disabled={groups.length === 0}
+                      onClick={async () => {
+                        const res = await apiPost('/api/groups/play', {})
+                        setEffState(res.state)
+                        setGroupPreviewMode('')
+                        void patchStudioSettings({ color_mode: 'live' })
+                      }}
+                    >
+                      {effState?.effect_id === 'group_show' && effState?.running ? 'Playing Groups' : 'Play All Groups'}
+                    </button>
+                  </div>
+                  <div className="plane-preset-save-row" style={{ marginTop: 6 }}>
+                    <input
+                      type="text"
+                      placeholder="New group (Tree, Sidewalk, Bushes, Inside...)"
+                      value={newGroupName}
+                      onChange={(ev) => setNewGroupName(ev.target.value)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === 'Enter') void handleCreateGroup()
+                      }}
+                    />
+                    <button className="mini-btn primary" onClick={() => void handleCreateGroup()}>
+                      + Add
+                    </button>
+                  </div>
+
+                  {groups.length === 0 ? (
+                    <div className="tiny muted">
+                      Create groups for your Tree, Sidewalk, Bushes, or Inside lights—each gets its own animation and isolated ceiling/floor planes (hidden when not editing).
+                    </div>
+                  ) : (
+                    <div className="group-list">
+                      {groups.map((grp) => {
+                        const isEditing = editingGroupId === grp.id
+                        return (
+                          <div key={grp.id} className={`group-item ${isEditing ? 'editing' : ''} ${!grp.enabled ? 'disabled' : ''}`}>
+                            <div className="group-row">
+                              <label className="group-toggle" title={grp.enabled ? 'Disable group' : 'Enable group'}>
+                                <input
+                                  type="checkbox"
+                                  checked={grp.enabled}
+                                  onChange={(ev) => patchGroupLive(grp.id, { enabled: ev.target.checked }, true)}
+                                />
+                                <span className="group-dot" style={{ background: grp.color }} />
+                              </label>
+                              <div className="group-meta">
+                                <strong>{grp.name}</strong>
+                                <small>
+                                  {grp.led_ids.length} LEDs · {grp.animation.replace(/_/g, ' ')}
+                                </small>
+                              </div>
+                              <button
+                                className={`mini-btn ${isEditing ? 'primary' : ''}`}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    closeGroupEditor()
+                                  } else {
+                                    if (editingGroupId) void flushGroupPatch(editingGroupId)
+                                    setEditingGroupId(grp.id)
+                                    setBrushMode('orbit')
+                                    setGroupPreviewMode('')
+                                    if (effState?.effect_id !== 'group_show') {
+                                      void apiPost('/api/groups/play', {}).then((r) => setEffState(r.state))
+                                    }
+                                  }
+                                }}
+                              >
+                                {isEditing ? 'Done' : 'Edit'}
+                              </button>
+                              <button
+                                className="icon-btn"
+                                title="Delete group"
+                                onClick={async () => {
+                                  if (isEditing) closeGroupEditor()
+                                  await fetch(`/api/groups/${encodeURIComponent(grp.id)}`, { method: 'DELETE' })
+                                  setGroups((prev) => prev.filter((x) => x.id !== grp.id))
+                                  projectRevRef.current = -1
+                                  await refreshAll()
+                                }}
+                              >
+                                ✕
+                              </button>
+                            </div>
+
+                            {isEditing && (
+                              <div className="group-editor">
+                                <div className="tiny muted" style={{ marginBottom: 4 }}>
+                                  1. Paint or Assign LEDs ({grp.led_ids.length} selected)
+                                </div>
+                                <div className="inline-btns">
+                                  <button
+                                    className={`mini-btn ${brushMode === 'orbit' ? 'primary' : ''}`}
+                                    onClick={() => setBrushMode('orbit')}
+                                    title="Orbit camera & drag this group's 3D planes"
+                                  >
+                                    Orbit &amp; Planes
+                                  </button>
+                                  <button
+                                    className={`mini-btn ${brushMode === 'add' ? 'primary' : ''}`}
+                                    onClick={() => setBrushMode('add')}
+                                    title="Left-drag in 3D to paint LEDs into this group"
+                                  >
+                                    + Paint Brush
+                                  </button>
+                                  <button
+                                    className={`mini-btn ${brushMode === 'erase' ? 'danger' : ''}`}
+                                    onClick={() => setBrushMode('erase')}
+                                    title="Left-drag in 3D to erase LEDs from this group"
+                                  >
+                                    − Erase
+                                  </button>
+                                </div>
+
+                                {brushMode !== 'orbit' && (
+                                  <label className="slider-row" style={{ marginTop: 5 }}>
+                                    <span>Brush Size</span>
+                                    <strong>{brushRadiusPx}px</strong>
+                                    <input
+                                      type="range"
+                                      min={16}
+                                      max={120}
+                                      step={4}
+                                      value={brushRadiusPx}
+                                      onChange={(ev) => setBrushRadiusPx(parseInt(ev.target.value, 10))}
+                                    />
+                                  </label>
+                                )}
+
+                                <div className="inline-btns" style={{ marginTop: 5 }}>
+                                  <button
+                                    className={`mini-btn ${groupPreviewMode === 'paint' ? 'primary' : ''}`}
+                                    onClick={() =>
+                                      void setGroupPhysicalPreview(grp.id, groupPreviewMode === 'paint' ? '' : 'paint')
+                                    }
+                                    title="Light ONLY this group's painted LEDs bright on your real yard"
+                                  >
+                                    {groupPreviewMode === 'paint' ? 'Lighting Group ✓' : 'Highlight Group on Yard'}
+                                  </button>
+                                  <button
+                                    className="mini-btn"
+                                    onClick={() => patchGroupLive(grp.id, { led_ids: [] }, true)}
+                                  >
+                                    Clear LEDs
+                                  </button>
+                                </div>
+
+                                {project && project.controllers.length > 0 && map3d && (
+                                  <div className="plane-ctrl-chips" style={{ marginTop: 5 }}>
+                                    {project.controllers
+                                      .filter((c) => (mappedCountByCtrl[c.id] || 0) > 0)
+                                      .map((c) => {
+                                        const cIds = map3d.leds
+                                          .filter((l) => l.controller_id === c.id && l.source !== 'unmapped')
+                                          .map((l) => l.global_id)
+                                        const grpSet = new Set(grp.led_ids)
+                                        const inCount = cIds.filter((id) => grpSet.has(id)).length
+                                        const allIn = cIds.length > 0 && inCount >= cIds.length * 0.95
+                                        return (
+                                          <button
+                                            key={c.id}
+                                            className={`mini-btn ${allIn ? 'primary' : ''}`}
+                                            title={allIn ? `Remove ${c.name} from group` : `Add all ${c.name} LEDs to group`}
+                                            onClick={() => {
+                                              const nextSet = new Set(grp.led_ids)
+                                              if (allIn) {
+                                                cIds.forEach((id) => nextSet.delete(id))
+                                              } else {
+                                                cIds.forEach((id) => nextSet.add(id))
+                                              }
+                                              const nextIds = Array.from(nextSet).sort((a, b) => a - b)
+                                              patchGroupLive(grp.id, { led_ids: nextIds }, true)
+                                              if (grp.led_ids.length === 0 && nextIds.length > 1) {
+                                                autoFitGroupPlanes(grp, undefined, nextIds)
+                                              }
+                                            }}
+                                          >
+                                            {allIn ? '✓ ' : '+ '}
+                                            {c.name.split(' ')[0]}
+                                          </button>
+                                        )
+                                      })}
+                                  </div>
+                                )}
+
+                                <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>
+                                  2. Animation for {grp.name}
+                                </div>
+                                <div className="plane-anim-grid">
+                                  {[
+                                    { id: 'icy_shooting_stars', label: 'Icy Stars' },
+                                    { id: 'matrix_rain', label: 'Matrix Rain' },
+                                    { id: 'fire_embers', label: 'Fire Embers' },
+                                    { id: 'prism_comets', label: 'Prism Comets' },
+                                    { id: 'laser_pulse', label: 'Laser Pulse' },
+                                    { id: 'aurora_curtain', label: 'Aurora' },
+                                    { id: 'plasma_3d', label: 'Plasma 3D' },
+                                    { id: 'helix_vortex', label: 'Vortex' },
+                                    { id: 'rising_embers', label: 'Vol. Fire' },
+                                  ].map((a) => (
+                                    <button
+                                      key={a.id}
+                                      className={`mini-btn ${grp.animation === a.id ? 'primary' : ''}`}
+                                      onClick={() => {
+                                        patchGroupLive(grp.id, { animation: a.id }, true)
+                                        if (groupPreviewMode) void setGroupPhysicalPreview(grp.id, '')
+                                      }}
+                                    >
+                                      {a.label}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                <label className="slider-row" style={{ marginTop: 6 }}>
+                                  <span>Group Brightness</span>
+                                  <strong>{Math.round(grp.brightness * 100)}%</strong>
+                                  <input
+                                    type="range"
+                                    min={0.05}
+                                    max={1}
+                                    step={0.05}
+                                    value={grp.brightness}
+                                    onChange={(ev) => patchGroupLive(grp.id, { brightness: parseFloat(ev.target.value) })}
+                                  />
+                                </label>
+                                <label className="slider-row">
+                                  <span>Group Speed</span>
+                                  <strong>{Number(grp.params.speed ?? 1.0).toFixed(1)}×</strong>
+                                  <input
+                                    type="range"
+                                    min={0.1}
+                                    max={3.0}
+                                    step={0.1}
+                                    value={Number(grp.params.speed ?? 1.0)}
+                                    onChange={(ev) =>
+                                      patchGroupLive(grp.id, { params: { ...grp.params, speed: parseFloat(ev.target.value) } })
+                                    }
+                                  />
+                                </label>
+
+                                {PLANE_ANIM_IDS.has(grp.animation) && (
+                                  <>
+                                    <label className="slider-row">
+                                      <span>Density</span>
+                                      <strong>{Number(grp.params.density ?? 0.65).toFixed(2)}</strong>
+                                      <input
+                                        type="range"
+                                        min={0.05}
+                                        max={1.0}
+                                        step={0.02}
+                                        value={Number(grp.params.density ?? 0.65)}
+                                        onChange={(ev) =>
+                                          patchGroupLive(grp.id, {
+                                            params: { ...grp.params, density: parseFloat(ev.target.value) },
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    <label className="slider-row">
+                                      <span>Tail Length</span>
+                                      <strong>{Number(grp.params.tail ?? 0.36).toFixed(2)}</strong>
+                                      <input
+                                        type="range"
+                                        min={0.08}
+                                        max={0.9}
+                                        step={0.02}
+                                        value={Number(grp.params.tail ?? 0.36)}
+                                        onChange={(ev) =>
+                                          patchGroupLive(grp.id, {
+                                            params: { ...grp.params, tail: parseFloat(ev.target.value) },
+                                          })
+                                        }
+                                      />
+                                    </label>
+
+                                    <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>
+                                      3. Isolated Ceiling / Floor Planes (drag in 3D!)
+                                    </div>
+                                    <div className="inline-btns">
+                                      <button
+                                        className={`mini-btn ${groupPreviewMode === 'planes' ? 'primary' : ''}`}
+                                        onClick={() =>
+                                          void setGroupPhysicalPreview(grp.id, groupPreviewMode === 'planes' ? '' : 'planes')
+                                        }
+                                      >
+                                        {groupPreviewMode === 'planes' ? 'Previewing Planes ✓' : 'Preview Planes on Yard'}
+                                      </button>
+                                      <button
+                                        className={`mini-btn ${grp.corridor.clip_outside ? 'primary' : ''}`}
+                                        onClick={() =>
+                                          patchGroupLive(
+                                            grp.id,
+                                            { corridor: { ...grp.corridor, clip_outside: !grp.corridor.clip_outside } },
+                                            true
+                                          )
+                                        }
+                                      >
+                                        {grp.corridor.clip_outside ? 'Clip: ON' : 'Clip: OFF'}
+                                      </button>
+                                      <button className="mini-btn" onClick={() => autoFitGroupPlanes(grp)}>
+                                        Auto-Fit
+                                      </button>
+                                    </div>
+                                    <div className="inline-btns" style={{ marginTop: 4 }}>
+                                      <button className="mini-btn" onClick={() => autoFitGroupPlanes(grp, [0, -1, 0])}>↓ Top→Bot</button>
+                                      <button className="mini-btn" onClick={() => autoFitGroupPlanes(grp, [0, 1, 0])}>↑ Bot→Top</button>
+                                      <button className="mini-btn" onClick={() => autoFitGroupPlanes(grp, [1, 0, 0])}>→ L→R</button>
+                                      <button className="mini-btn" onClick={() => autoFitGroupPlanes(grp, [0, 0, 1])}>↗ F→B</button>
+                                      <button
+                                        className="mini-btn"
+                                        onClick={() => {
+                                          const n = editingGroupNormal
+                                          patchGroupLive(
+                                            grp.id,
+                                            {
+                                              corridor: {
+                                                ...grp.corridor,
+                                                normal: [-n[0], -n[1], -n[2]],
+                                                d_start: Math.round(-grp.corridor.d_end * 1000) / 1000,
+                                                d_end: Math.round(-grp.corridor.d_start * 1000) / 1000,
+                                              },
+                                            },
+                                            true
+                                          )
+                                        }}
+                                      >
+                                        ⇄ Flip
+                                      </button>
+                                    </div>
+
+                                    <label className="slider-row" style={{ marginTop: 5 }}>
+                                      <span style={{ color: '#7dd3fc' }}>Plane A (Start)</span>
+                                      <strong>{grp.corridor.d_start.toFixed(2)}</strong>
+                                      <input
+                                        type="range"
+                                        min={editingGroupPlaneRange.min}
+                                        max={Math.max(editingGroupPlaneRange.min + 0.05, grp.corridor.d_end - 0.04)}
+                                        step={0.01}
+                                        value={grp.corridor.d_start}
+                                        onChange={(ev) =>
+                                          patchGroupLive(grp.id, {
+                                            corridor: { ...grp.corridor, d_start: parseFloat(ev.target.value) },
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    <label className="slider-row">
+                                      <span style={{ color: '#fdba74' }}>Plane B (End)</span>
+                                      <strong>{grp.corridor.d_end.toFixed(2)}</strong>
+                                      <input
+                                        type="range"
+                                        min={Math.min(editingGroupPlaneRange.max - 0.05, grp.corridor.d_start + 0.04)}
+                                        max={editingGroupPlaneRange.max}
+                                        step={0.01}
+                                        value={grp.corridor.d_end}
+                                        onChange={(ev) =>
+                                          patchGroupLive(grp.id, {
+                                            corridor: { ...grp.corridor, d_end: parseFloat(ev.target.value) },
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    {(() => {
+                                      const gPitch = Math.round((Math.asin(Math.max(-1, Math.min(1, editingGroupNormal[1]))) * 180) / Math.PI)
+                                      const gYaw = Math.round((Math.atan2(editingGroupNormal[2], editingGroupNormal[0]) * 180) / Math.PI)
+                                      const setGYawPitch = (pDeg: number, yDeg: number) => {
+                                        const pr = (pDeg * Math.PI) / 180
+                                        const yr = (yDeg * Math.PI) / 180
+                                        const cp = Math.cos(pr)
+                                        autoFitGroupPlanes(grp, [
+                                          Math.round(cp * Math.cos(yr) * 10000) / 10000,
+                                          Math.round(Math.sin(pr) * 10000) / 10000,
+                                          Math.round(cp * Math.sin(yr) * 10000) / 10000,
+                                        ])
+                                      }
+                                      return (
+                                        <>
+                                          <label className="slider-row">
+                                            <span>Tilt Pitch</span>
+                                            <strong>{gPitch}°</strong>
+                                            <input
+                                              type="range"
+                                              min={-90}
+                                              max={90}
+                                              step={1}
+                                              value={gPitch}
+                                              onChange={(ev) => setGYawPitch(parseFloat(ev.target.value), gYaw)}
+                                            />
+                                          </label>
+                                          <label className="slider-row">
+                                            <span>Rotate Yaw</span>
+                                            <strong>{gYaw}°</strong>
+                                            <input
+                                              type="range"
+                                              min={-180}
+                                              max={180}
+                                              step={2}
+                                              value={gYaw}
+                                              onChange={(ev) => setGYawPitch(gPitch, parseFloat(ev.target.value))}
+                                            />
+                                          </label>
+                                        </>
+                                      )
+                                    })()}
+                                  </>
+                                )}
+
+                                <button
+                                  className="mini-btn primary"
+                                  style={{ width: '100%', marginTop: 8 }}
+                                  onClick={closeGroupEditor}
+                                >
+                                  Done Editing {grp.name} (Hide &amp; Lock Planes)
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="section-label">Whole-Scene Shaders (UDP DDP :4048)</div>
                 <div className="effect-grid">
                   {effects.map((e) => (
                     <button

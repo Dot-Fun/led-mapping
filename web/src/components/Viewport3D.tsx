@@ -8,6 +8,16 @@ export interface PlaneEditorState {
   normal: [number, number, number]
   d_start: number
   d_end: number
+  focusCenter?: [number, number, number]
+  focusSpan?: number
+}
+
+export interface PaintToolState {
+  active: boolean
+  mode: 'add' | 'erase'
+  radiusPx: number
+  groupLedIds: Set<number>
+  color: string
 }
 
 interface Props {
@@ -23,6 +33,8 @@ interface Props {
   offlineControllerIds: Set<string>
   planeEditor?: PlaneEditorState | null
   onChangePlanes?: (patch: { d_start?: number; d_end?: number }) => void
+  paintTool?: PaintToolState | null
+  onPaintLeds?: (mode: 'add' | 'erase', ids: number[]) => void
 }
 
 // Warm-forward high-contrast palette anchored on dotfun vermilion & gold
@@ -71,8 +83,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   offlineControllerIds,
   planeEditor,
   onChangePlanes,
+  paintTool,
+  onPaintLeds,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null)
+  const brushRingRef = useRef<HTMLDivElement | null>(null)
   const pointsRef = useRef<THREE.Points | null>(null)
   const camGroupRef = useRef<THREE.Group | null>(null)
   const planeGroupRef = useRef<THREE.Group | null>(null)
@@ -93,6 +108,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   planeEditorRef.current = planeEditor
   const onChangePlanesRef = useRef(onChangePlanes)
   onChangePlanesRef.current = onChangePlanes
+  const paintToolRef = useRef<PaintToolState | null | undefined>(paintTool)
+  paintToolRef.current = paintTool
+  const onPaintLedsRef = useRef(onPaintLeds)
+  onPaintLedsRef.current = onPaintLeds
   const requestRenderRef = useRef<() => void>(() => {})
 
   useEffect(() => {
@@ -206,8 +225,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       const n = new THREE.Vector3(...pe.normal)
       if (n.lengthSq() < 1e-8) n.set(0, -1, 0)
       n.normalize()
-      const { center, span } = sceneBoundsRef.current
-      const size = Math.max(0.9, span * 1.15)
+      const center = pe.focusCenter
+        ? new THREE.Vector3(...pe.focusCenter)
+        : sceneBoundsRef.current.center
+      const span = pe.focusSpan ?? sceneBoundsRef.current.span
+      const size = Math.max(0.55, span * 1.15)
       const cDotN = center.dot(n)
       const posA = center.clone().addScaledVector(n, pe.d_start - cDotN)
       const posB = center.clone().addScaledVector(n, pe.d_end - cDotN)
@@ -307,6 +329,55 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const dragVirtualPlane = new THREE.Plane()
     const dragCurPt = new THREE.Vector3()
     let suppressNextClick = false
+    let paintingStroke = false
+    const projVec = new THREE.Vector3()
+
+    const applyBrushAt = (clientX: number, clientY: number) => {
+      const pt = paintToolRef.current
+      const cb = onPaintLedsRef.current
+      const cam = cameraRef.current
+      if (!pt?.active || !cb || !cam) return
+      const rect = renderer.domElement.getBoundingClientRect()
+      const cx = clientX - rect.left
+      const cy = clientY - rect.top
+      const r2 = pt.radiusPx * pt.radiusPx
+      const mapped = visibleLedsRef.current
+      const hitIds: number[] = []
+      for (let i = 0; i < mapped.length; i++) {
+        const led = mapped[i]
+        projVec.set(led.x, led.y, led.z).project(cam)
+        if (projVec.z < -1 || projVec.z > 1) continue
+        const sx = (projVec.x * 0.5 + 0.5) * rect.width
+        const sy = (-projVec.y * 0.5 + 0.5) * rect.height
+        const dx = sx - cx
+        const dy = sy - cy
+        if (dx * dx + dy * dy <= r2) {
+          hitIds.push(led.global_id)
+        }
+      }
+      if (hitIds.length > 0) {
+        cb(pt.mode, hitIds)
+      }
+    }
+
+    const updateBrushRing = (ev: PointerEvent | null) => {
+      const ring = brushRingRef.current
+      const pt = paintToolRef.current
+      if (!ring) return
+      if (!ev || !pt?.active) {
+        ring.style.display = 'none'
+        return
+      }
+      const rect = renderer.domElement.getBoundingClientRect()
+      const d = pt.radiusPx * 2
+      ring.style.display = 'block'
+      ring.style.width = `${d}px`
+      ring.style.height = `${d}px`
+      ring.style.left = `${ev.clientX - rect.left - pt.radiusPx}px`
+      ring.style.top = `${ev.clientY - rect.top - pt.radiusPx}px`
+      ring.style.borderColor = pt.mode === 'erase' ? '#f87171' : pt.color
+      ring.style.background = pt.mode === 'erase' ? 'rgba(248,113,113,0.12)' : 'rgba(56,189,248,0.10)'
+    }
 
     const setPointerFromEvent = (ev: PointerEvent | MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect()
@@ -331,6 +402,21 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       downX = ev.clientX
       downY = ev.clientY
       setPointerFromEvent(ev)
+      const pt = paintToolRef.current
+      if (pt?.active && ev.button === 0) {
+        paintingStroke = true
+        controls.enabled = false
+        suppressNextClick = true
+        updateBrushRing(ev)
+        applyBrushAt(ev.clientX, ev.clientY)
+        try {
+          renderer.domElement.setPointerCapture(ev.pointerId)
+        } catch {
+          // ignore
+        }
+        ev.stopPropagation()
+        return
+      }
       const pe = planeEditorRef.current
       if (pe?.visible && ev.button === 0) {
         const hit = hitTestPlanes()
@@ -363,6 +449,15 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const handlePointerMove = (ev: PointerEvent) => {
       setPointerFromEvent(ev)
+      if (paintToolRef.current?.active) {
+        updateBrushRing(ev)
+        renderer.domElement.style.cursor = 'crosshair'
+        if (paintingStroke) {
+          applyBrushAt(ev.clientX, ev.clientY)
+        }
+        return
+      }
+      updateBrushRing(null)
       if (dragPlaneRole && cameraRef.current) {
         raycaster.setFromCamera(pointer, cameraRef.current)
         if (raycaster.ray.intersectPlane(dragVirtualPlane, dragCurPt)) {
@@ -395,6 +490,16 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
 
     const handlePointerUp = (ev: PointerEvent) => {
+      if (paintingStroke) {
+        paintingStroke = false
+        controls.enabled = true
+        try {
+          renderer.domElement.releasePointerCapture(ev.pointerId)
+        } catch {
+          // ignore
+        }
+        return
+      }
       if (dragPlaneRole) {
         dragPlaneRole = null
         controls.enabled = true
@@ -406,6 +511,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         }
         scheduleFrame()
       }
+    }
+
+    const handlePointerLeave = () => {
+      updateBrushRing(null)
     }
 
     const handleClick = (ev: MouseEvent) => {
@@ -444,6 +553,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     renderer.domElement.addEventListener('pointermove', handlePointerMove)
     renderer.domElement.addEventListener('pointerup', handlePointerUp)
     renderer.domElement.addEventListener('pointercancel', handlePointerUp)
+    renderer.domElement.addEventListener('pointerleave', handlePointerLeave)
     renderer.domElement.addEventListener('click', handleClick)
 
     scheduleFrame()
@@ -470,6 +580,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       renderer.domElement.removeEventListener('pointermove', handlePointerMove)
       renderer.domElement.removeEventListener('pointerup', handlePointerUp)
       renderer.domElement.removeEventListener('pointercancel', handlePointerUp)
+      renderer.domElement.removeEventListener('pointerleave', handlePointerLeave)
       renderer.domElement.removeEventListener('click', handleClick)
       spriteTex.dispose()
       haloGeo.dispose()
@@ -586,6 +697,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   applyLiveRgbDirect.current = (rgb: Uint8Array) => {
     const pts = pointsRef.current
     if (!pts || colorMode !== 'live') return
+    if (paintToolRef.current?.active) return  // keep painted-group overlay crisp while brushing!
     const colAttr = pts.geometry.getAttribute('color') as THREE.BufferAttribute
     const arr = colAttr.array as Float32Array
     const mapped = visibleLedsRef.current
@@ -646,8 +758,21 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     let foundSelected = false
     const liveRgb = liveRgbRef.current
 
+    const paintActive = Boolean(paintTool?.active)
+    const paintColor = new THREE.Color(paintTool?.color || '#38bdf8')
+
     for (let i = 0; i < mapped.length; i++) {
       const led = mapped[i]
+      if (paintActive && paintTool) {
+        if (paintTool.groupLedIds.has(led.global_id)) {
+          colAttr.setXYZ(i, paintColor.r, paintColor.g, paintColor.b)
+        } else if (offlineControllerIds.has(led.controller_id)) {
+          colAttr.setXYZ(i, 0.55, 0.08, 0.08)
+        } else {
+          colAttr.setXYZ(i, 0.16, 0.14, 0.13)
+        }
+        continue
+      }
       if (selectedLedId === led.global_id) {
         colAttr.setXYZ(i, 1.0, 0.98, 0.93)
         if (halo) {
@@ -687,7 +812,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
     colAttr.needsUpdate = true
     requestRenderRef.current()
-  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds])
+  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, paintTool])
 
   // Keep 3D Parallel Planes synchronized with editor state
   useEffect(() => {
@@ -695,5 +820,20 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     requestRenderRef.current()
   }, [planeEditor])
 
-  return <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
+  return (
+    <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: 480 }}>
+      <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
+      <div
+        ref={brushRingRef}
+        style={{
+          display: 'none',
+          position: 'absolute',
+          pointerEvents: 'none',
+          borderRadius: '50%',
+          border: '2px solid #38bdf8',
+          boxShadow: '0 0 10px rgba(56, 189, 248, 0.45)',
+        }}
+      />
+    </div>
+  )
 })

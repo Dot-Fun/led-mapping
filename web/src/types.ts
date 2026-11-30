@@ -144,6 +144,18 @@ export interface PlanePreset {
   params: Record<string, unknown>
 }
 
+export interface LEDGroup {
+  id: string
+  name: string
+  color: string
+  enabled: boolean
+  led_ids: number[]
+  corridor: PlaneCorridor
+  animation: string
+  brightness: number
+  params: Record<string, unknown>
+}
+
 export interface ProjectData {
   name: string
   locked?: boolean
@@ -151,6 +163,7 @@ export interface ProjectData {
   rounds: ScanRound[]
   map_3d: Map3DResult | null
   plane_presets?: PlanePreset[]
+  led_groups?: LEDGroup[]
 }
 
 export interface EffectMeta {

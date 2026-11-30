@@ -330,7 +330,7 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     # ── Synchronized Planar Animations (laser_pulse, aurora_curtain) ──
     if animation == "laser_pulse":
         cycle = (t * 0.65) % 1.0
-        pos = -0.15 + cycle * (1.30 + tail_len)
+        pos = -0.02 + cycle * (1.06 + tail_len)
         behind = pos - u
         head_glow = np.exp(-((behind / 0.035) ** 2))
         in_tail = (behind >= 0.0) & (behind <= tail_len * 1.6)

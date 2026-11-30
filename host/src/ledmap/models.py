@@ -201,6 +201,28 @@ class PlanePreset(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class LEDGroup(BaseModel):
+    """Named painted/boxed 3D LED zone with its own isolated parallel planes & animation."""
+
+    id: str
+    name: str
+    color: str = "#38bdf8"
+    enabled: bool = True
+    led_ids: list[int] = Field(default_factory=list)
+    corridor: PlaneCorridor = Field(default_factory=PlaneCorridor)
+    animation: str = "icy_shooting_stars"
+    brightness: float = 1.0
+    params: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "speed": 1.0,
+            "density": 0.65,
+            "tail": 0.36,
+            "sparkle": 0.35,
+            "ambient": 0.0,
+        }
+    )
+
+
 class ProjectData(BaseModel):
     name: str
     created_at: float
@@ -213,3 +235,4 @@ class ProjectData(BaseModel):
     valid_from_round: dict[int, int] = Field(default_factory=dict)
     patch_start_round: int = 0
     plane_presets: list[PlanePreset] = Field(default_factory=list)
+    led_groups: list[LEDGroup] = Field(default_factory=list)

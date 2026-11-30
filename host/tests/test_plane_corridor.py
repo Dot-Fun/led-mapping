@@ -177,3 +177,135 @@ def test_plane_presets_api_crud_and_activate(tmp_path: Path, monkeypatch) -> Non
     # Delete preset
     r_del = client.delete(f"/api/plane-presets/{saved['id']}")
     assert r_del.status_code == 200 and r_del.json()["presets"] == []
+
+
+def test_multi_group_show_isolation_previews_and_api_crud(tmp_path: Path, monkeypatch) -> None:
+    from ledmap.engine.group_show import effect_group_show
+    from ledmap.models import LEDDescriptor, LEDGroup, Map3DResult, MappedLED3D, PlaneCorridor, WLEDController
+    from ledmap.wled.optimize import remap_project_for_pin_trims
+
+    # 1. Multi-group simultaneous isolation: Group A (Tree, indices 0..19) runs icy stars,
+    #    Group B (Inside, indices 20..39) runs matrix rain, Group C (Disabled, 40..49) stays OFF!
+    n = 50
+    xyz = np.zeros((n, 3), dtype=np.float32)
+    xyz[:20, 1] = np.linspace(1.0, 0.0, 20)
+    xyz[20:40, 1] = np.linspace(1.0, 0.0, 20)
+    xyz[40:, 1] = np.linspace(1.0, 0.0, 10)
+    ctx = EffectContext(
+        scene_name="yard",
+        xyz=xyz,
+        controller_ids=["tree"] * 20 + ["inside"] * 20 + ["bushes"] * 10,
+        controller_names=["PERL4"] * 20 + ["Stairs"] * 20 + ["AMMO15"] * 10,
+        led_indices=np.concatenate([np.arange(20), np.arange(20), np.arange(10)]).astype(np.int32),
+        global_ids=np.arange(n, dtype=np.int32),
+        bus_lengths={"tree": [20], "inside": [20], "bushes": [10]},
+        masks_by_name={},
+        masks_by_id={
+            "tree": np.array([i < 20 for i in range(n)], dtype=bool),
+            "inside": np.array([20 <= i < 40 for i in range(n)], dtype=bool),
+            "bushes": np.array([i >= 40 for i in range(n)], dtype=bool),
+        },
+        groups=[
+            {
+                "id": "g-tree",
+                "name": "Tree",
+                "color": "#38bdf8",
+                "enabled": True,
+                "led_ids": list(range(20)),
+                "corridor": {"normal": [0.0, -1.0, 0.0], "d_start": -1.0, "d_end": 0.0, "clip_outside": True, "feather": 0.02},
+                "animation": "laser_pulse",
+                "brightness": 1.0,
+                "params": {"speed": 1.0, "tail": 0.6},
+            },
+            {
+                "id": "g-inside",
+                "name": "Inside",
+                "color": "#34d399",
+                "enabled": True,
+                "led_ids": list(range(20, 40)),
+                "corridor": {"normal": [0.0, -1.0, 0.0], "d_start": -1.0, "d_end": 0.0, "clip_outside": True, "feather": 0.02},
+                "animation": "plasma_3d",
+                "brightness": 0.8,
+                "params": {"speed": 1.0, "scale": 2.0},
+            },
+            {
+                "id": "g-bushes",
+                "name": "Bushes",
+                "color": "#f59e0b",
+                "enabled": False,
+                "led_ids": list(range(40, 50)),
+                "corridor": {"normal": [0.0, -1.0, 0.0], "d_start": -1.0, "d_end": 0.0, "clip_outside": True, "feather": 0.02},
+                "animation": "plasma_3d",
+                "brightness": 1.0,
+                "params": {"speed": 1.0},
+            },
+        ],
+        state={},
+        dt=0.033,
+    )
+
+    # Step a couple frames so per-group phase enters [0, 1]
+    ctx.dt = 0.1
+    effect_group_show(xyz, 0.2, {}, ctx)
+    rgb = effect_group_show(xyz, 0.4, {}, ctx)
+    assert rgb.shape == (n, 3)
+    assert np.any(rgb[:20] > 0)       # Tree active
+    assert np.any(rgb[20:40] > 0)     # Inside active simultaneously
+    assert np.all(rgb[40:] == 0)      # Disabled Bushes strictly OFF
+
+    # Physical paint preview highlights ONLY the editing group's LEDs
+    rgb_paint = effect_group_show(xyz, 0.4, {"preview_group_id": "g-bushes", "preview_mode": "paint"}, ctx)
+    assert np.all(rgb_paint[:40] == 0)
+    assert np.any(rgb_paint[40:, 0] > 150)
+
+    # Physical planes preview lights ONLY the editing group's Cyan/Coral planes
+    rgb_planes = effect_group_show(xyz, 0.4, {"preview_group_id": "g-tree", "preview_mode": "planes"}, ctx)
+    assert np.all(rgb_planes[20:] == 0)
+    assert int(rgb_planes[0, 2]) > 200  # Cyan Plane A at idx 0
+
+    # 2. Pin-trim remaps LEDGroup.led_ids cleanly when Bus 0 shrinks
+    c1 = WLEDController(id="c1", name="PERL4", ip="192.168.0.113", led_count=10, bus_lengths=[6, 4], online=True)
+    proj = ProjectData(
+        name="groups-test",
+        created_at=time.time(),
+        locked=True,
+        controllers=[c1],
+        led_table=[LEDDescriptor(global_id=i, controller_id="c1", controller_name="PERL4", led_index=i) for i in range(10)],
+        map_3d=Map3DResult(
+            leds=[MappedLED3D(global_id=i, controller_id="c1", controller_name="PERL4", led_index=i, x=0.0, y=float(i) * 0.1, z=0.0, source="measured") for i in range(10)],
+            total_leds=10,
+            measured_count=10,
+        ),
+        led_groups=[LEDGroup(id="g1", name="Tree", led_ids=[0, 1, 5, 6, 7], corridor=PlaneCorridor())],
+    )
+    remap_project_for_pin_trims(proj, {"c1": ([(0, 6), (6, 4)], [4, 4])})
+    # LED 5 dropped (ghost tail), LED 6->4, LED 7->5
+    assert proj.led_groups[0].led_ids == [0, 1, 4, 5]
+
+    # 3. API CRUD + Play works even on a locked scene
+    store = ProjectStore(tmp_path)
+    store.save(proj)
+    settings = StudioSettings(active_project="groups-test")
+    store.save_studio_settings(settings)
+    monkeypatch.setattr(server.state, "store", store)
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state, "studio_settings", settings)
+    client = TestClient(server.app)
+
+    r_create = client.post("/api/groups", json={"name": "Sidewalk", "led_ids": [2, 3], "animation": "matrix_rain"})
+    assert r_create.status_code == 200
+    gid = r_create.json()["group"]["id"]
+
+    r_patch = client.patch(f"/api/groups/{gid}", json={"enabled": False, "brightness": 0.6})
+    assert r_patch.status_code == 200
+    assert r_patch.json()["group"]["enabled"] is False
+    assert r_patch.json()["group"]["brightness"] == 0.6
+
+    r_play = client.post("/api/groups/play")
+    assert r_play.status_code == 200
+    assert r_play.json()["state"]["effect_id"] == "group_show"
+    client.post("/api/effects/stop")
+
+    r_del = client.delete(f"/api/groups/{gid}")
+    assert r_del.status_code == 200
+    assert all(g["id"] != gid for g in r_del.json()["groups"])

@@ -93,6 +93,11 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `POST /api/plane-presets` | Saves/updates a named `PlanePreset` in `ProjectData.plane_presets` (allowed even when scene is locked). |
 | | `POST /api/plane-presets/{preset_id}/activate` | Loads & immediately starts `plane_corridor` with the saved preset's planes, animation, and sliders. |
 | | `DELETE /api/plane-presets/{preset_id}` | Deletes a saved `PlanePreset` from the active scene. |
+| **LED Groups** | `GET /api/groups` | Lists painted `LEDGroup`s (`id`, `name`, `color`, `enabled`, `led_ids`, isolated `corridor`, `animation`, `brightness`, `params`). |
+| | `POST /api/groups` | Creates a new `LEDGroup` (optional starter `led_ids` / `controller_ids`, auto-fits its isolated parallel planes). |
+| | `PATCH /api/groups/{group_id}` | Live-updates group enable/disable, painted `led_ids`, isolated `corridor` planes, `animation`, `brightness`, or `params` and hot-syncs `EffectEngine`. |
+| | `DELETE /api/groups/{group_id}` | Deletes an `LEDGroup`. |
+| | `POST /api/groups/play` | Starts `group_show` to run all enabled groups simultaneously with their own animations & isolated planes. |
 | **Mobile Install / Web Cam** | `GET /api/status` | Lightweight Studio work-state payload (`busy`, `scanning`, `task`, `stage`, `pct`, `message`, `work_seq`, `completion_seq`, `last_completion_status`, `last_completion_message`, `wled_watching`) polled by Android/iOS companions and embedded in `/api/webcam/{register,poll,preview-frame}` so all phones lock action buttons while work is running and play Terran advisor voice announcements on scan start & completion; mutating endpoints return `409 Conflict` while busy. |
 | | `GET /api/audio/{clip_name}` | Serves bundled Terran advisor (`*bleep*` + `speed=1.6` / `atempo=1.5`) voice clips (`scan_started.mp3`, `scan_complete.mp3`) for Studio UI and Safari Web Cam `/cam`. |
 | | `GET /cam` | Standalone zero-install Safari/Browser Web Camera app (served over companion HTTPS `:8443` via auto-generated self-signed cert in `projects/.tls/` so iOS Safari `getUserMedia` works over LAN without an app install). |

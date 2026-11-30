@@ -607,6 +607,10 @@ def remap_project_for_pin_trims(
             old_to_new_gid[g]: r for g, r in project.valid_from_round.items() if g in old_to_new_gid
         }
 
+    # Remap painted LEDGroup global_ids cleanly
+    for grp in project.led_groups:
+        grp.led_ids = [old_to_new_gid[g] for g in grp.led_ids if g in old_to_new_gid]
+
     # Losslessly remap existing map_3d.leds in place (preserving calibrated 3D coords & poses)
     if project.map_3d is not None:
         new_map_leds = []
@@ -713,6 +717,9 @@ def _compact_project_excluding(
         project.valid_from_round = {
             old_to_new_gid[g]: r for g, r in project.valid_from_round.items() if g in old_to_new_gid
         }
+
+    for grp in project.led_groups:
+        grp.led_ids = [old_to_new_gid[g] for g in grp.led_ids if g in old_to_new_gid]
 
     if project.map_3d is not None:
         new_leds = []

@@ -1,0 +1,191 @@
+"""Multi-Group Show Composer — run independent animations & parallel planes per painted LED group."""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from ledmap.engine.plane_corridor import (
+    PLANE_ANIMATIONS,
+    effect_plane_corridor,
+)
+
+GROUP_SHOW_DEFAULTS: dict[str, Any] = {
+    "speed": 1.0,
+    "preview_group_id": "",
+    "preview_mode": "",  # "" | "paint" | "planes"
+}
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    raw = (hex_color or "#38bdf8").strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+        except ValueError:
+            pass
+    return (56, 189, 248)
+
+
+def _sub_context(ctx: Any, sub_pos: np.ndarray, sub_xyz: np.ndarray, grp_state: dict[str, Any], dt: float) -> Any:
+    """Slice EffectContext strictly to one group's mapped LED indices."""
+    from ledmap.engine.effects import EffectContext
+
+    cids = [ctx.controller_ids[int(i)] for i in sub_pos]
+    cnames = [ctx.controller_names[int(i)] for i in sub_pos]
+    lidx = ctx.led_indices[sub_pos]
+    gids = ctx.global_ids[sub_pos]
+    masks_by_id: dict[str, np.ndarray] = {}
+    masks_by_name: dict[str, np.ndarray] = {}
+    for cid in set(cids):
+        masks_by_id[cid] = np.array([x == cid for x in cids], dtype=bool)
+    for cname in set(cnames):
+        masks_by_name[cname] = np.array([x == cname for x in cnames], dtype=bool)
+    return EffectContext(
+        scene_name=ctx.scene_name,
+        xyz=sub_xyz,
+        controller_ids=cids,
+        controller_names=cnames,
+        led_indices=lidx,
+        global_ids=gids,
+        bus_lengths=ctx.bus_lengths,
+        masks_by_name=masks_by_name,
+        masks_by_id=masks_by_id,
+        state=grp_state,
+        dt=dt,
+    )
+
+
+def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -> np.ndarray:
+    """Render every enabled LEDGroup simultaneously with its own isolated corridor & animation."""
+    from ledmap.engine.effects import BUILTIN_EFFECTS
+
+    n = len(xyz)
+    if n == 0 or ctx is None:
+        return np.zeros((n, 3), dtype=np.uint8)
+
+    groups = params.get("groups")
+    if groups is None:
+        groups = getattr(ctx, "groups", None) or []
+    if not groups:
+        return np.zeros((n, 3), dtype=np.uint8)
+
+    # Map global_id -> local index inside ctx.xyz (cached per scene size)
+    st = ctx.state
+    if st.get("_gid_n") != n or "_gid_to_pos" not in st:
+        st["_gid_n"] = n
+        st["_gid_to_pos"] = {int(g): idx for idx, g in enumerate(ctx.global_ids)}
+        st["_sub_cache"] = {}
+        st["_grp_states"] = {}
+        st["_grp_phase"] = {}
+
+    gid_to_pos: dict[int, int] = st["_gid_to_pos"]
+    sub_cache: dict[str, tuple[tuple[int, ...], np.ndarray]] = st["_sub_cache"]
+    grp_states: dict[str, dict[str, Any]] = st["_grp_states"]
+    grp_phase: dict[str, float] = st["_grp_phase"]
+
+    preview_gid = str(params.get("preview_group_id") or "")
+    preview_mode = str(params.get("preview_mode") or "")
+
+    out = np.zeros((n, 3), dtype=np.uint8)
+    base_dt = float(np.clip(getattr(ctx, "dt", 0.033), 0.0, 0.20))
+
+    def _positions_for_group(grp: dict[str, Any]) -> np.ndarray:
+        gid = str(grp.get("id") or "")
+        raw_ids = grp.get("led_ids") or []
+        key = tuple(int(x) for x in raw_ids)
+        cached = sub_cache.get(gid)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        pos = np.array([gid_to_pos[g] for g in key if g in gid_to_pos], dtype=np.int32)
+        sub_cache[gid] = (key, pos)
+        return pos
+
+    # ── Dedicated physical preview mode for the group currently being edited ──
+    if preview_gid and preview_mode in ("paint", "planes"):
+        target = next((g for g in groups if str(g.get("id") or "") == preview_gid), None)
+        if target is None:
+            return out
+        pos = _positions_for_group(target)
+        if len(pos) == 0:
+            return out
+        if preview_mode == "paint":
+            # Light every LED painted into this group in its vivid color (everything else OFF!)
+            r, g_c, b = _hex_to_rgb(str(target.get("color") or "#38bdf8"))
+            # Gentle breathing pulse so it's unmistakable outdoors
+            pulse = 0.82 + 0.18 * float(np.sin(t * 4.5))
+            out[pos] = (
+                int(min(255, r * pulse)),
+                int(min(255, g_c * pulse)),
+                int(min(255, b * pulse)),
+            )
+            return out
+        # preview_mode == "planes": Cyan Start / Coral End slice strictly on THIS group's LEDs!
+        corridor = target.get("corridor") or {}
+        sub_xyz = xyz[pos]
+        g_st = grp_states.setdefault(f"preview:{preview_gid}", {})
+        sub_ctx = _sub_context(ctx, pos, sub_xyz, g_st, base_dt)
+        sub_rgb = effect_plane_corridor(
+            sub_xyz,
+            t,
+            {
+                "normal": corridor.get("normal", [0.0, -1.0, 0.0]),
+                "d_start": float(corridor.get("d_start", -0.35)),
+                "d_end": float(corridor.get("d_end", 0.25)),
+                "clip_outside": True,
+                "preview_planes": True,
+                "controller_ids": [],
+            },
+            sub_ctx,
+        )
+        out[pos] = sub_rgb
+        return out
+
+    # ── Normal Multi-Group Show: composite all enabled groups simultaneously ──
+    for grp in groups:
+        if not grp.get("enabled", True):
+            continue
+        gid = str(grp.get("id") or "")
+        pos = _positions_for_group(grp)
+        if len(pos) == 0:
+            continue
+
+        anim = str(grp.get("animation") or "icy_shooting_stars")
+        g_params = dict(grp.get("params") or {})
+        g_speed = float(g_params.get("speed", 1.0))
+        g_bri = float(np.clip(grp.get("brightness", 1.0), 0.0, 1.0))
+        dt_g = base_dt * max(0.05, g_speed)
+        phase_g = grp_phase.get(gid, 0.0) + dt_g
+        grp_phase[gid] = phase_g
+
+        sub_xyz = xyz[pos]
+        g_st = grp_states.setdefault(gid, {})
+
+        if anim in PLANE_ANIMATIONS:
+            corridor = grp.get("corridor") or {}
+            sub_ctx = _sub_context(ctx, pos, sub_xyz, g_st, dt_g)
+            merged_p = {
+                **g_params,
+                "speed": 1.0,
+                "normal": corridor.get("normal", [0.0, -1.0, 0.0]),
+                "d_start": float(corridor.get("d_start", -0.35)),
+                "d_end": float(corridor.get("d_end", 0.25)),
+                "clip_outside": bool(corridor.get("clip_outside", True)),
+                "feather": float(corridor.get("feather", 0.06)),
+                "controller_ids": [],
+                "animation": anim,
+                "preview_planes": False,
+            }
+            sub_rgb = effect_plane_corridor(sub_xyz, phase_g, merged_p, sub_ctx)
+        else:
+            eff_meta = BUILTIN_EFFECTS.get(anim)
+            if eff_meta is None or anim in ("plane_corridor", "group_show"):
+                eff_meta = BUILTIN_EFFECTS["plasma_3d"]
+            run_p = {**eff_meta.get("defaults", {}), **g_params, "speed": 1.0}
+            sub_rgb = eff_meta["fn"](sub_xyz, phase_g, run_p)
+
+        if g_bri < 0.999:
+            sub_rgb = np.clip(sub_rgb.astype(np.float32) * g_bri, 0, 255).astype(np.uint8)
+        out[pos] = sub_rgb
+
+    return out

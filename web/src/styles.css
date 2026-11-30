@@ -1509,6 +1509,72 @@ button:disabled {
   font-size: 10px;
   color: var(--df-text-muted);
 }
+.groups-studio-card {
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  margin-bottom: 10px;
+}
+.groups-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.group-item {
+  background: rgba(255, 251, 237, 0.035);
+  border: 1px solid rgba(255, 251, 237, 0.09);
+  border-radius: 9px;
+  padding: 6px 8px;
+}
+.group-item.editing {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.06);
+}
+.group-item.disabled {
+  opacity: 0.62;
+}
+.group-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.group-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.group-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.group-meta strong {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-meta small {
+  font-size: 10px;
+  color: var(--df-text-muted);
+}
+.group-editor {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 251, 237, 0.08);
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

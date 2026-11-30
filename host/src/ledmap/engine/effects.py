@@ -25,6 +25,7 @@ class EffectContext:
     bus_lengths: dict[str, list[int]] = field(default_factory=dict)
     masks_by_name: dict[str, np.ndarray] = field(default_factory=dict)
     masks_by_id: dict[str, np.ndarray] = field(default_factory=dict)
+    groups: list[dict[str, Any]] = field(default_factory=list)
     state: dict[str, Any] = field(default_factory=dict)
     dt: float = 0.033
 
@@ -161,10 +162,19 @@ def effect_axis_test(xyz: np.ndarray, _t: float, _params: dict[str, Any]) -> np.
     return (rgb * 255.0).astype(np.uint8)
 
 
+from ledmap.engine.group_show import GROUP_SHOW_DEFAULTS, effect_group_show
 from ledmap.engine.plane_corridor import PLANE_CORRIDOR_DEFAULTS, effect_plane_corridor
 
 
 BUILTIN_EFFECTS: dict[str, dict[str, Any]] = {
+    "group_show": {
+        "id": "group_show",
+        "name": "Multi-Group Show",
+        "description": "Run independent animations and isolated parallel planes simultaneously across painted LED groups.",
+        "fn": effect_group_show,
+        "defaults": dict(GROUP_SHOW_DEFAULTS),
+        "wants_ctx": True,
+    },
     "plane_corridor": {
         "id": "plane_corridor",
         "name": "Parallel Planes Studio",

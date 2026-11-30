@@ -34,6 +34,7 @@ from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_roun
 from ledmap.mapping.scanner import run_scan_round
 from ledmap.models import (
     LEDDescriptor,
+    LEDGroup,
     PlaneCorridor,
     PlanePreset,
     ProjectData,
@@ -287,6 +288,7 @@ class AppState:
             "rounds": rounds_out,
             "map_3d": map_out,
             "plane_presets": [pp.model_dump() for pp in p.plane_presets],
+            "led_groups": [g.model_dump() for g in p.led_groups],
         }
         self._project_summary_cache = summary
         self._project_summary_cache_rev = self.project_rev
@@ -456,8 +458,10 @@ class AppState:
         await self.broadcast({"type": "state_changed", "reason": reason})
 
     def bridge_controller_ids(self) -> set[str]:
+        proj_ids = {c.id for c in self.project.controllers}
         ids = {c.id for c in self.project.controllers if c.bridge_only}
-        ids |= {c.id for c in self.wled.controllers.values() if c.bridge_only}
+        # Only fall back to live WLEDRegistry bridge_only for controllers not yet saved in the project
+        ids |= {c.id for c in self.wled.controllers.values() if c.bridge_only and c.id not in proj_ids}
         return ids
 
     def controller_bus_lengths(self) -> dict[str, list[int]]:
@@ -501,6 +505,7 @@ class AppState:
             self.project.map_3d,
             scene_name=self.project.name,
             scene_effects_dir=scene_effects_dir,
+            groups=[g.model_dump() for g in self.project.led_groups],
         )
         self.bump_project_rev()
 
@@ -2309,6 +2314,184 @@ async def delete_plane_preset(preset_id: str):
     state.bump_project_rev()
     await state.notify_state_changed("plane_presets")
     return {"ok": True, "presets": [pp.model_dump() for pp in state.project.plane_presets]}
+
+
+# ── Painted LED Groups (Per-Zone Isolated Planes & Multi-Group Show) ────────
+
+GROUP_PALETTE = [
+    "#38bdf8",  # ice cyan
+    "#34d399",  # emerald
+    "#f59e0b",  # amber gold
+    "#a78bfa",  # violet
+    "#fb7185",  # coral rose
+    "#2dd4bf",  # teal
+    "#f97316",  # orange
+]
+
+
+class GroupCreateRequest(BaseModel):
+    name: str
+    color: str | None = None
+    led_ids: list[int] = []
+    controller_ids: list[str] = []
+    animation: str = "icy_shooting_stars"
+    corridor: PlaneCorridor | None = None
+
+
+class GroupPatchRequest(BaseModel):
+    name: str | None = None
+    color: str | None = None
+    enabled: bool | None = None
+    led_ids: list[int] | None = None
+    corridor: PlaneCorridor | None = None
+    animation: str | None = None
+    brightness: float | None = None
+    params: dict[str, Any] | None = None
+
+
+def _auto_fit_corridor_for_leds(led_ids: list[int], normal: list[float] | None = None) -> PlaneCorridor:
+    n_arr = np.asarray(normal or [0.0, -1.0, 0.0], dtype=np.float64).reshape(3)
+    n_len = float(np.linalg.norm(n_arr))
+    unit_n = (n_arr / n_len) if n_len > 1e-6 else np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    dots: list[float] = []
+    if state.project.map_3d:
+        id_set = set(led_ids) if led_ids else None
+        for l in state.project.map_3d.leds:
+            if l.source == "unmapped":
+                continue
+            if id_set is not None and l.global_id not in id_set:
+                continue
+            dots.append(float(l.x * unit_n[0] + l.y * unit_n[1] + l.z * unit_n[2]))
+    if len(dots) >= 2:
+        arr = np.sort(np.asarray(dots, dtype=np.float64))
+        d_start = float(arr[int(len(arr) * 0.04)])
+        d_end = float(max(d_start + 0.08, arr[min(len(arr) - 1, int(len(arr) * 0.86))]))
+    else:
+        d_start, d_end = -0.35, 0.25
+    return PlaneCorridor(
+        normal=[round(float(x), 5) for x in unit_n.tolist()],
+        d_start=round(d_start, 4),
+        d_end=round(d_end, 4),
+        clip_outside=True,
+        feather=0.06,
+        controller_ids=[],
+    )
+
+
+def _normalize_corridor(corridor: PlaneCorridor) -> PlaneCorridor:
+    n_arr = np.asarray(corridor.normal, dtype=np.float64).reshape(3)
+    n_len = float(np.linalg.norm(n_arr))
+    unit_n = (n_arr / n_len).tolist() if n_len > 1e-6 else [0.0, -1.0, 0.0]
+    d_start = float(corridor.d_start)
+    d_end = float(corridor.d_end)
+    if d_end <= d_start + 0.02:
+        d_end = d_start + 0.02
+    return PlaneCorridor(
+        normal=[round(float(x), 5) for x in unit_n],
+        d_start=round(d_start, 4),
+        d_end=round(d_end, 4),
+        clip_outside=bool(corridor.clip_outside),
+        feather=float(np.clip(corridor.feather, 0.0, 0.30)),
+        controller_ids=list(corridor.controller_ids or []),
+    )
+
+
+@app.get("/api/groups")
+async def list_groups():
+    return {"groups": [g.model_dump() for g in state.project.led_groups]}
+
+
+@app.post("/api/groups")
+async def create_group(req: GroupCreateRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Group name cannot be empty")
+    slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in name).strip("-") or "group"
+    gid = f"{slug}-{int(time.time() * 1000) % 100000}"
+
+    led_ids = sorted({int(x) for x in req.led_ids})
+    if not led_ids and req.controller_ids:
+        cid_set = set(req.controller_ids)
+        led_ids = sorted(d.global_id for d in state.project.led_table if d.controller_id in cid_set)
+
+    color = req.color or GROUP_PALETTE[len(state.project.led_groups) % len(GROUP_PALETTE)]
+    corridor = (
+        _normalize_corridor(req.corridor)
+        if req.corridor is not None
+        else _auto_fit_corridor_for_leds(led_ids)
+    )
+    grp = LEDGroup(
+        id=gid,
+        name=name,
+        color=color,
+        enabled=True,
+        led_ids=led_ids,
+        corridor=corridor,
+        animation=req.animation or "icy_shooting_stars",
+    )
+    state.project.led_groups.append(grp)
+    state.store.save(state.project)
+    state.engine.set_groups([g.model_dump() for g in state.project.led_groups])
+    state.bump_project_rev()
+    await state.notify_state_changed("groups")
+    return {"ok": True, "group": grp.model_dump(), "groups": [g.model_dump() for g in state.project.led_groups]}
+
+
+@app.patch("/api/groups/{group_id}")
+async def update_group(group_id: str, req: GroupPatchRequest):
+    grp = next((g for g in state.project.led_groups if g.id == group_id), None)
+    if grp is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if req.name is not None and req.name.strip():
+        grp.name = req.name.strip()
+    if req.color is not None and req.color.strip():
+        grp.color = req.color.strip()
+    if req.enabled is not None:
+        grp.enabled = bool(req.enabled)
+    if req.led_ids is not None:
+        grp.led_ids = sorted({int(x) for x in req.led_ids})
+    if req.corridor is not None:
+        grp.corridor = _normalize_corridor(req.corridor)
+    if req.animation is not None and req.animation.strip():
+        grp.animation = req.animation.strip()
+    if req.brightness is not None:
+        grp.brightness = float(np.clip(req.brightness, 0.05, 1.0))
+    if req.params is not None:
+        grp.params = {**grp.params, **req.params}
+
+    state.store.save(state.project)
+    state.engine.set_groups([g.model_dump() for g in state.project.led_groups])
+    state.bump_project_rev()
+    await state.notify_state_changed("groups")
+    return {"ok": True, "group": grp.model_dump(), "groups": [g.model_dump() for g in state.project.led_groups]}
+
+
+@app.delete("/api/groups/{group_id}")
+async def delete_group(group_id: str):
+    before = len(state.project.led_groups)
+    state.project.led_groups = [g for g in state.project.led_groups if g.id != group_id]
+    if len(state.project.led_groups) == before:
+        raise HTTPException(status_code=404, detail="Group not found")
+    state.store.save(state.project)
+    state.engine.set_groups([g.model_dump() for g in state.project.led_groups])
+    state.bump_project_rev()
+    await state.notify_state_changed("groups")
+    return {"ok": True, "groups": [g.model_dump() for g in state.project.led_groups]}
+
+
+@app.post("/api/groups/play")
+async def play_groups_show():
+    await state.stop_paint_hold()
+    state.engine.set_groups([g.model_dump() for g in state.project.led_groups])
+    await state.engine.start(
+        effect_id="group_show",
+        params={"speed": 1.0, "preview_group_id": "", "preview_mode": ""},
+        on_frame_bytes=state.broadcast_bytes,
+        has_ws_clients=lambda: bool(state.ws_clients),
+    )
+    state.schedule_save_effect_settings()
+    await state.broadcast_effect_state()
+    return {"ok": True, "state": state.engine.state_dict()}
 
 
 # ── Wi-Fi / Tailnet Android APK Distribution & QR Codes ────────────────────
