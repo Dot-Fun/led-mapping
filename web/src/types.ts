@@ -127,12 +127,30 @@ export interface ScanRound {
   }>
 }
 
+export interface PlaneCorridor {
+  normal: [number, number, number]
+  d_start: number
+  d_end: number
+  clip_outside: boolean
+  feather: number
+  controller_ids: string[]
+}
+
+export interface PlanePreset {
+  id: string
+  name: string
+  corridor: PlaneCorridor
+  animation: string
+  params: Record<string, unknown>
+}
+
 export interface ProjectData {
   name: string
   locked?: boolean
   controllers: WLEDController[]
   rounds: ScanRound[]
   map_3d: Map3DResult | null
+  plane_presets?: PlanePreset[]
 }
 
 export interface EffectMeta {

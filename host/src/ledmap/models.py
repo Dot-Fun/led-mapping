@@ -177,6 +177,30 @@ class StudioSettings(BaseModel):
     last_online_wled_macs: list[str] = Field(default_factory=list)
 
 
+class PlaneCorridor(BaseModel):
+    normal: list[float] = Field(default_factory=lambda: [0.0, -1.0, 0.0])  # Unit vector: Plane A (Start) -> Plane B (End)
+    d_start: float = -0.35
+    d_end: float = 0.25
+    clip_outside: bool = True
+    feather: float = 0.06
+    controller_ids: list[str] = Field(default_factory=list)
+
+
+class PlanePreset(BaseModel):
+    id: str
+    name: str
+    corridor: PlaneCorridor = Field(default_factory=PlaneCorridor)
+    animation: Literal[
+        "icy_shooting_stars",
+        "matrix_rain",
+        "fire_embers",
+        "prism_comets",
+        "laser_pulse",
+        "aurora_curtain",
+    ] = "icy_shooting_stars"
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class ProjectData(BaseModel):
     name: str
     created_at: float
@@ -188,3 +212,4 @@ class ProjectData(BaseModel):
     effect_settings: SceneEffectSettings | None = None
     valid_from_round: dict[int, int] = Field(default_factory=dict)
     patch_start_round: int = 0
+    plane_presets: list[PlanePreset] = Field(default_factory=list)

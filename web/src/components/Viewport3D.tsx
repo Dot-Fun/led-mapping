@@ -3,6 +3,13 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
 
+export interface PlaneEditorState {
+  visible: boolean
+  normal: [number, number, number]
+  d_start: number
+  d_end: number
+}
+
 interface Props {
   map3d: Map3DResult | null
   liveRgbRef: React.MutableRefObject<Uint8Array | null>
@@ -14,6 +21,8 @@ interface Props {
   showCameras: boolean
   colorMode: 'live' | 'coverage' | 'controller'
   offlineControllerIds: Set<string>
+  planeEditor?: PlaneEditorState | null
+  onChangePlanes?: (patch: { d_start?: number; d_end?: number }) => void
 }
 
 // Warm-forward high-contrast palette anchored on dotfun vermilion & gold
@@ -60,12 +69,19 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   showCameras,
   colorMode,
   offlineControllerIds,
+  planeEditor,
+  onChangePlanes,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const pointsRef = useRef<THREE.Points | null>(null)
   const camGroupRef = useRef<THREE.Group | null>(null)
+  const planeGroupRef = useRef<THREE.Group | null>(null)
   const selectHaloRef = useRef<THREE.Mesh | null>(null)
   const visibleLedsRef = useRef<MappedLED3D[]>([])
+  const sceneBoundsRef = useRef<{ center: THREE.Vector3; span: number }>({
+    center: new THREE.Vector3(0, 0, 0),
+    span: 2.0,
+  })
   const sceneRef = useRef<THREE.Scene | null>(null)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
@@ -73,6 +89,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const selectedIdRef = useRef<number | null>(null)
   const offlineIdsRef = useRef<Set<string>>(offlineControllerIds)
   offlineIdsRef.current = offlineControllerIds
+  const planeEditorRef = useRef<PlaneEditorState | null | undefined>(planeEditor)
+  planeEditorRef.current = planeEditor
+  const onChangePlanesRef = useRef(onChangePlanes)
+  onChangePlanesRef.current = onChangePlanes
   const requestRenderRef = useRef<() => void>(() => {})
 
   useEffect(() => {
@@ -116,6 +136,100 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const camGroup = new THREE.Group()
     scene.add(camGroup)
     camGroupRef.current = camGroup
+
+    // Interactive Parallel Planes (Start/Ceiling = Ice Cyan, End/Floor = Warm Coral)
+    const planeGroup = new THREE.Group()
+    planeGroup.visible = false
+    scene.add(planeGroup)
+    planeGroupRef.current = planeGroup
+
+    const makePlaneRig = (colorHex: number, role: 'start' | 'end') => {
+      const rig = new THREE.Group()
+      rig.userData.planeRole = role
+      const quadGeo = new THREE.PlaneGeometry(1, 1)
+      const quadMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+      const quad = new THREE.Mesh(quadGeo, quadMat)
+      quad.userData.planeRole = role
+      rig.add(quad)
+
+      const borderGeo = new THREE.EdgesGeometry(quadGeo)
+      const borderMat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.92 })
+      const border = new THREE.LineSegments(borderGeo, borderMat)
+      border.userData.planeRole = role
+      rig.add(border)
+
+      // Subtle inner crosshair so tilt & position are easy to read in 3D
+      const crossPts = [
+        new THREE.Vector3(-0.5, 0, 0), new THREE.Vector3(0.5, 0, 0),
+        new THREE.Vector3(0, -0.5, 0), new THREE.Vector3(0, 0.5, 0),
+      ]
+      const crossGeo = new THREE.BufferGeometry().setFromPoints(crossPts)
+      const crossMat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.42 })
+      const cross = new THREE.LineSegments(crossGeo, crossMat)
+      cross.userData.planeRole = role
+      rig.add(cross)
+
+      const orbGeo = new THREE.SphereGeometry(0.055, 16, 16)
+      const orbMat = new THREE.MeshBasicMaterial({ color: colorHex })
+      const orb = new THREE.Mesh(orbGeo, orbMat)
+      orb.userData.planeRole = role
+      rig.add(orb)
+
+      return rig
+    }
+
+    const planeRigA = makePlaneRig(0x38bdf8, 'start')
+    const planeRigB = makePlaneRig(0xff6b35, 'end')
+    const dirArrow = new THREE.ArrowHelper(
+      new THREE.Vector3(0, -1, 0),
+      new THREE.Vector3(0, 0, 0),
+      0.35,
+      0x38bdf8,
+      0.09,
+      0.055
+    )
+    planeGroup.add(planeRigA)
+    planeGroup.add(planeRigB)
+    planeGroup.add(dirArrow)
+    planeGroup.userData.sync = (pe: PlaneEditorState | null | undefined) => {
+      if (!pe || !pe.visible) {
+        planeGroup.visible = false
+        return
+      }
+      planeGroup.visible = true
+      const n = new THREE.Vector3(...pe.normal)
+      if (n.lengthSq() < 1e-8) n.set(0, -1, 0)
+      n.normalize()
+      const { center, span } = sceneBoundsRef.current
+      const size = Math.max(0.9, span * 1.15)
+      const cDotN = center.dot(n)
+      const posA = center.clone().addScaledVector(n, pe.d_start - cDotN)
+      const posB = center.clone().addScaledVector(n, pe.d_end - cDotN)
+      const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), n)
+
+      planeRigA.position.copy(posA)
+      planeRigA.quaternion.copy(quat)
+      planeRigA.children.forEach((ch, idx) => {
+        if (idx < 3) ch.scale.set(size, size, 1)
+      })
+
+      planeRigB.position.copy(posB)
+      planeRigB.quaternion.copy(quat)
+      planeRigB.children.forEach((ch, idx) => {
+        if (idx < 3) ch.scale.set(size, size, 1)
+      })
+
+      const gap = Math.max(0.12, pe.d_end - pe.d_start)
+      dirArrow.position.copy(posA)
+      dirArrow.setDirection(n)
+      dirArrow.setLength(Math.min(gap * 0.85, Math.max(0.25, gap)), 0.09, 0.055)
+    }
 
     // Pulsing vermilion selection halo around the active LED
     const haloGeo = new THREE.RingGeometry(0.032, 0.048, 28)
@@ -186,16 +300,122 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const onSelectCameraRef = { current: onSelectCamera }
     let downX = 0
     let downY = 0
-    const handlePointerDown = (ev: PointerEvent) => {
-      downX = ev.clientX
-      downY = ev.clientY
-    }
-    const handleClick = (ev: MouseEvent) => {
-      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return
-      if (!cameraRef.current) return
+    let dragPlaneRole: 'start' | 'end' | null = null
+    let dragPlaneStartD = 0
+    let dragHitPoint = new THREE.Vector3()
+    let dragNormal = new THREE.Vector3(0, -1, 0)
+    const dragVirtualPlane = new THREE.Plane()
+    const dragCurPt = new THREE.Vector3()
+    let suppressNextClick = false
+
+    const setPointerFromEvent = (ev: PointerEvent | MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect()
       pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1
       pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1
+    }
+
+    const hitTestPlanes = (): { role: 'start' | 'end'; point: THREE.Vector3 } | null => {
+      if (!planeGroup.visible || !cameraRef.current) return null
+      raycaster.setFromCamera(pointer, cameraRef.current)
+      const hits = raycaster.intersectObjects([planeRigA, planeRigB], true)
+      for (const h of hits) {
+        const role = h.object.userData?.planeRole as 'start' | 'end' | undefined
+        if (role === 'start' || role === 'end') {
+          return { role, point: h.point.clone() }
+        }
+      }
+      return null
+    }
+
+    const handlePointerDown = (ev: PointerEvent) => {
+      downX = ev.clientX
+      downY = ev.clientY
+      setPointerFromEvent(ev)
+      const pe = planeEditorRef.current
+      if (pe?.visible && ev.button === 0) {
+        const hit = hitTestPlanes()
+        if (hit && cameraRef.current) {
+          dragPlaneRole = hit.role
+          dragPlaneStartD = hit.role === 'start' ? pe.d_start : pe.d_end
+          dragHitPoint.copy(hit.point)
+          dragNormal.set(...pe.normal)
+          if (dragNormal.lengthSq() < 1e-8) dragNormal.set(0, -1, 0)
+          dragNormal.normalize()
+          const camDir = new THREE.Vector3()
+          cameraRef.current.getWorldDirection(camDir)
+          const side = new THREE.Vector3().crossVectors(camDir, dragNormal)
+          if (side.lengthSq() < 1e-6) side.set(1, 0, 0)
+          const vNorm = new THREE.Vector3().crossVectors(dragNormal, side).normalize()
+          dragVirtualPlane.setFromNormalAndCoplanarPoint(vNorm, dragHitPoint)
+          controls.enabled = false
+          suppressNextClick = true
+          renderer.domElement.style.cursor = 'grabbing'
+          try {
+            renderer.domElement.setPointerCapture(ev.pointerId)
+          } catch {
+            // ignore
+          }
+          ev.stopPropagation()
+          return
+        }
+      }
+    }
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      setPointerFromEvent(ev)
+      if (dragPlaneRole && cameraRef.current) {
+        raycaster.setFromCamera(pointer, cameraRef.current)
+        if (raycaster.ray.intersectPlane(dragVirtualPlane, dragCurPt)) {
+          const delta = dragCurPt.clone().sub(dragHitPoint).dot(dragNormal)
+          const pe = planeEditorRef.current
+          if (pe) {
+            const minGap = 0.04
+            let nextStart = pe.d_start
+            let nextEnd = pe.d_end
+            if (dragPlaneRole === 'start') {
+              nextStart = Math.min(pe.d_end - minGap, dragPlaneStartD + delta)
+              planeGroup.userData.sync({ ...pe, d_start: nextStart })
+              onChangePlanesRef.current?.({ d_start: Math.round(nextStart * 1000) / 1000 })
+            } else {
+              nextEnd = Math.max(pe.d_start + minGap, dragPlaneStartD + delta)
+              planeGroup.userData.sync({ ...pe, d_end: nextEnd })
+              onChangePlanesRef.current?.({ d_end: Math.round(nextEnd * 1000) / 1000 })
+            }
+            scheduleFrame()
+          }
+        }
+        return
+      }
+      if (planeGroup.visible) {
+        const hover = hitTestPlanes()
+        renderer.domElement.style.cursor = hover ? 'ns-resize' : ''
+      } else if (renderer.domElement.style.cursor) {
+        renderer.domElement.style.cursor = ''
+      }
+    }
+
+    const handlePointerUp = (ev: PointerEvent) => {
+      if (dragPlaneRole) {
+        dragPlaneRole = null
+        controls.enabled = true
+        renderer.domElement.style.cursor = ''
+        try {
+          renderer.domElement.releasePointerCapture(ev.pointerId)
+        } catch {
+          // ignore
+        }
+        scheduleFrame()
+      }
+    }
+
+    const handleClick = (ev: MouseEvent) => {
+      if (suppressNextClick) {
+        suppressNextClick = false
+        return
+      }
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return
+      if (!cameraRef.current) return
+      setPointerFromEvent(ev)
       raycaster.setFromCamera(pointer, cameraRef.current)
 
       // Check camera frustums first when cameras are visible so clicking a cone selects that camera shot
@@ -221,6 +441,9 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       }
     }
     renderer.domElement.addEventListener('pointerdown', handlePointerDown)
+    renderer.domElement.addEventListener('pointermove', handlePointerMove)
+    renderer.domElement.addEventListener('pointerup', handlePointerUp)
+    renderer.domElement.addEventListener('pointercancel', handlePointerUp)
     renderer.domElement.addEventListener('click', handleClick)
 
     scheduleFrame()
@@ -244,6 +467,9 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       controls.removeEventListener('end', onControlEnd)
       ro.disconnect()
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown)
+      renderer.domElement.removeEventListener('pointermove', handlePointerMove)
+      renderer.domElement.removeEventListener('pointerup', handlePointerUp)
+      renderer.domElement.removeEventListener('pointercancel', handlePointerUp)
       renderer.domElement.removeEventListener('click', handleClick)
       spriteTex.dispose()
       haloGeo.dispose()
@@ -286,6 +512,24 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const mapped = map3d.leds.filter((l) => l.source !== 'unmapped')
     visibleLedsRef.current = mapped
+
+    if (mapped.length > 0) {
+      let minX = Infinity, minY = Infinity, minZ = Infinity
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+      for (const l of mapped) {
+        if (l.x < minX) minX = l.x
+        if (l.y < minY) minY = l.y
+        if (l.z < minZ) minZ = l.z
+        if (l.x > maxX) maxX = l.x
+        if (l.y > maxY) maxY = l.y
+        if (l.z > maxZ) maxZ = l.z
+      }
+      sceneBoundsRef.current = {
+        center: new THREE.Vector3((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5),
+        span: Math.max(0.6, maxX - minX, maxY - minY, maxZ - minZ),
+      }
+    }
+    planeGroupRef.current?.userData.sync?.(planeEditorRef.current)
 
     const positions = new Float32Array(mapped.length * 3)
     const colors = new Float32Array(mapped.length * 3)
@@ -444,6 +688,12 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     colAttr.needsUpdate = true
     requestRenderRef.current()
   }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds])
+
+  // Keep 3D Parallel Planes synchronized with editor state
+  useEffect(() => {
+    planeGroupRef.current?.userData.sync?.(planeEditor)
+    requestRenderRef.current()
+  }, [planeEditor])
 
   return <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
 })

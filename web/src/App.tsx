@@ -78,6 +78,9 @@ export default function App() {
 
   const [controllers, setControllers] = useState<WLEDController[]>([])
   const [wledWatching, setWledWatching] = useState(true)
+  const [showPlanes, setShowPlanes] = useState(true)
+  const [planePresetName, setPlanePresetName] = useState('')
+  const [planeSaving, setPlaneSaving] = useState(false)
   const [wledDiags, setWledDiags] = useState<Record<string, WLEDDiagnostics>>({})
   const [diagLoading, setDiagLoading] = useState(false)
   const [optimizingId, setOptimizingId] = useState<string | null>(null)
@@ -975,6 +978,158 @@ export default function App() {
   const optimizedCount = diagList.filter((d) => d.optimized).length
   const pipPausedForFx = autoPausePip && Boolean(effState?.running)
 
+  const isPlaneMode = effState?.effect_id === 'plane_corridor'
+  const planeNormal = useMemo<[number, number, number]>(() => {
+    const raw = effState?.params?.normal
+    if (Array.isArray(raw) && raw.length === 3) {
+      const a = Number(raw[0]) || 0
+      const b = Number(raw[1]) || 0
+      const c = Number(raw[2]) || 0
+      const len = Math.hypot(a, b, c)
+      if (len > 1e-6) return [a / len, b / len, c / len]
+    }
+    return [0, -1, 0]
+  }, [effState?.params?.normal])
+  const planeDStart = Number(effState?.params?.d_start ?? -0.35)
+  const planeDEnd = Number(effState?.params?.d_end ?? 0.25)
+  const planeClipOutside = effState?.params?.clip_outside !== false
+  const planePreview = Boolean(effState?.params?.preview_planes)
+  const planeAnimation = String(effState?.params?.animation ?? 'icy_shooting_stars')
+  const planeCtrlIds: string[] = Array.isArray(effState?.params?.controller_ids)
+    ? (effState?.params?.controller_ids as string[])
+    : []
+
+  const planeEditor = useMemo(() => {
+    if (!isPlaneMode || !showPlanes) return null
+    return {
+      visible: true,
+      normal: planeNormal,
+      d_start: planeDStart,
+      d_end: planeDEnd,
+    }
+  }, [isPlaneMode, showPlanes, planeNormal, planeDStart, planeDEnd])
+
+  const updatePlaneParams = useCallback(
+    (patch: Record<string, unknown>) => {
+      setEffState((prev) => {
+        if (!prev) return prev
+        const params = { ...prev.params, ...patch }
+        queueEffectUpdate({ params })
+        return { ...prev, params }
+      })
+    },
+    [queueEffectUpdate]
+  )
+
+  const autoFitPlanes = useCallback(
+    (overrideNormal?: [number, number, number], overrideCtrlIds?: string[]) => {
+      if (!map3d) return
+      const n = overrideNormal || planeNormal
+      const cids = overrideCtrlIds ?? planeCtrlIds
+      const cidSet = cids.length > 0 ? new Set(cids) : null
+      const dots: number[] = []
+      for (const l of map3d.leds) {
+        if (l.source === 'unmapped') continue
+        if (cidSet && !cidSet.has(l.controller_id)) continue
+        dots.push(l.x * n[0] + l.y * n[1] + l.z * n[2])
+      }
+      if (dots.length < 2) return
+      dots.sort((a, b) => a - b)
+      const pLo = dots[Math.floor(dots.length * 0.04)]
+      const pHi = dots[Math.min(dots.length - 1, Math.floor(dots.length * 0.84))]
+      const dStart = Math.round(pLo * 1000) / 1000
+      const dEnd = Math.round(Math.max(pLo + 0.08, pHi) * 1000) / 1000
+      updatePlaneParams({
+        ...(overrideNormal ? { normal: overrideNormal } : {}),
+        ...(overrideCtrlIds !== undefined ? { controller_ids: overrideCtrlIds } : {}),
+        d_start: dStart,
+        d_end: dEnd,
+      })
+    },
+    [map3d, planeNormal, planeCtrlIds, updatePlaneParams]
+  )
+
+  const planePitchDeg = Math.round((Math.asin(Math.max(-1, Math.min(1, planeNormal[1]))) * 180) / Math.PI)
+  const planeYawDeg = Math.round((Math.atan2(planeNormal[2], planeNormal[0]) * 180) / Math.PI)
+
+  const setPlanePitchYaw = useCallback(
+    (pitchDeg: number, yawDeg: number) => {
+      const pr = (pitchDeg * Math.PI) / 180
+      const yr = (yawDeg * Math.PI) / 180
+      const cp = Math.cos(pr)
+      const nextN: [number, number, number] = [
+        Math.round(cp * Math.cos(yr) * 10000) / 10000,
+        Math.round(Math.sin(pr) * 10000) / 10000,
+        Math.round(cp * Math.sin(yr) * 10000) / 10000,
+      ]
+      autoFitPlanes(nextN)
+    },
+    [autoFitPlanes]
+  )
+
+  const handleSavePlanePreset = useCallback(async () => {
+    const trimmed = planePresetName.trim()
+    if (!trimmed) {
+      notify('error', 'Enter a preset name first.')
+      return
+    }
+    setPlaneSaving(true)
+    try {
+      const extraParams: Record<string, unknown> = {}
+      for (const k of ['speed', 'density', 'tail', 'sparkle', 'ambient']) {
+        if (effState?.params?.[k] !== undefined) extraParams[k] = effState.params[k]
+      }
+      await apiPost('/api/plane-presets', {
+        name: trimmed,
+        corridor: {
+          normal: planeNormal,
+          d_start: planeDStart,
+          d_end: planeDEnd,
+          clip_outside: planeClipOutside,
+          feather: Number(effState?.params?.feather ?? 0.06),
+          controller_ids: planeCtrlIds,
+        },
+        animation: planeAnimation,
+        params: extraParams,
+      })
+      setPlanePresetName('')
+      notify('celebrate', `Saved preset "${trimmed}" to ${project?.name || 'scene'}.`)
+      projectRevRef.current = -1
+      await refreshAll()
+    } catch (e) {
+      notify('error', `Failed to save preset: ${String(e)}`)
+    } finally {
+      setPlaneSaving(false)
+    }
+  }, [
+    planePresetName,
+    effState,
+    planeNormal,
+    planeDStart,
+    planeDEnd,
+    planeClipOutside,
+    planeCtrlIds,
+    planeAnimation,
+    project?.name,
+    notify,
+    refreshAll,
+  ])
+
+  const planeBoundsRange = useMemo(() => {
+    if (!map3d) return { min: -2.0, max: 2.0 }
+    let lo = Infinity
+    let hi = -Infinity
+    for (const l of map3d.leds) {
+      if (l.source === 'unmapped') continue
+      const d = l.x * planeNormal[0] + l.y * planeNormal[1] + l.z * planeNormal[2]
+      if (d < lo) lo = d
+      if (d > hi) hi = d
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: -2.0, max: 2.0 }
+    const pad = Math.max(0.25, (hi - lo) * 0.25)
+    return { min: Math.floor((lo - pad) * 100) / 100, max: Math.ceil((hi + pad) * 100) / 100 }
+  }, [map3d, planeNormal])
+
   return (
     <div className="stage-root">
       {/* FULL-BLEED 3D STAGE */}
@@ -990,6 +1145,8 @@ export default function App() {
           showCameras={showCameras}
           colorMode={colorMode}
           offlineControllerIds={offlineControllerIds}
+          planeEditor={planeEditor}
+          onChangePlanes={updatePlaneParams}
         />
       </div>
 
@@ -1257,6 +1414,210 @@ export default function App() {
                   ))}
                 </div>
 
+                {effState && isPlaneMode && (
+                  <div className="card-block plane-studio-card">
+                    <div className="section-label">Parallel Planes · Drag Cyan / Coral in 3D</div>
+                    <div className="inline-btns">
+                      <button
+                        className={`mini-btn ${showPlanes ? 'primary' : ''}`}
+                        onClick={() => setShowPlanes((v) => !v)}
+                      >
+                        {showPlanes ? '3D Planes: ON' : '3D Planes: OFF'}
+                      </button>
+                      <button
+                        className={`mini-btn ${planePreview ? 'primary' : ''}`}
+                        title="Light Plane A Cyan, Plane B Coral, inside dim white, outside OFF on your real lights"
+                        onClick={() => updatePlaneParams({ preview_planes: !planePreview })}
+                      >
+                        {planePreview ? 'Previewing on Lights' : 'Preview on Lights'}
+                      </button>
+                      <button
+                        className={`mini-btn ${planeClipOutside ? 'primary' : ''}`}
+                        onClick={() => updatePlaneParams({ clip_outside: !planeClipOutside })}
+                      >
+                        {planeClipOutside ? 'Clip: ON' : 'Clip: OFF'}
+                      </button>
+                    </div>
+
+                    <div className="tiny muted" style={{ marginTop: 6, marginBottom: 4 }}>Animation between planes</div>
+                    <div className="plane-anim-grid">
+                      {[
+                        { id: 'icy_shooting_stars', label: 'Icy Stars' },
+                        { id: 'matrix_rain', label: 'Matrix Rain' },
+                        { id: 'fire_embers', label: 'Fire Embers' },
+                        { id: 'prism_comets', label: 'Prism Comets' },
+                        { id: 'laser_pulse', label: 'Laser Pulse' },
+                        { id: 'aurora_curtain', label: 'Aurora' },
+                      ].map((a) => (
+                        <button
+                          key={a.id}
+                          className={`mini-btn ${planeAnimation === a.id && !planePreview ? 'primary' : ''}`}
+                          onClick={() => updatePlaneParams({ animation: a.id, preview_planes: false })}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>Orientation &amp; Fit</div>
+                    <div className="inline-btns">
+                      <button className="mini-btn" onClick={() => autoFitPlanes([0, -1, 0])}>↓ Top→Bot</button>
+                      <button className="mini-btn" onClick={() => autoFitPlanes([0, 1, 0])}>↑ Bot→Top</button>
+                      <button className="mini-btn" onClick={() => autoFitPlanes([1, 0, 0])}>→ L→R</button>
+                      <button className="mini-btn" onClick={() => autoFitPlanes([0, 0, 1])}>↗ Front→Back</button>
+                      <button
+                        className="mini-btn"
+                        onClick={() => {
+                          const flipped: [number, number, number] = [-planeNormal[0], -planeNormal[1], -planeNormal[2]]
+                          updatePlaneParams({
+                            normal: flipped,
+                            d_start: Math.round(-planeDEnd * 1000) / 1000,
+                            d_end: Math.round(-planeDStart * 1000) / 1000,
+                          })
+                        }}
+                      >
+                        ⇄ Flip
+                      </button>
+                      <button className="mini-btn" onClick={() => autoFitPlanes()}>Auto-Fit</button>
+                    </div>
+
+                    <label className="slider-row" style={{ marginTop: 6 }}>
+                      <span style={{ color: '#7dd3fc' }}>Plane A (Start)</span>
+                      <strong>{planeDStart.toFixed(2)}</strong>
+                      <input
+                        type="range"
+                        min={planeBoundsRange.min}
+                        max={Math.max(planeBoundsRange.min + 0.05, planeDEnd - 0.04)}
+                        step={0.01}
+                        value={planeDStart}
+                        onChange={(ev) => updatePlaneParams({ d_start: parseFloat(ev.target.value) })}
+                      />
+                    </label>
+                    <label className="slider-row">
+                      <span style={{ color: '#fdba74' }}>Plane B (End)</span>
+                      <strong>{planeDEnd.toFixed(2)}</strong>
+                      <input
+                        type="range"
+                        min={Math.min(planeBoundsRange.max - 0.05, planeDStart + 0.04)}
+                        max={planeBoundsRange.max}
+                        step={0.01}
+                        value={planeDEnd}
+                        onChange={(ev) => updatePlaneParams({ d_end: parseFloat(ev.target.value) })}
+                      />
+                    </label>
+                    <label className="slider-row">
+                      <span>Tilt Pitch</span>
+                      <strong>{planePitchDeg}°</strong>
+                      <input
+                        type="range"
+                        min={-90}
+                        max={90}
+                        step={1}
+                        value={planePitchDeg}
+                        onChange={(ev) => setPlanePitchYaw(parseFloat(ev.target.value), planeYawDeg)}
+                      />
+                    </label>
+                    <label className="slider-row">
+                      <span>Rotate Yaw</span>
+                      <strong>{planeYawDeg}°</strong>
+                      <input
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={2}
+                        value={planeYawDeg}
+                        onChange={(ev) => setPlanePitchYaw(planePitchDeg, parseFloat(ev.target.value))}
+                      />
+                    </label>
+
+                    {project && project.controllers.length > 0 && (
+                      <>
+                        <div className="tiny muted" style={{ marginTop: 6, marginBottom: 4 }}>Target Boxes</div>
+                        <div className="plane-ctrl-chips">
+                          <button
+                            className={`mini-btn ${planeCtrlIds.length === 0 ? 'primary' : ''}`}
+                            onClick={() => autoFitPlanes(undefined, [])}
+                          >
+                            All
+                          </button>
+                          {project.controllers
+                            .filter((c) => (mappedCountByCtrl[c.id] || 0) > 0)
+                            .map((c) => {
+                              const on = planeCtrlIds.includes(c.id)
+                              return (
+                                <button
+                                  key={c.id}
+                                  className={`mini-btn ${on ? 'primary' : ''}`}
+                                  onClick={() => {
+                                    const next = on
+                                      ? planeCtrlIds.filter((id) => id !== c.id)
+                                      : [...planeCtrlIds, c.id]
+                                    autoFitPlanes(undefined, next)
+                                  }}
+                                >
+                                  {c.name.split(' ')[0]}
+                                </button>
+                              )
+                            })}
+                        </div>
+                      </>
+                    )}
+
+                    <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>
+                      Saved Scene Presets ({project?.plane_presets?.length ?? 0})
+                    </div>
+                    <div className="plane-preset-save-row">
+                      <input
+                        type="text"
+                        placeholder="Preset name (e.g. Tree Icy Stars)"
+                        value={planePresetName}
+                        onChange={(ev) => setPlanePresetName(ev.target.value)}
+                        onKeyDown={(ev) => {
+                          if (ev.key === 'Enter') void handleSavePlanePreset()
+                        }}
+                      />
+                      <button
+                        className="mini-btn primary"
+                        disabled={planeSaving}
+                        onClick={() => void handleSavePlanePreset()}
+                      >
+                        {planeSaving ? '...' : 'Save'}
+                      </button>
+                    </div>
+                    {project?.plane_presets && project.plane_presets.length > 0 && (
+                      <div className="plane-preset-list">
+                        {project.plane_presets.map((pp) => (
+                          <div key={pp.id} className="plane-preset-row">
+                            <button
+                              className="plane-preset-load"
+                              onClick={async () => {
+                                const res = await apiPost(`/api/plane-presets/${encodeURIComponent(pp.id)}/activate`)
+                                setEffState(res.state)
+                                setShowPlanes(true)
+                                notify('info', `Loaded preset "${pp.name}"`)
+                              }}
+                            >
+                              <strong>{pp.name}</strong>
+                              <small>{pp.animation.replace(/_/g, ' ')}</small>
+                            </button>
+                            <button
+                              className="icon-btn"
+                              title="Delete preset"
+                              onClick={async () => {
+                                await fetch(`/api/plane-presets/${encodeURIComponent(pp.id)}`, { method: 'DELETE' })
+                                projectRevRef.current = -1
+                                await refreshAll()
+                              }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {effState && (
                   <div className="card-block">
                     <div className="section-label">Live Parameters</div>
@@ -1296,8 +1657,9 @@ export default function App() {
                     {(() => {
                       const activeMeta = effects.find((ef) => ef.id === effState.effect_id)
                       if (!activeMeta) return null
+                      const skipKeys = new Set(['speed', 'd_start', 'd_end', 'feather'])
                       return Object.entries(activeMeta.defaults)
-                        .filter(([k, v]) => k !== 'speed' && typeof v === 'number')
+                        .filter(([k, v]) => !skipKeys.has(k) && typeof v === 'number')
                         .map(([k, defVal]) => {
                           const numDef = Number(defVal)
                           const cur = Number(effState.params[k] ?? numDef)

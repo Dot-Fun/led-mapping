@@ -32,7 +32,15 @@ from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
 from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
-from ledmap.models import LEDDescriptor, ProjectData, SceneEffectSettings, StudioSettings, WLEDController
+from ledmap.models import (
+    LEDDescriptor,
+    PlaneCorridor,
+    PlanePreset,
+    ProjectData,
+    SceneEffectSettings,
+    StudioSettings,
+    WLEDController,
+)
 from ledmap.storage import ProjectStore
 from ledmap.wled.announcer import WLEDAnnouncer
 from ledmap.wled.ddp import DDPStreamer
@@ -278,6 +286,7 @@ class AppState:
             "led_count": len(p.led_table),
             "rounds": rounds_out,
             "map_3d": map_out,
+            "plane_presets": [pp.model_dump() for pp in p.plane_presets],
         }
         self._project_summary_cache = summary
         self._project_summary_cache_rev = self.project_rev
@@ -2200,6 +2209,106 @@ async def stop_effect(blackout: bool = False):
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
+
+
+# ── Parallel Planes Presets (Per-Scene Saved 3D Corridors) ──────────────────
+
+class PlanePresetSaveRequest(BaseModel):
+    id: str | None = None
+    name: str
+    corridor: PlaneCorridor
+    animation: str = "icy_shooting_stars"
+    params: dict[str, Any] = {}
+
+
+@app.get("/api/plane-presets")
+async def list_plane_presets():
+    return {"presets": [pp.model_dump() for pp in state.project.plane_presets]}
+
+
+@app.post("/api/plane-presets")
+async def save_plane_preset(req: PlanePresetSaveRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Preset name cannot be empty")
+    pid = (req.id or "").strip()
+    if not pid:
+        slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in name).strip("-") or "preset"
+        pid = f"{slug}-{int(time.time() * 1000) % 100000}"
+
+    # Normalize corridor normal vector cleanly
+    norm_arr = np.asarray(req.corridor.normal, dtype=np.float64).reshape(3)
+    norm_len = float(np.linalg.norm(norm_arr))
+    unit_n = (norm_arr / norm_len).tolist() if norm_len > 1e-6 else [0.0, -1.0, 0.0]
+    d_start = float(req.corridor.d_start)
+    d_end = float(req.corridor.d_end)
+    if d_end <= d_start + 0.02:
+        d_end = d_start + 0.02
+
+    clean_corridor = PlaneCorridor(
+        normal=[round(float(x), 5) for x in unit_n],
+        d_start=round(d_start, 4),
+        d_end=round(d_end, 4),
+        clip_outside=bool(req.corridor.clip_outside),
+        feather=float(np.clip(req.corridor.feather, 0.0, 0.30)),
+        controller_ids=list(req.corridor.controller_ids or []),
+    )
+    preset = PlanePreset(
+        id=pid,
+        name=name,
+        corridor=clean_corridor,
+        animation=req.animation,  # type: ignore[arg-type]
+        params=dict(req.params or {}),
+    )
+    existing_idx = next((i for i, pp in enumerate(state.project.plane_presets) if pp.id == pid), None)
+    if existing_idx is not None:
+        state.project.plane_presets[existing_idx] = preset
+    else:
+        state.project.plane_presets.append(preset)
+    state.store.save(state.project)
+    state.bump_project_rev()
+    await state.notify_state_changed("plane_presets")
+    return {"ok": True, "preset": preset.model_dump(), "presets": [pp.model_dump() for pp in state.project.plane_presets]}
+
+
+@app.post("/api/plane-presets/{preset_id}/activate")
+async def activate_plane_preset(preset_id: str):
+    preset = next((pp for pp in state.project.plane_presets if pp.id == preset_id), None)
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Plane preset not found")
+    await state.stop_paint_hold()
+    merged_params = {
+        **preset.params,
+        "normal": list(preset.corridor.normal),
+        "d_start": preset.corridor.d_start,
+        "d_end": preset.corridor.d_end,
+        "clip_outside": preset.corridor.clip_outside,
+        "feather": preset.corridor.feather,
+        "controller_ids": list(preset.corridor.controller_ids),
+        "animation": preset.animation,
+        "preview_planes": False,
+    }
+    await state.engine.start(
+        effect_id="plane_corridor",
+        params=merged_params,
+        on_frame_bytes=state.broadcast_bytes,
+        has_ws_clients=lambda: bool(state.ws_clients),
+    )
+    state.schedule_save_effect_settings()
+    await state.broadcast_effect_state()
+    return {"ok": True, "preset": preset.model_dump(), "state": state.engine.state_dict()}
+
+
+@app.delete("/api/plane-presets/{preset_id}")
+async def delete_plane_preset(preset_id: str):
+    before = len(state.project.plane_presets)
+    state.project.plane_presets = [pp for pp in state.project.plane_presets if pp.id != preset_id]
+    if len(state.project.plane_presets) == before:
+        raise HTTPException(status_code=404, detail="Plane preset not found")
+    state.store.save(state.project)
+    state.bump_project_rev()
+    await state.notify_state_changed("plane_presets")
+    return {"ok": True, "presets": [pp.model_dump() for pp in state.project.plane_presets]}
 
 
 # ── Wi-Fi / Tailnet Android APK Distribution & QR Codes ────────────────────

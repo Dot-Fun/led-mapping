@@ -161,7 +161,18 @@ def effect_axis_test(xyz: np.ndarray, _t: float, _params: dict[str, Any]) -> np.
     return (rgb * 255.0).astype(np.uint8)
 
 
+from ledmap.engine.plane_corridor import PLANE_CORRIDOR_DEFAULTS, effect_plane_corridor
+
+
 BUILTIN_EFFECTS: dict[str, dict[str, Any]] = {
+    "plane_corridor": {
+        "id": "plane_corridor",
+        "name": "Parallel Planes Studio",
+        "description": "Drag 2 parallel 3D planes (Ceiling/Floor) to clip & run shooting stars, rain, embers, or beams between them.",
+        "fn": effect_plane_corridor,
+        "defaults": dict(PLANE_CORRIDOR_DEFAULTS),
+        "wants_ctx": True,
+    },
     "sweep_plane": {
         "id": "sweep_plane",
         "name": "3D Sweeping Plane",

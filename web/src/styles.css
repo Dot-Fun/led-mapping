@@ -1448,6 +1448,67 @@ button:disabled {
   color: var(--df-gold);
   border: 1px solid rgba(233, 207, 119, 0.35);
 }
+.plane-studio-card {
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+.plane-anim-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+.plane-ctrl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.plane-preset-save-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.plane-preset-save-row input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(255, 251, 237, 0.05);
+  border: 1px solid rgba(255, 251, 237, 0.12);
+  border-radius: 7px;
+  color: var(--df-text);
+  padding: 5px 8px;
+  font-size: 11px;
+}
+.plane-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.plane-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(255, 251, 237, 0.04);
+  border: 1px solid rgba(255, 251, 237, 0.09);
+  border-radius: 7px;
+  padding: 4px 6px;
+}
+.plane-preset-load {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: none;
+  border: none;
+  color: var(--df-text);
+  cursor: pointer;
+  padding: 2px 4px;
+  text-align: left;
+}
+.plane-preset-load strong {
+  font-size: 11px;
+}
+.plane-preset-load small {
+  font-size: 10px;
+  color: var(--df-text-muted);
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,
