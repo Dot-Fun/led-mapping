@@ -191,7 +191,11 @@ if not already:
 else:
     print(f"{app_name} is already pinned to Dock.")
 PY
-  killall Dock >/dev/null 2>&1 || true
+  CACHE_DIR="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+  if [[ -n "$CACHE_DIR" ]]; then
+    rm -rf "${CACHE_DIR}com.apple.dock.iconcache" "${CACHE_DIR}com.apple.iconservices"* 2>/dev/null || true
+  fi
+  killall Dock iconservicesagent >/dev/null 2>&1 || killall Dock >/dev/null 2>&1 || true
 fi
 
 echo "Installed: $APP_DIR"
