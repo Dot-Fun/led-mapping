@@ -110,6 +110,7 @@ EOF
 echo -n "APPL????" > "$APP_DIR/Contents/PkgInfo"
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+touch "$APP_DIR"
 
 # Register with LaunchServices so Finder / Spotlight / Dock pick up the icon immediately
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
