@@ -157,6 +157,7 @@ Every subsystem has one owning reference doc under `docs/` (and [`AGENTS.md`](AG
 - **[`docs/targeting-and-3d-solver.md`](docs/targeting-and-3d-solver.md)**—Ternary ECC codebook, Decode-First NNLS unmixing, multi-round 3D pose solver, Strip Viterbi DP, robust `Sim(3)` cross-zone stitching, post-merge spike/singleton filtering, anchored patch solver, sparse BA, and auto-leveling.
 - **[`docs/hardware-and-fleet.md`](docs/hardware-and-fleet.md)**—Camera HTTP/MJPEG protocol & origin hardening, discovery transports, Android Camera2, native `ios-cam` & Safari HTTPS Web Cam, `macos-cam`, 3-tier lock-aware WLED discovery & voice announcer, latch-aligned WLED DDP streaming, WLED optimizer & pin trimming, and `ledmap-rt`.
 - **[`docs/api-and-ui.md`](docs/api-and-ui.md)**—FastAPI REST/WebSocket contract, scene locking/duplication/patching, multi-scene storage & persistent settings, Tailscale grants authorization boundary, custom Python shaders, and the Three.js Studio UI.
+- **[`.agents/skills/wled-remap-and-trim/SKILL.md`](.agents/skills/wled-remap-and-trim/SKILL.md)**—Reusable, venue-agnostic agent skill for onboarding a new WLED box or split strand (`1000`/pin probe → `patch_update` + Paint Unmapped RED loop → human-gated exact physical pin trim).
 
 Verify every component you touch:
 
