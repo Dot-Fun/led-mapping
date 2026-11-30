@@ -146,6 +146,7 @@ export default function App() {
   const brandClicksRef = useRef<number>(0)
   const mottoIdxRef = useRef<number>(0)
   const projectRevRef = useRef<number>(-1)
+  const serverBootIdRef = useRef<string | null>(null)
   const sfxRef = useRef<boolean>(sfxEnabled)
 
   useEffect(() => {
@@ -323,6 +324,13 @@ export default function App() {
           } else if (msg.type === 'ui_settings' && msg.settings) {
             applyStudioSettings(msg.settings)
           } else if (msg.type === 'sync_status') {
+            if (typeof msg.server_boot_id === 'string' && msg.server_boot_id) {
+              if (serverBootIdRef.current && serverBootIdRef.current !== msg.server_boot_id) {
+                window.location.reload()
+                return
+              }
+              serverBootIdRef.current = msg.server_boot_id
+            }
             if (msg.scanning && msg.scan_progress) {
               applyProgress(msg.scan_progress)
             } else {

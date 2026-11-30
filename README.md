@@ -63,6 +63,16 @@ Start the macOS camera bridge (`:8781`), FastAPI backend (`:8780` + `:8443`), an
 
 Then open `http://localhost:5173`. Studio auto-discovers WLED controllers (passive mDNS + `/json/nodes` gossip), local macOS cameras over `:8781`, and phone cameras over mDNS (`_ledcam._tcp`), UDP broadcast (`:8089`), USB ADB, or HTTPS Web Cam (`/cam`).
 
+### macOS Dock Launcher & Start-on-Boot Service
+
+Install the native macOS Dock launcher (`~/Applications/LED Mapping Studio.app`) and background `launchd` service (`co.dotfun.led-mapping-studio`, start-on-boot enabled):
+
+```bash
+./scripts/install-macos-launcher.sh
+```
+
+Clicking the Dock icon starts (or reuses) the single background server via `./scripts/run-server.sh` (Tailnet HTTPS + `--lan-cam` when Tailscale is connected, loopback fallback otherwise), restores the last active scene and playing effect automatically on boot, and opens Studio in a chromeless Chrome app window that auto-reloads whenever the server restarts or updates. Right-click the Dock icon to **Restart Server**, toggle **Start on Boot**, **Open Server Log**, or **Stop Server & Quit**. Pass `--no-dock`, `--no-boot`, or `--open-mode=browser` to customize.
+
 ### Security & Private Tailnet HTTPS
 
 Studio is locked down by default and designed to run either locally on loopback or behind Tailscale HTTPS:

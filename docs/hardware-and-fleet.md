@@ -210,4 +210,12 @@ Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio
   ```bash
   ./rust-engine/target/release/ledmap-rt bench
   ```
+
+---
+
+## 5. macOS Dock Launcher & Start-on-Boot Service (`macos-launcher/`, `scripts/install-macos-launcher.sh`, `scripts/run-server.sh`)
+
+- **Installer:** `./scripts/install-macos-launcher.sh [--no-dock] [--no-boot] [--open-mode=app|browser]` compiles `macos-launcher/LauncherMain.swift` into `~/Applications/LED Mapping Studio.app`, renders `AppIcon.icns` via `macos-launcher/RenderIcon.swift` + `iconutil`, ad-hoc signs and registers with LaunchServices, writes `~/Library/LaunchAgents/co.dotfun.led-mapping-studio.plist` (`RunAtLoad=true`, `KeepAlive=true`, log `~/Library/Logs/led-mapping-studio.log`) running `scripts/run-server.sh`, and idempotently pins the app to `com.apple.dock persistent-apps`.
+- **Unified server entrypoint (`scripts/run-server.sh`):** Configures `PATH` for non-interactive `launchd`/GUI launches, unsets `LEDMAP_PUBLIC_ORIGIN`, builds `web/dist` if missing, waits briefly for Tailscale on cold boot, and `exec`s `scripts/serve-tailnet.sh --lan-cam` (or falls back to loopback `uv run uvicorn` if Tailscale is offline).
+- **Dock behavior (`LauncherMain.swift`):** Reuses an already-healthy `127.0.0.1:8780` server or kicks off `co.dotfun.led-mapping-studio`, opens/focuses a chromeless Google Chrome `--app=http://127.0.0.1:8780` window (falling back to default browser), and exposes a right-click Dock menu (**Open Studio Web App**, **Open Tailnet URL**, **Restart Server**, **Start on Boot**, **Open Server Log**, **Stop Server & Quit**). Restarting from CLI/agents uses `launchctl kickstart -k gui/$(id -u)/co.dotfun.led-mapping-studio`.
   Measures Rayon `plasma_3d` throughput (2,000 LEDs × 1,000 frames, ms/frame) and Rayon Decode-First ternary correlation (50,000 active pixels × 2,000 codewords × 10 RGB frames).

@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,7 @@ class AppState:
         self.busy_stage: str = ""
         self.busy_pct: int = 0
         self.busy_message: str = ""
+        self.server_boot_id: str = uuid.uuid4().hex[:12]
         self.work_seq: int = 0
         self.completion_seq: int = 0
         self.last_completion_status: str = ""
@@ -201,6 +203,7 @@ class AppState:
             params=dict(st["params"]),
             sync_fps=bool(st["sync_fps"]),
             sync_latch=bool(st["sync_latch"]),
+            running=bool(st["running"]),
         )
         self.project.effect_settings = es
         return es
@@ -393,6 +396,7 @@ class AppState:
             "last_completion_status": self.last_completion_status,
             "last_completion_message": self.last_completion_message,
             "wled_watching": bool(self.wled.is_watching),
+            "server_boot_id": self.server_boot_id,
         }
 
     def require_not_busy(self) -> None:
@@ -525,6 +529,16 @@ async def lifespan(_app: FastAPI):
     state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
     await state.https_sidecar.start()
     state.sync_engine_scene()
+    if (
+        "PYTEST_CURRENT_TEST" not in os.environ
+        and state.project.effect_settings is not None
+        and state.project.effect_settings.running
+        and state.project.map_3d is not None
+    ):
+        try:
+            await state.engine.start()
+        except Exception:
+            pass
     yield
     await state.stop_paint_hold()
     if state._effect_save_task is not None and not state._effect_save_task.done():
@@ -580,7 +594,10 @@ async def reject_cross_origin_writes(request: Request, call_next):
         ).split(",")[0].strip().lower()
         if not _same_origin(origin, request.headers.get("host", ""), expected_scheme=req_scheme):
             return Response(status_code=403, content="Cross-origin request rejected")
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # ── Request Bodies ──────────────────────────────────────────────────────────
@@ -2981,6 +2998,7 @@ async def websocket_endpoint(ws: WebSocket):
                     "type": "sync_status",
                     "scanning": state.scanning,
                     "scan_progress": state.scan_progress,
+                    "server_boot_id": state.server_boot_id,
                 }
             )
         )

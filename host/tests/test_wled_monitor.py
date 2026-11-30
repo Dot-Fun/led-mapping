@@ -502,3 +502,13 @@ async def test_announcer_clear_queue_drops_pending_on_lock() -> None:
     dropped = ann.clear_queue()
     assert dropped == 2
     assert ann._queue.empty()
+
+
+def test_status_exposes_server_boot_id_and_effect_running_persists() -> None:
+    from ledmap.models import SceneEffectSettings
+
+    st = server.state.status_dict()
+    assert isinstance(st.get("server_boot_id"), str) and len(st["server_boot_id"]) >= 8
+    es = SceneEffectSettings(effect_id="helix_vortex", running=True)
+    assert es.running is True
+    assert SceneEffectSettings().running is False

@@ -162,6 +162,7 @@ class SceneEffectSettings(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     sync_fps: bool = True
     sync_latch: bool = True
+    running: bool = False
 
 
 class StudioSettings(BaseModel):
