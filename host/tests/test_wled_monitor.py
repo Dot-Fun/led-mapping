@@ -358,3 +358,54 @@ def test_lock_pauses_watcher_unlock_announces_new_and_auto_syncs(
         r_phone = client.post("/api/scan/start", json={"mode": "ternary_ecc", "label": "phone-trigger"})
         assert r_phone.status_code == 200
         assert seen_modes == ["patch_update"]
+
+
+@pytest.mark.asyncio
+async def test_power_cycle_uptime_drop_auto_resyncs_online_callback():
+    """Brief power cycle (<60s offline debounce) detected via uptime drop must fire on_controller_online."""
+    reg = WLEDRegistry(enable_mdns=False, startup_warmup_sec=0.0)
+    reg._armed = True
+    events: list[tuple[str, bool]] = []
+
+    async def on_online(ctrl: WLEDController, is_new: bool) -> None:
+        events.append((ctrl.id, is_new))
+
+    reg.on_controller_online = on_online
+
+    uptime_val = 500
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/json/info":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "AMMO4",
+                    "mac": "58bf25186d54",
+                    "ver": "0.15.0",
+                    "arch": "esp32",
+                    "uptime": uptime_val,
+                    "leds": {"count": 200},
+                },
+            )
+        if request.url.path == "/json/cfg":
+            return httpx.Response(200, json={"hw": {"led": {"ins": [{"len": 200}]}}})
+        raise httpx.ConnectError("unexpected")
+
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    # First probe -> initial discovery (is_new=True)
+    c1 = await reg.probe_ip("192.168.0.120")
+    assert c1 is not None
+    assert len(events) == 1
+
+    # Normal heartbeat with rising uptime -> no redundant callback
+    uptime_val = 510
+    await reg.probe_ip("192.168.0.120")
+    assert len(events) == 1
+
+    # Brief power cycle: uptime drops from 510 -> 4s! Must re-fire on_controller_online (silent, is_new=False)
+    uptime_val = 4
+    await reg.probe_ip("192.168.0.120")
+    assert len(events) == 2
+    assert events[-1] == (c1.id, False)
+    await reg.aclose()

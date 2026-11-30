@@ -126,6 +126,7 @@ class AppState:
         return False
 
     def _on_wled_baseline_changed(self, online_macs: list[str]) -> None:
+        self.sync_engine_scene()
         if not self.wled.is_armed:
             return
         if list(self.studio_settings.last_online_wled_macs) != online_macs:

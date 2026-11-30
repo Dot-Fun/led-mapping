@@ -106,6 +106,7 @@ class WLEDRegistry:
         self._armed: bool = False
         self._online_keys: set[str] = set()
         self._missed_checks: dict[str, int] = {}
+        self._last_uptime: dict[str, int] = {}
         self._gossip_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._arm_task: asyncio.Task[None] | None = None
@@ -313,6 +314,16 @@ class WLEDRegistry:
 
             key = _controller_key(mac, ip)
             was_online = key in self._online_keys
+            prev_online = bool(prev.online) if prev is not None else False
+            ip_changed = bool(prev is not None and prev.ip != ip)
+            try:
+                uptime = int(data.get("uptime", -1))
+            except (TypeError, ValueError):
+                uptime = -1
+            prev_uptime = self._last_uptime.get(key)
+            rebooted = bool(uptime >= 0 and prev_uptime is not None and uptime < prev_uptime)
+            if uptime >= 0:
+                self._last_uptime[key] = uptime
             self._missed_checks[key] = 0
             self._online_keys.add(key)
 
@@ -353,7 +364,7 @@ class WLEDRegistry:
             )
             self.controllers[cid] = ctrl
 
-            if not was_online:
+            if not was_online or not prev_online or ip_changed or rebooted:
                 await self._emit_baseline_changed()
                 await self._emit_controller_online(ctrl, is_new_event)
 

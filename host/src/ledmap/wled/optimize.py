@@ -148,6 +148,7 @@ async def optimize_wled_controller(
     live_cfg = dict(if_cfg.get("live") or {})
     live_cfg["en"] = True
     live_cfg["no-gc"] = True
+    live_cfg["maxbri"] = True
     if int(live_cfg.get("timeout", 25) or 25) < 15:
         live_cfg["timeout"] = 25
     if_cfg["live"] = live_cfg
