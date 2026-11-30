@@ -48,7 +48,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `POST /api/controllers/{controller_id}/optimize` | Patches single ESP32 `/json/cfg` (`wifi.sleep=false`, `hw.led.fps=0`, `if.live.no-gc=true`) preserving pins & Wi-Fi. |
 | | `POST /api/controllers/optimize-all` | Optimizes every reachable WLED flagged `Needs Tune`. |
 | | `GET /api/controllers/pin-trim-preview` | Probes project WLED `/json/cfg` vs mapped LEDs per GPIO pin to report oversized ghost LEDs and projected wire FPS / UDP packet savings. |
-| | `POST /api/controllers/trim-pins` | `{targets?: {controller_id: [bus0_len, ...]}}` — Backs up `project.json`, resizes WLED `hw.led.ins` safely, remaps shifted Bus 1 indices & contiguous `global_id`s across all saved scan rounds, and re-solves 3D map without re-scanning. |
+| | `POST /api/controllers/trim-pins` | `{targets?: {controller_id: [bus0_len, ...]}}` — Backs up `project.json`, resizes WLED `hw.led.ins` safely, and losslessly remaps shifted Bus 1 indices, contiguous `global_id`s, `valid_from_round`, and existing `map_3d.leds` in place (only solving if `map_3d` does not exist yet). |
 | | `GET /api/controllers/{controller_id}/ledmap2d.json` | Generates upright 2D WLED `ledmap.json` projection from solved 3D map. |
 | | `POST /api/controllers/{controller_id}/upload-ledmap2d` | Uploads non-locking `/ledmap.json` to WLED flash via `/upload` for native 2D fallback when Studio is stopped. |
 | **Cameras & Cal** | `GET /api/cameras` | List local macOS + Android + manual camera nodes. |
@@ -142,9 +142,9 @@ Source: `host/src/ledmap/engine/effects.py`, `runner.py`.
 | `rising_embers` | `speed=1.1, scale=3.0` | Volumetric upward fire turbulence along `+Y`. |
 | `axis_test` | `{}` | Direct normalized `XYZ -> RGB` sanity check. |
 
-### Hot-Reloadable Custom Effects (`host/effects_custom/*.py`)
+### Hot-Reloadable Custom Effects (`projects/<scene>/effects/*.py` & `host/effects_custom/*.py`)
 
-Drop any `.py` file (names starting with `_` are skipped) into `host/effects_custom/`. `load_custom_effects()` reloads modules dynamically on `list_effects()`, `start()`, and every `render_once()` frame (invalid files are silently skipped):
+Drop any `.py` file (names starting with `_` are skipped) into **`projects/<scene>/effects/`** (scene-scoped, tagged `scope: "scene"` in the **3D FX** drawer) or **`host/effects_custom/`** (global, `scope: "custom"`). `EffectEngine` checks mtimes every `0.5 s` and hot-reloads changed modules with zero server restarts. Shaders can define either 3-arg `render(xyz, t, params)` or 4-arg `render(xyz, t, params, ctx)` receiving `EffectContext` (`scene_name`, `xyz`, `controller_ids`, `controller_names`, `led_indices`, `global_ids`, `bus_lengths`, `masks_by_name`, `masks_by_id`, persistent `state`, and `dt`). Numeric keys in `DEFAULTS` automatically render live sliders in the Studio UI:
 
 ```python
 import numpy as np

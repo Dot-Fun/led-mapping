@@ -485,7 +485,14 @@ class AppState:
                 c = c.model_copy(update={"online": False})
             fx_ctrls.append(c)
         fx_table = [d for d in self.project.led_table if d.controller_id not in bridge_ids]
-        self.engine.set_scene(fx_ctrls, fx_table, self.project.map_3d)
+        scene_effects_dir = self.store.project_path(self.project.name).parent / "effects"
+        self.engine.set_scene(
+            fx_ctrls,
+            fx_table,
+            self.project.map_3d,
+            scene_name=self.project.name,
+            scene_effects_dir=scene_effects_dir,
+        )
         self.bump_project_rev()
 
 
@@ -907,20 +914,18 @@ async def trim_controller_pins(req: TrimPinsRequest):
                     live.max_pin_leds = max(new_lens)
                     live.bus_lengths = list(new_lens)
 
-            # 4. Re-solve 3D map preserving existing scale & rotation (with pin-boundary-safe interpolation)
-            if state.project.rounds:
+            # 4. Preserve existing calibrated map_3d via in-place remap (only solve if no map_3d exists yet)
+            if state.project.rounds and state.project.map_3d is None:
                 state.busy_pct = 75
-                state.busy_message = "Re-solving 3D map with trimmed pins..."
-                prev_scale = state.project.map_3d.scale_meters_per_unit if state.project.map_3d else 1.0
-                prev_rot = state.project.map_3d.rotation_euler_deg if state.project.map_3d else [0.0, 0.0, 0.0]
+                state.busy_message = "Solving 3D map with trimmed pins..."
                 state.project.map_3d = await asyncio.to_thread(
                     solve_multi_round_3d,
                     state.project.rounds,
                     state.project.led_table,
                     True,
                     8,
-                    prev_scale,
-                    prev_rot,
+                    1.0,
+                    [0.0, 0.0, 0.0],
                     state.bridge_controller_ids(),
                     state.controller_bus_lengths(),
                     state.project.valid_from_round,

@@ -813,3 +813,94 @@ def test_sync_controllers_shrink_grow_add_remove_reset_and_duplicate(tmp_path):
         server.state.project = orig_project
         server.state.studio_settings = orig_settings
         server.state.wled.controllers = orig_ctrls
+
+
+def test_per_scene_custom_effects_context_and_pin_trim_in_place_map3d(tmp_path):
+    # 1. Per-scene 4-arg EffectContext + persistent ctx.state + 3-arg backwards compatibility
+    scene_dir = tmp_path / "scene_fx"
+    global_dir = tmp_path / "global_fx"
+    scene_dir.mkdir()
+    global_dir.mkdir()
+
+    (scene_dir / "zone_pulse.py").write_text(
+        """
+import numpy as np
+NAME = "Zone Pulse"
+DESCRIPTION = "Per-scene stateful shader"
+DEFAULTS = {"speed": 1.0, "bottom_cut": 0.2}
+
+def render(xyz, t, params, ctx):
+    ctx.state["calls"] = ctx.state.get("calls", 0) + 1
+    out = np.zeros((len(xyz), 3), dtype=np.uint8)
+    tree_mask = ctx.masks_by_name.get("Tree")
+    if tree_mask is not None:
+        out[tree_mask] = (255, 255, 255) if ctx.state["calls"] == 1 else (0, 180, 255)
+    return out
+"""
+    )
+    (global_dir / "legacy_three_arg.py").write_text(
+        """
+import numpy as np
+NAME = "Legacy 3-Arg"
+DEFAULTS = {"speed": 1.0}
+
+def render(xyz, t, params):
+    return np.full((len(xyz), 3), (10, 20, 30), dtype=np.uint8)
+"""
+    )
+
+    ddp = DDPStreamer()
+    eng = EffectEngine(ddp, custom_dir=global_dir)
+    c_tree = WLEDController(id="tree", name="Tree", ip="192.168.0.10", led_count=4, bus_lengths=[4], online=True)
+    c_stairs = WLEDController(id="stairs", name="Stairs", ip="192.168.0.11", led_count=2, bus_lengths=[2], online=True)
+    table = [
+        LEDDescriptor(global_id=i, controller_id="tree", controller_name="Tree", led_index=i) for i in range(4)
+    ] + [
+        LEDDescriptor(global_id=4 + i, controller_id="stairs", controller_name="Stairs", led_index=i) for i in range(2)
+    ]
+    map_3d = Map3DResult(
+        leds=[
+            MappedLED3D(global_id=d.global_id, controller_id=d.controller_id, controller_name=d.controller_name, led_index=d.led_index, x=float(d.led_index), y=0.0, z=0.0, source="measured")
+            for d in table
+        ],
+        total_leds=6,
+        measured_count=6,
+    )
+    eng.set_scene([c_tree, c_stairs], table, map_3d, scene_name="yard", scene_effects_dir=scene_dir)
+
+    listed = eng.list_effects()
+    assert listed[0]["id"] == "scene:zone_pulse" and listed[0]["scope"] == "scene"
+    assert any(e["id"] == "custom:legacy_three_arg" and e["scope"] == "custom" for e in listed)
+
+    eng.effect_id = "scene:zone_pulse"
+    f1 = eng.render_once(0.1)
+    f2 = eng.render_once(0.2)
+    assert tuple(f1[0]) == (255, 255, 255) and tuple(f1[4]) == (0, 0, 0)
+    assert tuple(f2[0]) == (0, 180, 255) and tuple(f2[4]) == (0, 0, 0)
+
+    eng.effect_id = "custom:legacy_three_arg"
+    f3 = eng.render_once(0.3)
+    assert tuple(f3[0]) == (10, 20, 30) and tuple(f3[5]) == (10, 20, 30)
+    ddp.close()
+
+    # 2. remap_project_for_pin_trims preserves calibrated map_3d.leds in place with shifted Bus 1 indices
+    c_multi = WLEDController(id="perl", name="PERL4", ip="192.168.0.113", led_count=10, bus_lengths=[6, 4], online=True)
+    p_table = [
+        LEDDescriptor(global_id=i, controller_id="perl", controller_name="PERL4", led_index=i) for i in range(10)
+    ]
+    p_map = Map3DResult(
+        leds=[
+            MappedLED3D(global_id=i, controller_id="perl", controller_name="PERL4", led_index=i, x=float(i), y=float(i) * 0.1, z=1.0, source="measured")
+            for i in range(10)
+        ],
+        total_leds=10,
+        measured_count=10,
+    )
+    proj = ProjectData(name="trim-test", created_at=1.0, controllers=[c_multi], led_table=p_table, map_3d=p_map)
+    stats = remap_project_for_pin_trims(proj, {"perl": ([(0, 6), (6, 4)], [4, 4])})
+    assert stats["removed_ghost_leds"] == 2
+    assert len(proj.led_table) == 8
+    assert proj.map_3d is not None and proj.map_3d.measured_count == 8
+    # Old Bus 1 LED #6 (x=6.0) now lives at led_index=4, global_id=4 with its exact original x=6.0 preserved!
+    led4 = next(l for l in proj.map_3d.leds if l.global_id == 4)
+    assert led4.led_index == 4 and led4.x == 6.0 and led4.y == pytest.approx(0.6)

@@ -607,6 +607,25 @@ def remap_project_for_pin_trims(
             old_to_new_gid[g]: r for g, r in project.valid_from_round.items() if g in old_to_new_gid
         }
 
+    # Losslessly remap existing map_3d.leds in place (preserving calibrated 3D coords & poses)
+    if project.map_3d is not None:
+        new_map_leds = []
+        for led in project.map_3d.leds:
+            ngid = old_to_new_gid.get(led.global_id)
+            if ngid is None:
+                continue
+            led.global_id = ngid
+            if led.controller_id in idx_maps:
+                new_local = idx_maps[led.controller_id].get(led.led_index)
+                if new_local is None:
+                    continue
+                led.led_index = new_local
+            new_map_leds.append(led)
+        project.map_3d.leds = new_map_leds
+        _recompute_map3d_counts(project.map_3d)
+        if project.map_3d.components and len(project.map_3d.components) == 1:
+            project.map_3d.components[0].led_count = project.map_3d.measured_count
+
     # Update project controllers' led_count, max_pin_leds, and bus_lengths
     for c in project.controllers:
         if c.id in trim_specs:

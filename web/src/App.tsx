@@ -1244,7 +1244,14 @@ export default function App() {
                         void patchStudioSettings({ color_mode: 'live' })
                       }}
                     >
-                      <strong>{e.name}</strong>
+                      <span className="fx-tile-head">
+                        <strong>{e.name}</strong>
+                        {e.scope && e.scope !== 'builtin' && (
+                          <span className={`fx-scope-badge ${e.scope}`}>
+                            {e.scope === 'scene' ? 'Scene' : 'Custom'}
+                          </span>
+                        )}
+                      </span>
                       <small>{e.description}</small>
                     </button>
                   ))}
@@ -1286,6 +1293,38 @@ export default function App() {
                         }}
                       />
                     </label>
+                    {(() => {
+                      const activeMeta = effects.find((ef) => ef.id === effState.effect_id)
+                      if (!activeMeta) return null
+                      return Object.entries(activeMeta.defaults)
+                        .filter(([k, v]) => k !== 'speed' && typeof v === 'number')
+                        .map(([k, defVal]) => {
+                          const numDef = Number(defVal)
+                          const cur = Number(effState.params[k] ?? numDef)
+                          const maxVal = numDef > 1.5 ? Math.max(5.0, numDef * 2.5) : 1.0
+                          const stepVal = maxVal > 1.5 ? 0.1 : 0.02
+                          const label = k.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase())
+                          return (
+                            <label key={k} className="slider-row">
+                              <span>{label}</span>
+                              <strong>{cur.toFixed(2)}</strong>
+                              <input
+                                type="range"
+                                min={0}
+                                max={maxVal}
+                                step={stepVal}
+                                value={cur}
+                                onChange={(ev) => {
+                                  const nextVal = parseFloat(ev.target.value)
+                                  const params = { ...effState.params, [k]: nextVal }
+                                  setEffState({ ...effState, params })
+                                  queueEffectUpdate({ params })
+                                }}
+                              />
+                            </label>
+                          )
+                        })
+                    })()}
                     <label className="slider-row">
                       <span>Target FPS</span>
                       <strong>

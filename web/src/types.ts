@@ -140,6 +140,7 @@ export interface EffectMeta {
   name: string
   description: string
   defaults: Record<string, unknown>
+  scope?: 'scene' | 'custom' | 'builtin'
 }
 
 export interface ProjectSummary {

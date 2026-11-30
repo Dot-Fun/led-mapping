@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 
 import numpy as np
 
-from ledmap.engine.effects import BUILTIN_EFFECTS, load_custom_effects
+from ledmap.engine.effects import BUILTIN_EFFECTS, EffectContext, load_custom_effects
 from ledmap.models import LEDDescriptor, Map3DResult, WLEDController
 from ledmap.wled.ddp import (
     DDPStreamer,
@@ -21,9 +21,11 @@ from ledmap.wled.ddp import (
 
 
 class EffectEngine:
-    def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None) -> None:
+    def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None, scene_effects_dir: Path | None = None) -> None:
         self.ddp = ddp
         self.custom_dir = custom_dir
+        self.scene_effects_dir = scene_effects_dir
+        self.scene_name: str = ""
         self.running = False
         self.effect_id = "sweep_plane"
         self.fps = 60.0
@@ -41,6 +43,8 @@ class EffectEngine:
         self._led_table: list[LEDDescriptor] = []
         self._xyz = np.zeros((0, 3), dtype=np.float32)
         self._mapped_mask = np.zeros(0, dtype=bool)
+        self._ctx_template: EffectContext = EffectContext()
+        self._effect_states: dict[str, dict[str, Any]] = {}
         self._on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._on_frame_bytes: Callable[[bytes], Awaitable[None]] | None = None
         self._has_ws_clients: Callable[[], bool] | None = None
@@ -48,9 +52,11 @@ class EffectEngine:
         self._bottleneck_controller: str = ""
         self._max_bus_latch_ms: float = 0.0
 
-        # Cached custom effects (reloaded only when file mtimes change)
+        # Cached custom & per-scene effects (reloaded only when file mtimes change)
         self._custom_cache: dict[str, dict[str, Any]] = {}
         self._custom_sig: tuple[tuple[str, int], ...] = ()
+        self._scene_cache: dict[str, dict[str, Any]] = {}
+        self._scene_sig: tuple[tuple[str, int], ...] = ()
         self._last_custom_check = 0.0
 
         # Lock-free latest-frame slot for browser WebSocket mirroring
@@ -64,29 +70,50 @@ class EffectEngine:
         self._jitter_ms: float = 0.0
         self._frames_sent: int = 0
 
-    def _get_custom_effects(self, force: bool = False) -> dict[str, dict[str, Any]]:
-        if not self.custom_dir or not self.custom_dir.exists():
-            return {}
-        now = time.monotonic()
-        if not force and (now - self._last_custom_check) < 0.5:
-            return self._custom_cache
-        self._last_custom_check = now
+    @staticmethod
+    def _dir_sig(d: Path | None) -> tuple[tuple[str, int], ...]:
+        if not d or not d.exists():
+            return ()
         try:
-            sig = tuple(
-                (p.name, p.stat().st_mtime_ns)
-                for p in sorted(self.custom_dir.glob("*.py"))
+            return tuple(
+                (f"{d}:{p.name}", p.stat().st_mtime_ns)
+                for p in sorted(d.glob("*.py"))
                 if not p.name.startswith("_")
             )
         except OSError:
-            return self._custom_cache
-        if sig != self._custom_sig:
-            self._custom_cache = load_custom_effects(self.custom_dir)
-            self._custom_sig = sig
-        return self._custom_cache
+            return ()
+
+    def _get_custom_effects(self, force: bool = False) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        now = time.monotonic()
+        if not force and (now - self._last_custom_check) < 0.5:
+            return self._scene_cache, self._custom_cache
+        self._last_custom_check = now
+
+        c_sig = self._dir_sig(self.custom_dir)
+        if c_sig != self._custom_sig:
+            self._custom_cache = load_custom_effects(self.custom_dir, scope="custom") if self.custom_dir else {}
+            self._custom_sig = c_sig
+            for eid in list(self._effect_states.keys()):
+                if eid.startswith("custom:"):
+                    self._effect_states.pop(eid, None)
+
+        s_sig = self._dir_sig(self.scene_effects_dir)
+        if s_sig != self._scene_sig:
+            self._scene_cache = load_custom_effects(self.scene_effects_dir, scope="scene") if self.scene_effects_dir else {}
+            self._scene_sig = s_sig
+            for eid in list(self._effect_states.keys()):
+                if eid.startswith("scene:"):
+                    self._effect_states.pop(eid, None)
+
+        return self._scene_cache, self._custom_cache
 
     def _all_effects(self, force_custom: bool = False) -> dict[str, dict[str, Any]]:
-        effs = dict(BUILTIN_EFFECTS)
-        effs.update(self._get_custom_effects(force=force_custom))
+        scene_effs, custom_effs = self._get_custom_effects(force=force_custom)
+        # Order: per-scene custom modes first, then global custom modes, then built-ins
+        effs: dict[str, dict[str, Any]] = {}
+        effs.update(scene_effs)
+        effs.update(custom_effs)
+        effs.update(BUILTIN_EFFECTS)
         return effs
 
     def list_effects(self) -> list[dict[str, Any]]:
@@ -97,6 +124,7 @@ class EffectEngine:
                 "name": e["name"],
                 "description": e["description"],
                 "defaults": e["defaults"],
+                "scope": e.get("scope", "builtin"),
             }
             for e in all_eff.values()
         ]
@@ -106,6 +134,9 @@ class EffectEngine:
         controllers: list[WLEDController],
         led_table: list[LEDDescriptor],
         map_3d: Map3DResult | None,
+        *,
+        scene_name: str | None = None,
+        scene_effects_dir: Path | None = None,
     ) -> None:
         ctrls = list(controllers)
         table = list(led_table)
@@ -117,6 +148,35 @@ class EffectEngine:
                 if 0 <= led.global_id < n and led.source in ("measured", "interpolated"):
                     xyz[led.global_id] = (led.x, led.y, led.z)
                     mask[led.global_id] = True
+
+        # Build aligned EffectContext arrays for mapped LEDs (or full table when unmapped)
+        use_idx = np.flatnonzero(mask) if np.any(mask) else np.arange(n, dtype=np.int32)
+        ctx_xyz = xyz[use_idx] if np.any(mask) else np.zeros((len(use_idx), 3), dtype=np.float32)
+        if not np.any(mask) and len(use_idx) > 0:
+            ctx_xyz[:, 0] = np.linspace(-1.0, 1.0, len(use_idx))
+        ctx_cids = [table[int(i)].controller_id for i in use_idx]
+        ctx_cnames = [table[int(i)].controller_name for i in use_idx]
+        ctx_lidx = np.array([table[int(i)].led_index for i in use_idx], dtype=np.int32)
+        ctx_gids = np.array([table[int(i)].global_id for i in use_idx], dtype=np.int32)
+        masks_by_name: dict[str, np.ndarray] = {}
+        masks_by_id: dict[str, np.ndarray] = {}
+        for cname in set(ctx_cnames):
+            masks_by_name[cname] = np.array([x == cname for x in ctx_cnames], dtype=bool)
+        for cid in set(ctx_cids):
+            masks_by_id[cid] = np.array([x == cid for x in ctx_cids], dtype=bool)
+        bus_lengths = {c.id: list(c.bus_lengths or ([c.led_count] if c.led_count > 0 else [])) for c in ctrls}
+        ctx_template = EffectContext(
+            scene_name=scene_name if scene_name is not None else self.scene_name,
+            xyz=ctx_xyz,
+            controller_ids=ctx_cids,
+            controller_names=ctx_cnames,
+            led_indices=ctx_lidx,
+            global_ids=ctx_gids,
+            bus_lengths=bus_lengths,
+            masks_by_name=masks_by_name,
+            masks_by_id=masks_by_id,
+        )
+
         # Compute safe fleet-wide sync FPS ceiling & longest WS2812B bus latch time
         active_cids = {d.controller_id for d in table}
         active_ctrls = [
@@ -136,10 +196,18 @@ class EffectEngine:
                 bottleneck_name = c.name
 
         with self._lock:
+            if scene_name is not None:
+                self.scene_name = scene_name
+            if scene_effects_dir is not None and scene_effects_dir != self.scene_effects_dir:
+                self.scene_effects_dir = scene_effects_dir
+                self._scene_sig = ()
+                self._scene_cache = {}
             self._controllers = ctrls
             self._led_table = table
             self._xyz = xyz
             self._mapped_mask = mask
+            self._ctx_template = ctx_template
+            self._effect_states.clear()
             self._recommended_fps = rec_fps
             self._bottleneck_controller = bottleneck_name
             self._max_bus_latch_ms = round(max_latch_ms, 1)
@@ -261,11 +329,40 @@ class EffectEngine:
         if blackout and ctrls:
             self.ddp.blackout(ctrls)
 
-    def render_once(self, t: float) -> np.ndarray:
+    def _invoke_effect(
+        self,
+        eff: dict[str, Any],
+        pts: np.ndarray,
+        t: float,
+        params: dict[str, Any],
+        ctx_template: EffectContext,
+        dt: float,
+    ) -> np.ndarray:
+        if eff.get("wants_ctx"):
+            eid = str(eff["id"])
+            st = self._effect_states.setdefault(eid, {})
+            ctx = EffectContext(
+                scene_name=ctx_template.scene_name,
+                xyz=pts,
+                controller_ids=ctx_template.controller_ids,
+                controller_names=ctx_template.controller_names,
+                led_indices=ctx_template.led_indices,
+                global_ids=ctx_template.global_ids,
+                bus_lengths=ctx_template.bus_lengths,
+                masks_by_name=ctx_template.masks_by_name,
+                masks_by_id=ctx_template.masks_by_id,
+                state=st,
+                dt=dt,
+            )
+            return eff["fn"](pts, t, params, ctx)
+        return eff["fn"](pts, t, params)
+
+    def render_once(self, t: float, dt: float = 0.033) -> np.ndarray:
         with self._lock:
             n = len(self._led_table)
             xyz = self._xyz
             mask = self._mapped_mask
+            ctx_template = self._ctx_template
             eid = self.effect_id
             params = dict(self.params)
         if n == 0:
@@ -274,12 +371,11 @@ class EffectEngine:
         eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
         rgb = np.zeros((n, 3), dtype=np.uint8)
         if np.any(mask):
-            mapped_rgb = eff["fn"](xyz[mask], t, params)
-            rgb[mask] = mapped_rgb
+            rgb[mask] = self._invoke_effect(eff, xyz[mask], t, params, ctx_template, dt)
         else:
             synth = np.zeros((n, 3), dtype=np.float32)
             synth[:, 0] = np.linspace(-1.0, 1.0, n)
-            rgb = eff["fn"](synth, t, params)
+            rgb = self._invoke_effect(eff, synth, t, params, ctx_template, dt)
         return rgb
 
     def _rt_thread_loop(self) -> None:
@@ -301,6 +397,7 @@ class EffectEngine:
                 table = self._led_table
                 xyz = self._xyz
                 mask = self._mapped_mask
+                ctx_template = self._ctx_template
                 eid = self.effect_id
                 params = dict(self.params)
                 brightness = self.brightness
@@ -313,7 +410,8 @@ class EffectEngine:
                 speed_mult = float(params.get("speed", 1.0))
             except (TypeError, ValueError):
                 speed_mult = 1.0
-            phase_t += dt_phase * speed_mult
+            dt_scaled = dt_phase * speed_mult
+            phase_t += dt_scaled
             render_params = dict(params)
             render_params["speed"] = 1.0
 
@@ -324,12 +422,15 @@ class EffectEngine:
                 effs = self._all_effects(force_custom=False)
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
                 rgb = np.zeros((n, 3), dtype=np.uint8)
-                if np.any(mask):
-                    rgb[mask] = eff["fn"](xyz[mask], phase_t, render_params)
-                else:
-                    synth = np.zeros((n, 3), dtype=np.float32)
-                    synth[:, 0] = np.linspace(-1.0, 1.0, n)
-                    rgb = eff["fn"](synth, phase_t, render_params)
+                try:
+                    if np.any(mask):
+                        rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled)
+                    else:
+                        synth = np.zeros((n, 3), dtype=np.float32)
+                        synth[:, 0] = np.linspace(-1.0, 1.0, n)
+                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled)
+                except Exception:
+                    rgb.fill(0)
 
                 render_s = time.perf_counter() - frame_start
                 work_ms = render_s * 1000.0

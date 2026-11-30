@@ -2,12 +2,31 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
-EffectFn = Callable[[np.ndarray, float, dict[str, Any]], np.ndarray]
+EffectFn = Callable[..., np.ndarray]
+
+
+@dataclass
+class EffectContext:
+    """Spatial + hardware context passed to 4-arg custom shaders: render(xyz, t, params, ctx)."""
+
+    scene_name: str = ""
+    xyz: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float32))
+    controller_ids: list[str] = field(default_factory=list)
+    controller_names: list[str] = field(default_factory=list)
+    led_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    global_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    bus_lengths: dict[str, list[int]] = field(default_factory=dict)
+    masks_by_name: dict[str, np.ndarray] = field(default_factory=dict)
+    masks_by_id: dict[str, np.ndarray] = field(default_factory=dict)
+    state: dict[str, Any] = field(default_factory=dict)
+    dt: float = 0.033
 
 
 def _hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -188,29 +207,46 @@ BUILTIN_EFFECTS: dict[str, dict[str, Any]] = {
 }
 
 
-def load_custom_effects(custom_dir: Path) -> dict[str, dict[str, Any]]:
-    """Hot-load any user .py files in host/effects_custom/ defining render(xyz, t, params)."""
+def _render_accepts_ctx(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    pos_count = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            pos_count += 1
+    return pos_count >= 4
+
+
+def load_custom_effects(custom_dir: Path, *, scope: str = "custom") -> dict[str, dict[str, Any]]:
+    """Hot-load user .py files defining render(xyz, t, params[, ctx])."""
     out: dict[str, dict[str, Any]] = {}
     if not custom_dir.exists():
         return out
+    prefix = "scene" if scope == "scene" else "custom"
     for py_file in sorted(custom_dir.glob("*.py")):
         if py_file.name.startswith("_"):
             continue
         try:
-            spec = importlib.util.spec_from_file_location(f"custom_eff_{py_file.stem}", py_file)
+            spec = importlib.util.spec_from_file_location(f"{prefix}_eff_{py_file.stem}", py_file)
             if not spec or not spec.loader:
                 continue
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             fn = getattr(mod, "render", None)
             if callable(fn):
-                eid = f"custom:{py_file.stem}"
+                eid = f"{prefix}:{py_file.stem}"
                 out[eid] = {
                     "id": eid,
                     "name": getattr(mod, "NAME", py_file.stem.replace("_", " ").title()),
                     "description": getattr(mod, "DESCRIPTION", "Custom Python 3D effect"),
                     "fn": fn,
-                    "defaults": getattr(mod, "DEFAULTS", {}),
+                    "defaults": dict(getattr(mod, "DEFAULTS", {})),
+                    "scope": scope,
+                    "wants_ctx": _render_accepts_ctx(fn),
                 }
         except Exception:
             continue
