@@ -334,3 +334,27 @@ def test_lock_pauses_watcher_unlock_announces_new_and_auto_syncs(
         r_scan = client.post("/api/scan/start", json={"mode": "patch_update", "label": "auto-sync-test"})
         assert r_scan.status_code == 200
         assert len(server.state.project.led_table) == 9
+
+        # Phone remote sending legacy ternary_ecc while studio_settings.scan_mode == patch_update
+        # honors patch_update when a solved map with >= 20 measured LEDs exists
+        from ledmap.models import Map3DResult, MappedLED3D
+
+        server.state.studio_settings.scan_mode = "patch_update"
+        server.state.project.map_3d = Map3DResult(
+            leds=[
+                MappedLED3D(global_id=i, controller_id="wled-perl4", controller_name="PERL4", led_index=i, x=float(i), y=0.0, z=0.0, source="measured")
+                for i in range(25)
+            ],
+            total_leds=25,
+            measured_count=25,
+        )
+        seen_modes: list[str] = []
+
+        async def fake_phone_scan(**kwargs) -> ScanRound:
+            seen_modes.append(kwargs["mode"])
+            return ScanRound(round_id=kwargs["round_id"], label="phone", mode=kwargs["mode"], created_at=time.time(), views=[])
+
+        monkeypatch.setattr(server, "run_scan_round", fake_phone_scan)
+        r_phone = client.post("/api/scan/start", json={"mode": "ternary_ecc", "label": "phone-trigger"})
+        assert r_phone.status_code == 200
+        assert seen_modes == ["patch_update"]

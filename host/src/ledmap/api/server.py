@@ -1637,8 +1637,17 @@ async def start_scan_round(req: ScanStartRequest):
                     state.backup_project_json()
                 sync_project_controllers_with_live(state.project, live_by_id, selected_ctrls)
 
+            scan_mode = req.mode
+            if (
+                scan_mode == "ternary_ecc"
+                and state.studio_settings.scan_mode == "patch_update"
+                and state.project.map_3d is not None
+                and state.project.map_3d.measured_count >= 20
+            ):
+                scan_mode = "patch_update"
+
             active_ids: list[int] | None = None
-            if req.mode == "delta_ternary" and state.project.map_3d:
+            if scan_mode == "delta_ternary" and state.project.map_3d:
                 measured_ids = [l.global_id for l in state.project.map_3d.leds if l.source == "measured"]
                 measured_set = set(measured_ids)
                 # Scan led_table (not just map_3d.leds) so newly added & newly grown boxes are ALWAYS flashed!
@@ -1653,7 +1662,7 @@ async def start_scan_round(req: ScanStartRequest):
             rnd = await run_scan_round(
                 round_id=round_id,
                 label=req.label or f"Round {round_num}",
-                mode=req.mode,
+                mode=scan_mode,
                 controllers=state.project.controllers,
                 led_table=state.project.led_table,
                 fleet=state.fleet,
@@ -1666,7 +1675,7 @@ async def start_scan_round(req: ScanStartRequest):
             state.project.rounds.append(rnd)
 
             want_patch = (
-                req.mode in ("patch_update", "delta_ternary")
+                scan_mode in ("patch_update", "delta_ternary")
                 and state.project.map_3d is not None
                 and state.project.map_3d.measured_count >= 20
             )
