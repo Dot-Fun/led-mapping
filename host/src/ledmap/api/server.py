@@ -2293,7 +2293,10 @@ async def get_install_urls(request: Request):
         port = int(os.environ.get("LEDMAP_PORT", "8780") or "8780")
     except ValueError:
         port = 8780
-    https_active = bool(state.https_sidecar and state.https_sidecar.active)
+    https_sidecar = state.https_sidecar
+    https_active = bool(https_sidecar and https_sidecar.active)
+    https_bind = (getattr(https_sidecar, "bind_host", "") or "").strip() if https_active else ""
+    https_lan_active = bool(https_active and https_bind and not _is_loopback_host(https_bind))
 
     urls: list[dict[str, str]] = []
     seen_urls: set[str] = set()
@@ -2326,6 +2329,18 @@ async def get_install_urls(request: Request):
     if not _is_loopback_bind():
         for item in await asyncio.to_thread(_discover_host_urls, port, https_active):
             _add(item["label"], item["ip"], item["url"])
+    elif https_lan_active:
+        if https_bind not in {"0.0.0.0", "::"}:
+            lan_host = f"[{https_bind}]" if ":" in https_bind else https_bind
+            _add(
+                "iPhone / Any Phone — Instant Web Cam (Wi-Fi LAN HTTPS)",
+                https_bind,
+                f"https://{lan_host}:{state.https_port}/cam",
+            )
+        else:
+            for item in await asyncio.to_thread(_discover_host_urls, port, True):
+                if item["url"].endswith("/cam"):
+                    _add("iPhone / Any Phone — Instant Web Cam (Wi-Fi LAN HTTPS)", item["ip"], item["url"])
 
     return {
         "apk_available": APK_PATH.exists(),

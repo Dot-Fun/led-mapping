@@ -135,7 +135,10 @@ class HttpsSidecar:
         self.active = False
 
     def resolved_host(self) -> str:
-        raw = self.host if self.host is not None else os.environ.get("LEDMAP_BIND_HOST", "127.0.0.1")
+        if self.host is not None:
+            raw = self.host
+        else:
+            raw = os.environ.get("LEDMAP_HTTPS_BIND_HOST") or os.environ.get("LEDMAP_BIND_HOST", "127.0.0.1")
         return raw.strip() or "127.0.0.1"
 
     async def start(self) -> bool:

@@ -364,12 +364,35 @@ def test_install_urls_public_origin_and_lan_opt_in(monkeypatch):
     assert any(u.endswith(":8780/install") for u in lan_urls)
 
     # 5. Trusted LAN opt-in with HTTPS sidecar disabled omits dead :8443/cam URL
-    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=False))
+    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=False, bind_host=""))
     r_lan_no_tls = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
     assert r_lan_no_tls.status_code == 200
     lan_no_tls_urls = [u["url"] for u in r_lan_no_tls.json()["urls"]]
     assert not any(":8443/cam" in u for u in lan_no_tls_urls)
     assert any(u.endswith(":8780/install") for u in lan_no_tls_urls)
+
+    # 5b. Tailnet + LAN Web Cam (--lan-cam: loopback HTTP + non-loopback :8443 sidecar)
+    # advertises BOTH Tailnet HTTPS URLs AND Wi-Fi LAN :8443/cam (omitting dead loopback :8780 HTTP)
+    monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.setenv("LEDMAP_PUBLIC_ORIGIN", "https://studio.example.ts.net")
+    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=True, bind_host="192.168.50.10"))
+    r_hybrid = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+    assert r_hybrid.status_code == 200
+    hybrid_urls = [u["url"] for u in r_hybrid.json()["urls"]]
+    assert hybrid_urls == [
+        "https://studio.example.ts.net/cam",
+        "https://studio.example.ts.net/install",
+        "https://192.168.50.10:8443/cam",
+    ]
+
+    # Loopback-only :8443 sidecar must NOT advertise LAN :8443/cam
+    monkeypatch.setattr(srv.state, "https_sidecar", SimpleNamespace(active=True, bind_host="127.0.0.1"))
+    r_loopback_tls = client.get("/api/install-urls", headers={"Host": "127.0.0.1:8780"})
+    assert r_loopback_tls.status_code == 200
+    assert [u["url"] for u in r_loopback_tls.json()["urls"]] == [
+        "https://studio.example.ts.net/cam",
+        "https://studio.example.ts.net/install",
+    ]
 
     # 6. Poisoned X-Forwarded-Host on /api/install-urls is rejected with 400
     r_bad = client.get(
@@ -385,6 +408,7 @@ def test_https_sidecar_bind_host_defaults_and_env(tmp_path, monkeypatch):
     from ledmap.api import tls
 
     monkeypatch.delenv("LEDMAP_BIND_HOST", raising=False)
+    monkeypatch.delenv("LEDMAP_HTTPS_BIND_HOST", raising=False)
     monkeypatch.delenv("LEDMAP_DISABLE_HTTPS", raising=False)
 
     created_configs: list[object] = []
@@ -445,6 +469,17 @@ def test_https_sidecar_bind_host_defaults_and_env(tmp_path, monkeypatch):
         assert created_configs[-1].host == "0.0.0.0"
         assert probed_targets[-1] == ("127.0.0.1", 18444)
         await s_wild.stop()
+
+        # 2b. LEDMAP_HTTPS_BIND_HOST overrides loopback LEDMAP_BIND_HOST for LAN Web Cam mode
+        monkeypatch.setenv("LEDMAP_BIND_HOST", "127.0.0.1")
+        monkeypatch.setenv("LEDMAP_HTTPS_BIND_HOST", "0.0.0.0")
+        s_lan_cam = tls.HttpsSidecar(object(), tmp_path / "tls2b", port=18447)
+        assert s_lan_cam.resolved_host() == "0.0.0.0"
+        assert await s_lan_cam.start() is True
+        assert s_lan_cam.bind_host == "0.0.0.0"
+        assert probed_targets[-1] == ("127.0.0.1", 18447)
+        await s_lan_cam.stop()
+        monkeypatch.delenv("LEDMAP_HTTPS_BIND_HOST", raising=False)
 
         # 3. Specific interface bind via LEDMAP_BIND_HOST
         monkeypatch.setenv("LEDMAP_BIND_HOST", "100.64.1.2")

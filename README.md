@@ -74,6 +74,11 @@ Studio is locked down by default and designed to run either locally on loopback 
   ./scripts/serve-tailnet.sh
   ```
   The backend stays on loopback (`127.0.0.1`), disables the self-signed `:8443` sidecar, exports `LEDMAP_PUBLIC_ORIGIN=https://<machine>.<tailnet>.ts.net` for QR codes and `X-Studio-Host` phone callbacks, and lets Tailscale Serve terminate trusted HTTPS—your Tailnet grants decide who can connect.
+- **Tailnet + Wi-Fi LAN Instant Web Cam (non-Tailnet phones on your Wi-Fi):** Pass `--lan-cam` (or `LEDMAP_LAN_CAM=1`):
+  ```bash
+  ./scripts/serve-tailnet.sh --lan-cam
+  ```
+  Keeps the main HTTP server loopback-only (`127.0.0.1:8780`) behind Tailscale Serve while enabling the companion self-signed HTTPS `:8443` sidecar (`LEDMAP_HTTPS_BIND_HOST=0.0.0.0`), so the **Add Phone** modal shows **both** the Tailnet HTTPS QR and a **Wi-Fi LAN HTTPS (`https://<server-lan-ip>:8443/cam`)** QR for guest/non-Tailnet phones on the same network.
 - **Isolated mobile camera servers:** Android and iOS camera nodes emit zero CORS headers, reject any request carrying a browser `Origin` header with `403 Forbidden`, and validate `X-Studio-Host` URLs strictly.
 - **Opt-in trusted LAN dev mode:** On an isolated trusted LAN without Tailscale, explicitly opt in to non-loopback binding:
   ```bash

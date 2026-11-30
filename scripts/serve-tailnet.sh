@@ -3,13 +3,29 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${LEDMAP_PORT:-8780}"
+LAN_CAM="${LEDMAP_LAN_CAM:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --lan-cam) LAN_CAM=1 ;;
+    *)
+      echo "Usage: $0 [--lan-cam]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if ! tailscale ip -4 >/dev/null 2>&1; then
   echo "Tailscale is not connected. Log in with the Tailscale app, then retry." >&2
   exit 1
 fi
 
-export LEDMAP_DISABLE_HTTPS=1
+if [[ "$LAN_CAM" == "1" ]]; then
+  export LEDMAP_DISABLE_HTTPS=0
+  export LEDMAP_HTTPS_BIND_HOST="${LEDMAP_HTTPS_BIND_HOST:-0.0.0.0}"
+else
+  export LEDMAP_DISABLE_HTTPS=1
+fi
 cd "$ROOT_DIR/host"
 
 if [[ -z "${LEDMAP_PUBLIC_ORIGIN:-}" ]]; then
@@ -46,7 +62,11 @@ trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
 for _ in {1..50}; do
   if curl --fail --silent "http://127.0.0.1:$PORT/api/status" >/dev/null; then
     tailscale serve --bg "$PORT"
-    echo "LED Mapping is available at the HTTPS URL above; backend is loopback-only."
+    if [[ "$LAN_CAM" == "1" ]]; then
+      echo "LED Mapping is available at the Tailnet HTTPS URL above (main HTTP is loopback-only; LAN Web Cam HTTPS active on :8443)."
+    else
+      echo "LED Mapping is available at the HTTPS URL above; backend is loopback-only."
+    fi
     wait "$SERVER_PID"
     exit $?
   fi
