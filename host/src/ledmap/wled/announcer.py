@@ -183,6 +183,20 @@ class WLEDAnnouncer:
         if self._queue is not None and self._running:
             self._queue.put_nowait(cleaned)
 
+    def clear_queue(self) -> int:
+        """Drop any pending queued announcements (e.g., immediately when a scene is locked)."""
+        if self._queue is None:
+            return 0
+        dropped = 0
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+                dropped += 1
+            except asyncio.QueueEmpty:
+                break
+        return dropped
+
     def _resolve_spoken_name(self, name: str, ip: str = "", hostname: str = "") -> str:
         resolved_host = hostname
         if not resolved_host and ip and (not name or name.strip().lower() == "wled"):

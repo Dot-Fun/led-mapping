@@ -424,3 +424,81 @@ async def test_power_cycle_uptime_drop_auto_resyncs_online_callback():
     assert len(events) == 2
     assert events[-1] == (c1.id, False)
     await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_optimize_and_trim_enforce_hw_led_ld_and_reboot() -> None:
+    """Any WLED controller with hw.led.ld=false must be patched to ld=true + maxbri=true and rebooted."""
+    from ledmap.wled.optimize import apply_controller_pin_trim, evaluate_wled_issues, optimize_wled_controller
+
+    # 1. Diagnostics must flag hw.led.ld == False
+    ok, issues, _ = evaluate_wled_issues(
+        {"leds": {"count": 450}, "wifi": {}},
+        {"wifi": {"sleep": False}, "hw": {"led": {"fps": 120, "ld": False, "ins": [{"len": 450}]}}, "if": {"live": {"en": True, "no-gc": True}}},
+    )
+    assert ok is False
+    assert any("hw.led.ld=false" in i for i in issues)
+
+    # 2. optimize_wled_controller must set ld=True, maxbri=True, and reboot when ld was False
+    cfg_state = {
+        "wifi": {"sleep": True},
+        "hw": {"led": {"total": 450, "fps": 42, "ld": False, "ins": [{"start": 0, "len": 450, "pin": [2]}]}},
+        "if": {"live": {"en": True, "no-gc": False, "maxbri": False, "timeout": 25}},
+    }
+    reboot_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reboot_calls
+        if request.url.path == "/json/cfg" and request.method == "GET":
+            return httpx.Response(200, json=cfg_state)
+        if request.url.path == "/json/cfg" and request.method == "POST":
+            body = request.read()
+            import json as _json
+            patch = _json.loads(body)
+            if "hw" in patch and "led" in patch["hw"]:
+                cfg_state["hw"]["led"] = patch["hw"]["led"]
+            if "if" in patch and "live" in patch["if"]:
+                cfg_state["if"]["live"] = patch["if"]["live"]
+            if "wifi" in patch:
+                cfg_state["wifi"] = patch["wifi"]
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/json/state" and request.method == "POST":
+            import json as _json
+            if _json.loads(request.read()).get("rb"):
+                reboot_calls += 1
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/json/info":
+            return httpx.Response(200, json={"leds": {"count": cfg_state["hw"]["led"]["total"]}, "wifi": {}})
+        return httpx.Response(404)
+
+    ctrl = WLEDController(id="wled-05167c", name="AMMO8", ip="192.168.0.213", led_count=450, version="0.15.0")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await optimize_wled_controller(ctrl, client)
+        assert res["ok"] is True
+        assert res["rebooted"] is True
+        assert cfg_state["hw"]["led"]["ld"] is True
+        assert cfg_state["if"]["live"]["maxbri"] is True
+        assert reboot_calls == 1
+
+        # 3. apply_controller_pin_trim on 0.15.0 must also enforce ld=True, maxbri=True, and reboot
+        cfg_state["hw"]["led"]["ld"] = False
+        cfg_state["if"]["live"]["maxbri"] = False
+        trim_res = await apply_controller_pin_trim(ctrl, [400], client)
+        assert trim_res["ok"] is True
+        assert trim_res["rebooted"] is True
+        assert cfg_state["hw"]["led"]["ld"] is True
+        assert cfg_state["if"]["live"]["maxbri"] is True
+        assert reboot_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_announcer_clear_queue_drops_pending_on_lock() -> None:
+    ann = WLEDAnnouncer(muted=False)
+    ann._queue = asyncio.Queue()
+    ann._running = True
+    ann.enqueue("Stairs offline.")
+    ann.enqueue("Stairs online.")
+    assert ann._queue.qsize() == 2
+    dropped = ann.clear_queue()
+    assert dropped == 2
+    assert ann._queue.empty()

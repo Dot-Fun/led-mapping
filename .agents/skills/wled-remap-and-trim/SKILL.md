@@ -38,10 +38,10 @@ Query the running Studio host (`http://127.0.0.1:8780` by default) to discover t
 Perform on each newly added / remapped target box (leave any split *source* box's existing pin lengths untouched until Phase 4):
 
 1. **Extend GPIO outputs to probe length (`1000` LEDs per configured output by default):**
-   - Update `hw.led.ins` via `POST http://<target_ip>/json/cfg` so each configured output has `len = 1000` (sequential `start` offsets `0, 1000, ...` and `total = sum(len)`), `wifi.sleep = false`, and uncapped `fps` (`0` on WLED `>= 0.15`, `120` on WLED `0.14`).
-   - Poll `GET http://<target_ip>/json/info` until `leds.count == total` (WLED may briefly reload its bus config).
+   - Update `hw.led.ins` via `POST http://<target_ip>/json/cfg` so each configured output has `len = 1000` (sequential `start` offsets `0, 1000, ...` and `total = sum(len)`), `hw.led.ld = true`, `wifi.sleep = false`, `if.live.maxbri = true`, and uncapped `fps` (`0` on WLED `>= 0.15.1`, `120` on WLED `<= 0.15.0`).
+   - Poll `GET http://<target_ip>/json/info` until `leds.count == total` (reboot cleanly with `{"rb": true}` if `leds.count` did not update or if `hw.led.ld` was previously `false`).
 2. **Optimize & optional default preset:**
-   - Call `POST /api/controllers/{controller_id}/optimize` so Studio clears any WLED throttling/GC flags.
+   - Call `POST /api/controllers/{controller_id}/optimize` so Studio clears any WLED throttling/GC flags, enforces `hw.led.ld = true` and `if.live.maxbri = true` (so power cycles never halve DDP brightness or leave RMT outputs disabled), and reboots cleanly if `ld` flipped `false -> true`.
    - If the venue uses a standard boot preset (e.g., matching a reference controller's `/presets.json` Preset 1), upload `/presets.json` via `POST http://<target_ip>/edit` sized to `total` and set `def.ps = 1`.
 3. **Select, sync & switch to Patch Update mode:**
    - `POST /api/controllers/{controller_id}/select` with `{"selected": true}`.
@@ -75,8 +75,9 @@ Run **only** after the Phase 3 operator gate passes:
 2. **Apply lossless in-place pin trims:**
    - Call `POST /api/controllers/trim-pins` with explicit `{"targets": {"<ctrl_id>": [<pin0_len>, <pin1_len>, ...]}}`. Studio backs up `project.json`, updates WLED `/json/cfg`, and losslessly remaps `led_table`, saved rounds, `map_3d`, and `LEDGroup.led_ids` in place with zero re-solve drift.
    - If a boot preset (Preset 1) was installed on trimmed controllers, update its segment `"stop"` to the controller's new final `led_count`.
-3. **Assign to LED Group(s) & verify playback:**
+3. **Assign to LED Group(s) & post-reboot physical verification:**
    - If the newly mapped box belongs in an existing `LEDGroup` (e.g., same zone as the split source), `PATCH /api/groups/{group_id}` to include its new `global_id`s and auto-fit that group's parallel planes if needed.
-   - Verify `GET /api/effects` reports the updated `recommended_fps` / `bottleneck_controller` (shortening the longest single GPIO pin raises the fleet's synced FPS ceiling) and confirm live DDP playback (`live: true, lm: "DDP"`) on all trimmed controllers.
+   - Verify `GET /api/effects` reports the updated `recommended_fps` / `bottleneck_controller` (shortening the longest single GPIO pin raises the fleet's synced FPS ceiling).
+   - **Reboot-survival check:** Confirm every trimmed/onboarded box reports `hw.led.ld == true`, `if.live.maxbri == true`, exact `leds.count`, and actively lights up over live DDP (`live: true, lm: "DDP"`) **after** a clean reboot (verified on camera if one is aimed at it, or visually by the operator).
 
-**Completion criterion:** All trimmed controllers report exact physical `leds.count`, `map_3d` and `LEDGroup` memberships are intact, boot presets match final LED counts, and live DDP streams cleanly.
+**Completion criterion:** All trimmed controllers survive a clean reboot with `hw.led.ld == true`, `if.live.maxbri == true`, exact physical `leds.count`, intact `map_3d` and `LEDGroup` memberships, matching boot presets, and visually confirmed live DDP output.

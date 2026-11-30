@@ -168,6 +168,7 @@ class AppState:
             if self.wled.is_watching:
                 self._has_wled_baseline = True
             self.wled.stop()
+            self.announcer.clear_queue()
             return
         if not self.wled.is_watching:
             try:

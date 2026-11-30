@@ -727,6 +727,12 @@ export default function App() {
     await refreshAll()
   }, [apiPost, notify, refreshAll])
 
+  const handleToggleShowCameras = useCallback(() => {
+    const next = !showCameras
+    if (!next) setSelectedCamera(null)
+    void patchStudioSettings({ show_cameras: next })
+  }, [patchStudioSettings, showCameras])
+
   const handleSelectLed = useCallback(async (led: MappedLED3D) => {
     setSelectedCamera(null)
     setSelectedLed(led)
@@ -779,6 +785,8 @@ export default function App() {
         handlePaintUnmapped()
       } else if (e.key.toLowerCase() === 'l') {
         handleLockAllCams()
+      } else if (e.key.toLowerCase() === 'c') {
+        handleToggleShowCameras()
       } else if (e.key === '1') {
         setDrawer('effects')
       } else if (e.key === '2') {
@@ -791,7 +799,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, qrOpen, scenesOpen, togglePlay, trimOpen])
+  }, [cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, handleToggleShowCameras, qrOpen, scenesOpen, togglePlay, trimOpen])
 
   const loadInstallUrls = useCallback(async () => {
     setQrLoading(true)
@@ -3278,6 +3286,10 @@ export default function App() {
         <button className="dock-btn" onClick={handleLockAllCams} title="L">
           <span>Lock Cams</span>
           <kbd>L</kbd>
+        </button>
+        <button className={`dock-btn ${showCameras ? 'active' : ''}`} onClick={handleToggleShowCameras} title="Toggle solved camera frustums in 3D viewer (C)">
+          <span>{showCameras ? '3D Cams' : '3D Cams Off'}</span>
+          <kbd>C</kbd>
         </button>
         <button className={`dock-btn ${showPip ? 'active' : ''}`} onClick={() => void patchStudioSettings({ show_pip: !showPip })}>
           <span>PIP ({enabledCams.length})</span>

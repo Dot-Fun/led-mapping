@@ -142,6 +142,7 @@ async def optimize_wled_controller(
 
     hw_cfg = dict(cfg.get("hw") or {})
     hw_led = dict(hw_cfg.get("led") or {})
+    was_ld_disabled = hw_led.get("ld") is False
     target_fps = 0 if _supports_zero_fps_unlock(ctrl.version) else 120
     hw_led["fps"] = target_fps  # 0 unlocks on WLED 0.15.1+; 120 is the max on 0.14.x / 0.15.0
     hw_led["ld"] = True
@@ -166,6 +167,25 @@ async def optimize_wled_controller(
     # WLED serializes cfg.json asynchronously in its main loop; wait briefly before re-reading
     await asyncio.sleep(0.35)
 
+    # WLED 0.15.0 does not re-init RMT GPIO drivers when only hw.led.ld flips false -> true
+    # without a bus reallocation or reboot; reboot cleanly so the output activates immediately.
+    rebooted = False
+    if was_ld_disabled:
+        try:
+            await client.post(f"http://{ctrl.ip}/json/state", json={"rb": True}, timeout=3.0)
+            rebooted = True
+        except Exception:
+            pass
+        if rebooted:
+            for _ in range(16):
+                await asyncio.sleep(0.6)
+                try:
+                    r_up = await client.get(f"http://{ctrl.ip}/json/info", timeout=2.0)
+                    if r_up.status_code == 200:
+                        break
+                except Exception:
+                    continue
+
     diag = await inspect_wled_controller(ctrl, client)
 
     # Fallback for custom/unparsed <0.15.1 builds that reject fps=0 and clamp back to 42
@@ -180,7 +200,7 @@ async def optimize_wled_controller(
         await asyncio.sleep(0.35)
         diag = await inspect_wled_controller(ctrl, client)
 
-    return {"ok": True, "diagnostics": diag}
+    return {"ok": True, "rebooted": rebooted, "diagnostics": diag}
 
 
 def build_wled_2d_ledmap(
@@ -457,6 +477,7 @@ async def apply_controller_pin_trim(
     cfg = r_cfg.json()
 
     hw_led = dict((cfg.get("hw") or {}).get("led") or {})
+    was_ld_disabled = hw_led.get("ld") is False
     ins = [dict(b) for b in (hw_led.get("ins") or [])]
     if len(new_lengths) != len(ins):
         raise ValueError(
@@ -479,12 +500,22 @@ async def apply_controller_pin_trim(
     new_total = cum_start
     hw_led["ins"] = ins
     hw_led["total"] = new_total
+    hw_led["ld"] = True
 
-    r_post = await client.post(f"http://{ctrl.ip}/json/cfg", json={"hw": {"led": hw_led}}, timeout=4.5)
+    live_cfg = dict((cfg.get("if") or {}).get("live") or {})
+    live_cfg["en"] = True
+    live_cfg["maxbri"] = True
+
+    r_post = await client.post(
+        f"http://{ctrl.ip}/json/cfg",
+        json={"hw": {"led": hw_led}, "if": {"live": live_cfg}},
+        timeout=4.5,
+    )
     r_post.raise_for_status()
     await asyncio.sleep(0.5)
 
-    # Check if WLED applied the new total immediately; reboot cleanly if 0.14.x requires restart for bus realloc
+    # Check if WLED applied the new total immediately; also reboot cleanly on <=0.15.0 or when
+    # hw.led.ld flipped false->true so the ESP32 RMT LED driver re-initializes cleanly.
     applied_count = -1
     rebooted = False
     try:
@@ -494,7 +525,12 @@ async def apply_controller_pin_trim(
     except Exception:
         pass
 
-    if applied_count != new_total:
+    needs_reboot = (
+        applied_count != new_total
+        or was_ld_disabled
+        or not _supports_zero_fps_unlock(ctrl.version)
+    )
+    if needs_reboot:
         try:
             await client.post(f"http://{ctrl.ip}/json/state", json={"rb": True}, timeout=3.0)
             rebooted = True
