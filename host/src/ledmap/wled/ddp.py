@@ -311,7 +311,8 @@ class DDPStreamer:
         push_spacing_s = (DDP_PUSH_SPACING_US * 1e-6) if pace_us > 0.0 else 0.0
         if sync_latch and frame_budget_s > 0.0 and len(prepared) > 1:
             elapsed_phase1 = time.perf_counter() - t_send_start
-            push_budget_s = max(0.0, frame_budget_s - elapsed_phase1)
+            # Reserve 3.5 ms of slack before frame deadline so UDP send jitter never overruns target FPS
+            push_budget_s = max(0.0, frame_budget_s - elapsed_phase1 - 0.0035)
             max_latch_s = prepared[0].bus_latch_s
             t_push_0 = time.perf_counter()
             last_target_s = -1.0

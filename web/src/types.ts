@@ -3,6 +3,7 @@ export interface WLEDController {
   name: string
   ip: string
   led_count: number
+  bus_lengths?: number[]
   version: string
   arch: string
   online: boolean
@@ -144,12 +145,24 @@ export interface PlanePreset {
   params: Record<string, unknown>
 }
 
+export interface GroupShape {
+  kind: 'box' | 'prism' | 'sphere'
+  center: [number, number, number]
+  size: [number, number, number]
+  yaw_deg: number
+  radius: number
+  polygon_xz: [number, number][]
+  y_min: number
+  y_max: number
+}
+
 export interface LEDGroup {
   id: string
   name: string
   color: string
   enabled: boolean
   led_ids: number[]
+  shape?: GroupShape | null
   corridor: PlaneCorridor
   animation: string
   brightness: number

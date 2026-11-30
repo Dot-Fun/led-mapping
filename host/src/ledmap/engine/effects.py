@@ -26,6 +26,7 @@ class EffectContext:
     masks_by_name: dict[str, np.ndarray] = field(default_factory=dict)
     masks_by_id: dict[str, np.ndarray] = field(default_factory=dict)
     groups: list[dict[str, Any]] = field(default_factory=list)
+    available_effects: dict[str, dict[str, Any]] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     dt: float = 0.033
 
@@ -126,8 +127,10 @@ def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np
     p = _normalize_bbox(xyz)
     speed = float(params.get("speed", 1.0))
     twist = float(params.get("scale", 2.0))
+    reverse = bool(params.get("reverse", True))
+    direction = 1.0 if reverse else -1.0
     angle = np.arctan2(p[:, 2], p[:, 0]) / (2.0 * np.pi)
-    hue = (angle + p[:, 1] * 0.35 * twist - t * speed * 0.35) % 1.0
+    hue = (angle + p[:, 1] * 0.35 * twist + direction * t * speed * 0.35) % 1.0
     sat = np.full(len(p), 0.95, dtype=np.float32)
     val = np.full(len(p), 0.95, dtype=np.float32)
     return _hsv_to_rgb(hue, sat, val)
@@ -209,7 +212,7 @@ BUILTIN_EFFECTS: dict[str, dict[str, Any]] = {
         "name": "3D Rainbow Vortex",
         "description": "Cylindrical rainbow helix spinning in 3D space.",
         "fn": effect_helix_vortex,
-        "defaults": {"speed": 1.0, "scale": 2.0},
+        "defaults": {"speed": 1.0, "scale": 2.0, "reverse": True},
     },
     "rising_embers": {
         "id": "rising_embers",

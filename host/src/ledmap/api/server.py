@@ -28,11 +28,13 @@ from ledmap.cameras.manager import (
     CameraFleetManager,
     configured_public_origin as _configured_public_origin,
 )
+from ledmap.engine.group_show import capture_led_ids_in_shape
 from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
 from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
 from ledmap.models import (
+    GroupShape,
     LEDDescriptor,
     LEDGroup,
     PlaneCorridor,
@@ -2334,6 +2336,8 @@ class GroupCreateRequest(BaseModel):
     color: str | None = None
     led_ids: list[int] = []
     controller_ids: list[str] = []
+    shape: GroupShape | None = None
+    capture_from_shape: bool = False
     animation: str = "icy_shooting_stars"
     corridor: PlaneCorridor | None = None
 
@@ -2343,10 +2347,36 @@ class GroupPatchRequest(BaseModel):
     color: str | None = None
     enabled: bool | None = None
     led_ids: list[int] | None = None
+    shape: GroupShape | None = None
+    clear_shape: bool = False
+    capture_from_shape: bool = False
     corridor: PlaneCorridor | None = None
     animation: str | None = None
     brightness: float | None = None
     params: dict[str, Any] | None = None
+
+
+def _normalize_group_shape(shape: GroupShape) -> GroupShape:
+    kind = shape.kind if shape.kind in ("box", "prism", "sphere") else "box"
+    center = [round(float(v), 4) for v in (list(shape.center) + [0.0, 0.0, 0.0])[:3]]
+    size = [round(max(0.03, float(v)), 4) for v in (list(shape.size) + [0.5, 0.5, 0.5])[:3]]
+    yaw_deg = round(float(shape.yaw_deg), 2)
+    radius = round(max(0.03, float(shape.radius)), 4)
+    poly = [[round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in (shape.polygon_xz or []) if len(pt) >= 2]
+    y_min = round(float(min(shape.y_min, shape.y_max)), 4)
+    y_max = round(float(max(shape.y_min, shape.y_max)), 4)
+    if y_max <= y_min + 0.02:
+        y_max = round(y_min + 0.05, 4)
+    return GroupShape(
+        kind=kind,
+        center=center,
+        size=size,
+        yaw_deg=yaw_deg,
+        radius=radius,
+        polygon_xz=poly,
+        y_min=y_min,
+        y_max=y_max,
+    )
 
 
 def _auto_fit_corridor_for_leds(led_ids: list[int], normal: list[float] | None = None) -> PlaneCorridor:
@@ -2409,8 +2439,11 @@ async def create_group(req: GroupCreateRequest):
     slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in name).strip("-") or "group"
     gid = f"{slug}-{int(time.time() * 1000) % 100000}"
 
+    shape = _normalize_group_shape(req.shape) if req.shape is not None else None
     led_ids = sorted({int(x) for x in req.led_ids})
-    if not led_ids and req.controller_ids:
+    if shape is not None and (req.capture_from_shape or not led_ids) and state.project.map_3d:
+        led_ids = capture_led_ids_in_shape(state.project.map_3d.leds, shape)
+    elif not led_ids and req.controller_ids:
         cid_set = set(req.controller_ids)
         led_ids = sorted(d.global_id for d in state.project.led_table if d.controller_id in cid_set)
 
@@ -2426,6 +2459,7 @@ async def create_group(req: GroupCreateRequest):
         color=color,
         enabled=True,
         led_ids=led_ids,
+        shape=shape,
         corridor=corridor,
         animation=req.animation or "icy_shooting_stars",
     )
@@ -2448,7 +2482,13 @@ async def update_group(group_id: str, req: GroupPatchRequest):
         grp.color = req.color.strip()
     if req.enabled is not None:
         grp.enabled = bool(req.enabled)
-    if req.led_ids is not None:
+    if req.clear_shape:
+        grp.shape = None
+    elif req.shape is not None:
+        grp.shape = _normalize_group_shape(req.shape)
+    if req.capture_from_shape and grp.shape is not None and state.project.map_3d:
+        grp.led_ids = capture_led_ids_in_shape(state.project.map_3d.leds, grp.shape)
+    elif req.led_ids is not None:
         grp.led_ids = sorted({int(x) for x in req.led_ids})
     if req.corridor is not None:
         grp.corridor = _normalize_corridor(req.corridor)

@@ -201,14 +201,28 @@ class PlanePreset(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class GroupShape(BaseModel):
+    """Optional 3D geometry volume attached to an LEDGroup (box, extruded polygon prism, or sphere)."""
+
+    kind: Literal["box", "prism", "sphere"] = "box"
+    center: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    size: list[float] = Field(default_factory=lambda: [0.5, 0.5, 0.5])
+    yaw_deg: float = 0.0
+    radius: float = 0.35
+    polygon_xz: list[list[float]] = Field(default_factory=list)
+    y_min: float = -0.5
+    y_max: float = 0.5
+
+
 class LEDGroup(BaseModel):
-    """Named painted/boxed 3D LED zone with its own isolated parallel planes & animation."""
+    """Named painted/boxed/shaped 3D LED zone with its own isolated parallel planes & animation."""
 
     id: str
     name: str
     color: str = "#38bdf8"
     enabled: bool = True
     led_ids: list[int] = Field(default_factory=list)
+    shape: GroupShape | None = None
     corridor: PlaneCorridor = Field(default_factory=PlaneCorridor)
     animation: str = "icy_shooting_stars"
     brightness: float = 1.0

@@ -344,6 +344,7 @@ class EffectEngine:
         params: dict[str, Any],
         ctx_template: EffectContext,
         dt: float,
+        all_effects: dict[str, dict[str, Any]] | None = None,
     ) -> np.ndarray:
         if eff.get("wants_ctx"):
             eid = str(eff["id"])
@@ -359,6 +360,7 @@ class EffectEngine:
                 masks_by_name=ctx_template.masks_by_name,
                 masks_by_id=ctx_template.masks_by_id,
                 groups=ctx_template.groups,
+                available_effects=all_effects or {},
                 state=st,
                 dt=dt,
             )
@@ -379,11 +381,11 @@ class EffectEngine:
         eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
         rgb = np.zeros((n, 3), dtype=np.uint8)
         if np.any(mask):
-            rgb[mask] = self._invoke_effect(eff, xyz[mask], t, params, ctx_template, dt)
+            rgb[mask] = self._invoke_effect(eff, xyz[mask], t, params, ctx_template, dt, effs)
         else:
             synth = np.zeros((n, 3), dtype=np.float32)
             synth[:, 0] = np.linspace(-1.0, 1.0, n)
-            rgb = self._invoke_effect(eff, synth, t, params, ctx_template, dt)
+            rgb = self._invoke_effect(eff, synth, t, params, ctx_template, dt, effs)
         return rgb
 
     def _rt_thread_loop(self) -> None:
@@ -432,11 +434,11 @@ class EffectEngine:
                 rgb = np.zeros((n, 3), dtype=np.uint8)
                 try:
                     if np.any(mask):
-                        rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled)
+                        rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled, effs)
                     else:
                         synth = np.zeros((n, 3), dtype=np.float32)
                         synth[:, 0] = np.linspace(-1.0, 1.0, n)
-                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled)
+                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs)
                 except Exception:
                     rgb.fill(0)
 

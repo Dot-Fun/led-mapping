@@ -1530,12 +1530,106 @@ button:disabled {
   border-radius: 9px;
   padding: 6px 8px;
 }
+.group-item.selected {
+  border-color: rgba(233, 207, 119, 0.45);
+  background: rgba(233, 207, 119, 0.055);
+}
 .group-item.editing {
-  border-color: rgba(56, 189, 248, 0.45);
-  background: rgba(56, 189, 248, 0.06);
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.07);
 }
 .group-item.disabled {
   opacity: 0.62;
+}
+.group-shape-tag {
+  margin-left: 6px;
+  padding: 1px 5px;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  vertical-align: middle;
+}
+.group-shape-panel {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+}
+.group-select-row {
+  display: flex;
+  gap: 6px;
+}
+.group-select {
+  width: 100%;
+  background: rgba(16, 15, 15, 0.85);
+  color: var(--df-text);
+  border: 1px solid rgba(255, 251, 237, 0.16);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-family: inherit;
+}
+.pin-chip {
+  font-size: 10px;
+  opacity: 0.88;
+}
+.group-3d-badge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(13, 11, 10, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 251, 237, 0.18);
+  color: #fffbed;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.group-3d-badge:hover,
+.group-3d-badge.selected {
+  background: rgba(20, 18, 17, 0.94);
+  box-shadow: 0 0 0 1px rgba(255, 251, 237, 0.25), 0 6px 18px rgba(0, 0, 0, 0.6);
+}
+.group-3d-badge.disabled {
+  opacity: 0.5;
+}
+.group-3d-name {
+  font-weight: 600;
+}
+.group-3d-anim {
+  font-size: 10px;
+  color: rgba(255, 251, 237, 0.65);
+}
+.poly-draw-hud {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(13, 11, 10, 0.9);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #fffbed;
+  font-size: 11px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  z-index: 20;
 }
 .group-row {
   display: flex;

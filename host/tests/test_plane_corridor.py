@@ -309,3 +309,135 @@ def test_multi_group_show_isolation_previews_and_api_crud(tmp_path: Path, monkey
     r_del = client.delete(f"/api/groups/{gid}")
     assert r_del.status_code == 200
     assert all(g["id"] != gid for g in r_del.json()["groups"])
+
+
+def test_group_3d_shape_capture_custom_effect_dispatch_and_vortex_reverse(tmp_path, monkeypatch):
+    """3D box/prism/sphere capture, custom 4-arg effect inside group_show, and helix_vortex reverse toggle."""
+    from fastapi.testclient import TestClient
+    from ledmap.api import server
+    from ledmap.engine.effects import BUILTIN_EFFECTS, EffectContext, effect_helix_vortex
+    from ledmap.engine.group_show import capture_led_ids_in_shape, effect_group_show
+    from ledmap.models import GroupShape, LEDDescriptor, Map3DResult, MappedLED3D, ProjectData, StudioSettings, WLEDController
+    from ledmap.storage import ProjectStore
+
+    # 1. Build a small 3x3x3 grid of mapped LEDs in [-1, 0, 1]^3
+    leds: list[MappedLED3D] = []
+    gid = 0
+    for ix, x in enumerate([-1.0, 0.0, 1.0]):
+        for iy, y in enumerate([-1.0, 0.0, 1.0]):
+            for iz, z in enumerate([-1.0, 0.0, 1.0]):
+                leds.append(
+                    MappedLED3D(
+                        global_id=gid,
+                        controller_id="c1",
+                        controller_name="PERL4",
+                        led_index=gid,
+                        x=x,
+                        y=y,
+                        z=z,
+                        source="measured",
+                    )
+                )
+                gid += 1
+
+    # Box around origin captures only (0, 0, 0) -> global_id 13
+    box = GroupShape(kind="box", center=[0.0, 0.0, 0.0], size=[0.6, 0.6, 0.6], yaw_deg=45.0)
+    assert capture_led_ids_in_shape(leds, box) == [13]
+
+    # Sphere around (1, 1, 1) with radius 0.2 captures only corner (1, 1, 1) -> global_id 26
+    sph = GroupShape(kind="sphere", center=[1.0, 1.0, 1.0], radius=0.2)
+    assert capture_led_ids_in_shape(leds, sph) == [26]
+
+    # Extruded 3D polygon prism covering x in [-1.2, -0.5], z in [-1.2, 1.2], y in [-0.2, 1.2]
+    # Matches x=-1, y in {0, 1}, z in {-1, 0, 1} -> 6 LEDs
+    prism = GroupShape(
+        kind="prism",
+        polygon_xz=[[-1.2, -1.2], [-0.5, -1.2], [-0.5, 1.2], [-1.2, 1.2]],
+        y_min=-0.2,
+        y_max=1.2,
+    )
+    prism_ids = capture_led_ids_in_shape(leds, prism)
+    assert len(prism_ids) == 6
+    assert all(leds[i].x == -1.0 and leds[i].y >= 0.0 for i in prism_ids)
+
+    # 2. Custom 4-arg wants_ctx effect dispatched inside group_show
+    def custom_green(sub_xyz, _t, _params, sub_ctx):
+        out = np.zeros((len(sub_xyz), 3), dtype=np.uint8)
+        out[:, 1] = 220 if sub_ctx is not None else 0
+        return out
+
+    xyz = np.array([[l.x, l.y, l.z] for l in leds], dtype=np.float32)
+    ctx = EffectContext(
+        scene_name="shape-test",
+        xyz=xyz,
+        controller_ids=["c1"] * len(leds),
+        controller_names=["PERL4"] * len(leds),
+        led_indices=np.arange(len(leds), dtype=np.int32),
+        global_ids=np.arange(len(leds), dtype=np.int32),
+        groups=[
+            {
+                "id": "g-custom",
+                "name": "CustomZone",
+                "enabled": True,
+                "led_ids": [13, 26],
+                "animation": "my_custom_green",
+                "brightness": 1.0,
+                "params": {"speed": 1.0},
+            }
+        ],
+        available_effects={
+            "my_custom_green": {
+                "id": "my_custom_green",
+                "fn": custom_green,
+                "defaults": {},
+                "wants_ctx": True,
+            }
+        },
+        state={},
+        dt=0.033,
+    )
+    rgb = effect_group_show(xyz, 0.2, {}, ctx)
+    assert int(rgb[13, 1]) == 220 and int(rgb[26, 1]) == 220
+    assert int(rgb[0, 1]) == 0
+
+    # 3. API shape create + capture_from_shape + clear_shape
+    c1 = WLEDController(id="c1", name="PERL4", ip="192.168.0.113", led_count=len(leds), bus_lengths=[len(leds)], online=True)
+    proj = ProjectData(
+        name="shape-api",
+        created_at=time.time(),
+        controllers=[c1],
+        led_table=[LEDDescriptor(global_id=i, controller_id="c1", controller_name="PERL4", led_index=i) for i in range(len(leds))],
+        map_3d=Map3DResult(leds=leds, total_leds=len(leds), measured_count=len(leds)),
+    )
+    store = ProjectStore(tmp_path)
+    store.save(proj)
+    settings = StudioSettings(active_project="shape-api")
+    store.save_studio_settings(settings)
+    monkeypatch.setattr(server.state, "store", store)
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state, "studio_settings", settings)
+    client = TestClient(server.app)
+
+    r_new = client.post("/api/groups", json={"name": "PrismZone", "shape": prism.model_dump(), "capture_from_shape": True})
+    assert r_new.status_code == 200
+    g_out = r_new.json()["group"]
+    assert g_out["shape"]["kind"] == "prism"
+    assert g_out["led_ids"] == prism_ids
+
+    r_clr = client.patch(f"/api/groups/{g_out['id']}", json={"clear_shape": True})
+    assert r_clr.status_code == 200
+    assert r_clr.json()["group"]["shape"] is None
+    assert r_clr.json()["group"]["led_ids"] == prism_ids
+
+    # 4. 3D Rainbow Vortex defaults to reverse=True and flips direction when reverse=False
+    assert BUILTIN_EFFECTS["helix_vortex"]["defaults"]["reverse"] is True
+    ring_xyz = np.array([[np.cos(a), 0.0, np.sin(a)] for a in np.linspace(0, 2 * np.pi, 16, endpoint=False)], dtype=np.float32)
+    # Default (reverse=True) matches explicit reverse=True, and differs from reverse=False at t > 0
+    rgb_def = effect_helix_vortex(ring_xyz, 0.7, {"speed": 1.0, "scale": 2.0})
+    rgb_rev = effect_helix_vortex(ring_xyz, 0.7, {"speed": 1.0, "scale": 2.0, "reverse": True})
+    rgb_fwd = effect_helix_vortex(ring_xyz, 0.7, {"speed": 1.0, "scale": 2.0, "reverse": False})
+    assert np.array_equal(rgb_def, rgb_rev)
+    assert not np.array_equal(rgb_def, rgb_fwd)
+    # At -t with reverse=False it matches +t with reverse=True
+    rgb_neg = effect_helix_vortex(ring_xyz, -0.7, {"speed": 1.0, "scale": 2.0, "reverse": False})
+    assert np.array_equal(rgb_rev, rgb_neg)
