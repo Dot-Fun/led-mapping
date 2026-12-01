@@ -537,7 +537,10 @@ async def lifespan(_app: FastAPI):
         and state.project.map_3d is not None
     ):
         try:
-            await state.engine.start()
+            await state.engine.start(
+                on_frame_bytes=state.broadcast_bytes,
+                has_ws_clients=lambda: bool(state.ws_clients),
+            )
         except Exception:
             pass
     yield
