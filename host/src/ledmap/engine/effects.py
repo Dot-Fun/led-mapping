@@ -31,8 +31,8 @@ class EffectContext:
     dt: float = 0.033
 
 
-def _hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Vectorized HSV [0,1] -> RGB uint8 (N, 3)."""
+def _hsv_to_rgb_f32(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Vectorized HSV [0,1] -> RGB float32 [0.0, 255.0] (N, 3)."""
     h = np.mod(h, 1.0)
     i = np.floor(h * 6.0).astype(np.int32)
     f = h * 6.0 - i
@@ -44,8 +44,20 @@ def _hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
     r = np.select([i_mod == 0, i_mod == 1, i_mod == 2, i_mod == 3, i_mod == 4, i_mod == 5], [v, q, p, p, t, v])
     g = np.select([i_mod == 0, i_mod == 1, i_mod == 2, i_mod == 3, i_mod == 4, i_mod == 5], [t, v, v, q, p, p])
     b = np.select([i_mod == 0, i_mod == 1, i_mod == 2, i_mod == 3, i_mod == 4, i_mod == 5], [p, p, t, v, v, q])
-    rgb = np.stack([r, g, b], axis=1)
-    return np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    rgb = np.stack([r, g, b], axis=1).astype(np.float32, copy=False)
+    return np.clip(rgb * np.float32(255.0), 0.0, 255.0)
+
+
+def _hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Vectorized HSV [0,1] -> RGB uint8 (N, 3)."""
+    return np.rint(_hsv_to_rgb_f32(h, s, v)).astype(np.uint8)
+
+
+def _finalize_rgb(rgb_f32: np.ndarray, params: dict[str, Any]) -> np.ndarray:
+    """Return float32 [0..255] when the real-time dither pipeline requests it, else uint8."""
+    if params.get("_float32"):
+        return np.clip(rgb_f32.astype(np.float32, copy=False), 0.0, 255.0)
+    return np.clip(np.rint(rgb_f32), 0.0, 255.0).astype(np.uint8)
 
 
 def _normalize_bbox(xyz: np.ndarray) -> np.ndarray:
@@ -83,7 +95,7 @@ def effect_sweep_plane(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.
     val = np.exp(-((dist / max(thickness, 0.03)) ** 2))
     hue = (hue_shift + 0.25 * (coord + 1.0) * 0.5 + t * 0.05) % 1.0
     sat = np.full(len(p), 0.85, dtype=np.float32)
-    return _hsv_to_rgb(hue, sat, val)
+    return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)
 
 
 def effect_expanding_sphere(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
@@ -100,7 +112,7 @@ def effect_expanding_sphere(xyz: np.ndarray, t: float, params: dict[str, Any]) -
     val = wave ** 2.2
     hue = (r * 0.35 - t * speed * 0.2) % 1.0
     sat = np.full(len(p), 0.92, dtype=np.float32)
-    return _hsv_to_rgb(hue, sat, val)
+    return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)
 
 
 def effect_plasma_3d(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
@@ -119,7 +131,7 @@ def effect_plasma_3d(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.nd
     hue = (0.5 + 0.5 * field + tt * 0.06) % 1.0
     sat = np.full(len(p), 0.9, dtype=np.float32)
     val = np.clip(0.35 + 0.65 * (0.5 + 0.5 * np.cos(field * np.pi)), 0.0, 1.0)
-    return _hsv_to_rgb(hue, sat, val)
+    return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)
 
 
 def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
@@ -133,7 +145,7 @@ def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np
     hue = (angle + p[:, 1] * 0.35 * twist + direction * t * speed * 0.35) % 1.0
     sat = np.full(len(p), 0.95, dtype=np.float32)
     val = np.full(len(p), 0.95, dtype=np.float32)
-    return _hsv_to_rgb(hue, sat, val)
+    return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)
 
 
 def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
@@ -155,7 +167,7 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
     r = np.clip(heat * 2.2, 0.0, 1.0)
     g = np.clip((heat - 0.35) * 1.9, 0.0, 1.0)
     b = np.clip((heat - 0.78) * 3.5, 0.0, 1.0)
-    return np.clip(np.stack([r, g, b], axis=1) * 255.0, 0, 255).astype(np.uint8)
+    return _finalize_rgb(np.stack([r, g, b], axis=1).astype(np.float32) * np.float32(255.0), params)
 
 
 def effect_axis_test(xyz: np.ndarray, _t: float, _params: dict[str, Any]) -> np.ndarray:

@@ -140,6 +140,7 @@ class DDPStreamer:
         self._seq = 1
         self._layout_sig: tuple | None = None
         self._prepared: list[_PreparedController] = []
+        self._dither_err: np.ndarray | None = None
 
     def close(self) -> None:
         try:
@@ -241,6 +242,7 @@ class DDPStreamer:
         sync_latch: bool = False,
         frame_budget_s: float = 0.0,
         stop_evt: threading.Event | None = None,
+        dither: bool = False,
     ) -> None:
         """Split a unified (M, 3) RGB array by controller and transmit with synchronized DDP_PUSH.
 
@@ -248,12 +250,34 @@ class DDPStreamer:
         AP and ESP32 RX queues never burst-overflow. Phase 2 fires every controller's final DDP_PUSH
         packet—optionally delaying shorter-bus controllers by (max_bus_latch - ctrl_bus_latch) within
         frame_budget_s so all strips visually latch their WS2812B LEDs at the same instant.
+
+        When ``dither=True``, applies 1st-order delta-sigma temporal error-diffusion dithering across
+        frames (with per-LED golden-ratio phase spread and exact zero-black preservation) so slow
+        animations and low-brightness fades never exhibit 8-bit integer stair-stepping.
         """
         if not controllers or not led_table:
             return
-        if brightness < 0.999:
+        if dither:
+            target = global_rgb.astype(np.float32, copy=False)
+            if brightness < 0.999:
+                target = target * np.float32(brightness)
+            target = np.clip(target, 0.0, 255.0)
+            if self._dither_err is None or self._dither_err.shape != target.shape:
+                idx = np.arange(target.shape[0], dtype=np.float32)[:, None]
+                ch = np.array([[0.0, 0.33333334, 0.6666667]], dtype=np.float32)
+                self._dither_err = np.mod(idx * np.float32(0.61803398875) + ch, 1.0) - np.float32(0.5)
+            acc = target + self._dither_err
+            out = np.floor(acc + np.float32(0.5))
+            np.clip(out, 0.0, 255.0, out=out)
+            zero_mask = target <= np.float32(1e-4)
+            out[zero_mask] = 0.0
+            err = np.clip(acc - out, -0.5, 0.5)
+            err[zero_mask] = 0.0
+            self._dither_err = err
+            scaled = out.astype(np.uint8)
+        elif brightness < 0.999 or global_rgb.dtype != np.uint8:
             scaled = np.clip(
-                global_rgb.astype(np.float32, copy=False) * np.float32(brightness),
+                np.rint(global_rgb.astype(np.float32, copy=False) * np.float32(brightness)),
                 0.0,
                 255.0,
             ).astype(np.uint8)

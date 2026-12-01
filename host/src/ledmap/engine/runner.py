@@ -424,6 +424,7 @@ class EffectEngine:
             phase_t += dt_scaled
             render_params = dict(params)
             render_params["speed"] = 1.0
+            render_params["_float32"] = True
 
             period = 1.0 / max(target_fps, 5.0)
             n = len(table)
@@ -431,16 +432,16 @@ class EffectEngine:
             if n > 0:
                 effs = self._all_effects(force_custom=False)
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
-                rgb = np.zeros((n, 3), dtype=np.uint8)
+                rgb = np.zeros((n, 3), dtype=np.float32)
                 try:
                     if np.any(mask):
                         rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled, effs)
                     else:
                         synth = np.zeros((n, 3), dtype=np.float32)
                         synth[:, 0] = np.linspace(-1.0, 1.0, n)
-                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs)
+                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs).astype(np.float32, copy=False)
                 except Exception:
-                    rgb.fill(0)
+                    rgb.fill(0.0)
 
                 render_s = time.perf_counter() - frame_start
                 work_ms = render_s * 1000.0
@@ -454,11 +455,16 @@ class EffectEngine:
                     sync_latch=sync_latch,
                     frame_budget_s=send_budget_s,
                     stop_evt=self._stop_evt,
+                    dither=True,
                 )
 
                 # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected
                 has_ws = self._has_ws_clients
-                raw_bytes = rgb.tobytes() if (has_ws is None or has_ws()) else None
+                raw_bytes = (
+                    np.clip(np.rint(rgb), 0.0, 255.0).astype(np.uint8).tobytes()
+                    if (has_ws is None or has_ws())
+                    else None
+                )
                 with self._lock:
                     if raw_bytes is not None:
                         self._latest_rgb = raw_bytes

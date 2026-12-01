@@ -904,3 +904,47 @@ def render(xyz, t, params):
     # Old Bus 1 LED #6 (x=6.0) now lives at led_index=4, global_id=4 with its exact original x=6.0 preserved!
     led4 = next(l for l in proj.map_3d.leds if l.global_id == 4)
     assert led4.led_index == 4 and led4.x == 6.0 and led4.y == pytest.approx(0.6)
+
+
+def test_temporal_dithering_preserves_fractional_brightness_and_zero_black() -> None:
+    """1st-order delta-sigma temporal dithering eliminates 8-bit stepping while keeping true black at 0."""
+    ddp = DDPStreamer()
+    captured: list[np.ndarray] = []
+
+    class _CaptureSock:
+        def sendto(self, data: bytes, _addr):
+            payload = np.frombuffer(bytes(data[10:]), dtype=np.uint8).reshape(-1, 3).copy()
+            captured.append(payload)
+            return len(data)
+        def close(self):
+            pass
+
+    ddp._sock.close()
+    ddp._sock = _CaptureSock()  # type: ignore[assignment]
+
+    ctrl = WLEDController(id="c1", name="Test", ip="127.0.0.1", led_count=4, online=True)
+    tbl = [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Test", led_index=i) for i in range(4)]
+
+    # LED 0 = exact black (0.0); LED 1 = fractional (2.25, 0.40, 10.75)
+    rgb_f = np.zeros((4, 3), dtype=np.float32)
+    rgb_f[1] = [2.25, 0.40, 10.75]
+    rgb_f[2] = [1.50, 1.50, 1.50]
+
+    for _ in range(80):
+        ddp.send_global_frame([ctrl], tbl, rgb_f, brightness=1.0, dither=True)
+
+    stack = np.stack(captured, axis=0).astype(np.float32)
+    # Zero black must stay strictly 0 on every single frame
+    assert np.all(stack[:, 0, :] == 0.0)
+    # Fractional values must time-average accurately within +/-0.05 LSB
+    assert stack[:, 1, 0].mean() == pytest.approx(2.25, abs=0.05)
+    assert stack[:, 1, 1].mean() == pytest.approx(0.40, abs=0.05)
+    assert stack[:, 1, 2].mean() == pytest.approx(10.75, abs=0.05)
+    assert stack[:, 2, 0].mean() == pytest.approx(1.50, abs=0.05)
+
+    # Built-in effects preserve float32 when _float32=True and stay uint8 by default
+    xyz = np.array([[0.0, 0.0, 0.0], [1.0, 0.5, -0.5]], dtype=np.float32)
+    f32 = BUILTIN_EFFECTS["plasma_3d"]["fn"](xyz, 0.5, {"speed": 0.4, "scale": 2.4, "_float32": True})
+    u8 = BUILTIN_EFFECTS["plasma_3d"]["fn"](xyz, 0.5, {"speed": 0.4, "scale": 2.4})
+    assert f32.dtype == np.float32 and u8.dtype == np.uint8
+    ddp.close()
