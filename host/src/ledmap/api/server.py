@@ -503,8 +503,9 @@ class AppState:
                 if live.bus_lengths:
                     c.bus_lengths = list(live.bus_lengths)
             fx_ctrls.append(c)
-        active_ids = {c.id for c in fx_ctrls}
-        fx_table = [d for d in self.project.led_table if d.controller_id in active_ids]
+        # Keep the full led_table so global_id indices stay 1:1 aligned across EffectEngine,
+        # DDPStreamer, and Viewport3D; DDPStreamer already skips controllers absent from fx_ctrls.
+        fx_table = list(self.project.led_table)
         scene_effects_dir = self.store.project_path(self.project.name).parent / "effects"
         self.engine.set_scene(
             fx_ctrls,

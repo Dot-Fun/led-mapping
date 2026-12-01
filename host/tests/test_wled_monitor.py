@@ -512,3 +512,37 @@ def test_status_exposes_server_boot_id_and_effect_running_persists() -> None:
     es = SceneEffectSettings(effect_id="helix_vortex", running=True)
     assert es.running is True
     assert SceneEffectSettings().running is False
+
+
+def test_sync_engine_scene_preserves_full_led_table_when_middle_controller_unselected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unselecting a controller in the middle of led_table must NOT truncate trailing controllers' global_ids."""
+    from ledmap.models import Map3DResult, MappedLED3D
+
+    c1 = WLEDController(id="c1", name="First", ip="192.168.0.10", led_count=3, selected=True, online=True)
+    c2 = WLEDController(id="c2", name="UnselectedMid", ip="192.168.20.53", led_count=4, selected=False, online=True)
+    c3 = WLEDController(id="c3", name="AMMO8Tail", ip="192.168.0.213", led_count=5, selected=True, online=True)
+    table = []
+    leds = []
+    gid = 0
+    for c in (c1, c2, c3):
+        for i in range(c.led_count):
+            table.append(LEDDescriptor(global_id=gid, controller_id=c.id, controller_name=c.name, led_index=i))
+            leds.append(MappedLED3D(global_id=gid, controller_id=c.id, controller_name=c.name, led_index=i, x=float(gid), y=0.0, z=0.0, source="measured"))
+            gid += 1
+    proj = ProjectData(
+        name="mid-unsel",
+        created_at=time.time(),
+        controllers=[c1, c2, c3],
+        led_table=table,
+        map_3d=Map3DResult(leds=leds, total_leds=len(leds), measured_count=len(leds)),
+    )
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state.wled, "controllers", {c.id: c for c in (c1, c2, c3)})
+
+    server.state.sync_engine_scene()
+    # Unselected c2 is excluded from DDP controllers, but full 12-entry led_table is preserved!
+    assert [c.id for c in server.state.engine._controllers] == ["c1", "c3"]
+    assert len(server.state.engine._led_table) == 12
+    assert bool(server.state.engine._mapped_mask[11]) is True  # last LED of c3 (AMMO8Tail) must stay mapped!
