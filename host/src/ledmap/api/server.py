@@ -44,6 +44,8 @@ from ledmap.models import (
     SceneEffectSettings,
     StudioSettings,
     WLEDController,
+    led_table_capacity,
+    validate_project_integrity,
 )
 from ledmap.storage import ProjectStore
 from ledmap.wled.announcer import WLEDAnnouncer
@@ -90,6 +92,7 @@ class AppState:
         self.busy_pct: int = 0
         self.busy_message: str = ""
         self.server_boot_id: str = uuid.uuid4().hex[:12]
+        self.integrity_warnings: list[str] = []
         self.work_seq: int = 0
         self.completion_seq: int = 0
         self.last_completion_status: str = ""
@@ -397,6 +400,7 @@ class AppState:
             "last_completion_message": self.last_completion_message,
             "wled_watching": bool(self.wled.is_watching),
             "server_boot_id": self.server_boot_id,
+            "integrity_warnings": list(self.integrity_warnings),
         }
 
     def require_not_busy(self) -> None:
@@ -515,6 +519,18 @@ class AppState:
             scene_effects_dir=scene_effects_dir,
             groups=[g.model_dump() for g in self.project.led_groups],
         )
+        self.integrity_warnings = validate_project_integrity(
+            self.project,
+            active_controllers=fx_ctrls,
+            engine_rgb_len=self.engine._rgb_capacity,
+        )
+        if self.integrity_warnings:
+            import logging as _logging
+            _logging.getLogger("ledmap.api").warning(
+                "Project integrity warnings (%s): %s",
+                self.project.name,
+                "; ".join(self.integrity_warnings),
+            )
         self.bump_project_rev()
 
 
@@ -2161,7 +2177,7 @@ async def paint_coverage():
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
     await state.engine.stop(blackout=False)
-    n = len(state.project.led_table)
+    n = led_table_capacity(state.project.led_table)
     rgb = np.zeros((n, 3), dtype=np.uint8)
     rgb[:, 0] = 255  # default all LEDs to RED (unmapped)
     if state.project.map_3d:
@@ -2192,13 +2208,14 @@ async def paint_coverage():
 async def blink_single_led(req: BlinkLedRequest):
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
-    if not (0 <= req.global_id < len(state.project.led_table)):
+    cap = led_table_capacity(state.project.led_table)
+    if not (0 <= req.global_id < cap):
         raise HTTPException(status_code=400, detail="Invalid global_id")
     await state.stop_paint_hold()
     was_running = state.engine.running
     if was_running:
         await state.engine.stop(blackout=False)
-    rgb = np.zeros((len(state.project.led_table), 3), dtype=np.uint8)
+    rgb = np.zeros((cap, 3), dtype=np.uint8)
     rgb[req.global_id] = (255, 255, 255)
     state.ddp.send_global_frame(state.project.controllers, state.project.led_table, rgb)
     await asyncio.sleep(min(3.0, req.duration_ms / 1000.0))

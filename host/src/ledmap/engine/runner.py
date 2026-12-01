@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 import numpy as np
 
 from ledmap.engine.effects import BUILTIN_EFFECTS, EffectContext, load_custom_effects
-from ledmap.models import LEDDescriptor, Map3DResult, WLEDController
+from ledmap.models import LEDDescriptor, Map3DResult, WLEDController, led_table_capacity
 from ledmap.wled.ddp import (
     DDPStreamer,
     estimate_controller_bus_latch_s,
@@ -43,6 +43,7 @@ class EffectEngine:
         self._led_table: list[LEDDescriptor] = []
         self._xyz = np.zeros((0, 3), dtype=np.float32)
         self._mapped_mask = np.zeros(0, dtype=bool)
+        self._rgb_capacity: int = 0
         self._ctx_template: EffectContext = EffectContext()
         self._effect_states: dict[str, dict[str, Any]] = {}
         self._on_frame: Callable[[dict[str, Any]], Awaitable[None]] | None = None
@@ -146,24 +147,34 @@ class EffectEngine:
     ) -> None:
         ctrls = list(controllers)
         table = list(led_table)
-        n = len(table)
+        n = led_table_capacity(table)
+        desc_by_gid = {int(d.global_id): d for d in table if int(d.global_id) >= 0}
+        active_ctrl_ids = {c.id for c in ctrls}
         xyz = np.zeros((n, 3), dtype=np.float32)
         mask = np.zeros(n, dtype=bool)
         if map_3d:
             for led in map_3d.leds:
-                if 0 <= led.global_id < n and led.source in ("measured", "interpolated"):
+                if (
+                    0 <= led.global_id < n
+                    and led.source in ("measured", "interpolated")
+                    and (not active_ctrl_ids or led.controller_id in active_ctrl_ids)
+                ):
                     xyz[led.global_id] = (led.x, led.y, led.z)
                     mask[led.global_id] = True
 
-        # Build aligned EffectContext arrays for mapped LEDs (or full table when unmapped)
-        use_idx = np.flatnonzero(mask) if np.any(mask) else np.arange(n, dtype=np.int32)
-        ctx_xyz = xyz[use_idx] if np.any(mask) else np.zeros((len(use_idx), 3), dtype=np.float32)
-        if not np.any(mask) and len(use_idx) > 0:
-            ctx_xyz[:, 0] = np.linspace(-1.0, 1.0, len(use_idx))
-        ctx_cids = [table[int(i)].controller_id for i in use_idx]
-        ctx_cnames = [table[int(i)].controller_name for i in use_idx]
-        ctx_lidx = np.array([table[int(i)].led_index for i in use_idx], dtype=np.int32)
-        ctx_gids = np.array([table[int(i)].global_id for i in use_idx], dtype=np.int32)
+        # Build aligned EffectContext arrays for mapped LEDs (or present table global_ids when unmapped)
+        if np.any(mask):
+            use_idx = np.flatnonzero(mask)
+            ctx_xyz = xyz[use_idx]
+        else:
+            use_idx = np.array(sorted(desc_by_gid.keys()), dtype=np.int32)
+            ctx_xyz = np.zeros((len(use_idx), 3), dtype=np.float32)
+            if len(use_idx) > 0:
+                ctx_xyz[:, 0] = np.linspace(-1.0, 1.0, len(use_idx))
+        ctx_cids = [desc_by_gid[int(g)].controller_id if int(g) in desc_by_gid else "" for g in use_idx]
+        ctx_cnames = [desc_by_gid[int(g)].controller_name if int(g) in desc_by_gid else "" for g in use_idx]
+        ctx_lidx = np.array([desc_by_gid[int(g)].led_index if int(g) in desc_by_gid else 0 for g in use_idx], dtype=np.int32)
+        ctx_gids = np.array([int(g) for g in use_idx], dtype=np.int32)
         masks_by_name: dict[str, np.ndarray] = {}
         masks_by_id: dict[str, np.ndarray] = {}
         for cname in set(ctx_cnames):
@@ -211,6 +222,7 @@ class EffectEngine:
                 self._scene_cache = {}
             self._controllers = ctrls
             self._led_table = table
+            self._rgb_capacity = n
             self._xyz = xyz
             self._mapped_mask = mask
             self._ctx_template = ctx_template
@@ -369,7 +381,7 @@ class EffectEngine:
 
     def render_once(self, t: float, dt: float = 0.033) -> np.ndarray:
         with self._lock:
-            n = len(self._led_table)
+            n = self._rgb_capacity
             xyz = self._xyz
             mask = self._mapped_mask
             ctx_template = self._ctx_template
@@ -382,10 +394,11 @@ class EffectEngine:
         rgb = np.zeros((n, 3), dtype=np.uint8)
         if np.any(mask):
             rgb[mask] = self._invoke_effect(eff, xyz[mask], t, params, ctx_template, dt, effs)
-        else:
-            synth = np.zeros((n, 3), dtype=np.float32)
-            synth[:, 0] = np.linspace(-1.0, 1.0, n)
-            rgb = self._invoke_effect(eff, synth, t, params, ctx_template, dt, effs)
+        elif len(ctx_template.global_ids) > 0:
+            gids = ctx_template.global_ids
+            synth = np.zeros((len(gids), 3), dtype=np.float32)
+            synth[:, 0] = np.linspace(-1.0, 1.0, len(gids))
+            rgb[gids] = self._invoke_effect(eff, synth, t, params, ctx_template, dt, effs)
         return rgb
 
     def _rt_thread_loop(self) -> None:
@@ -405,6 +418,7 @@ class EffectEngine:
             with self._lock:
                 ctrls = self._controllers
                 table = self._led_table
+                n = self._rgb_capacity
                 xyz = self._xyz
                 mask = self._mapped_mask
                 ctx_template = self._ctx_template
@@ -427,7 +441,6 @@ class EffectEngine:
             render_params["_float32"] = True
 
             period = 1.0 / max(target_fps, 5.0)
-            n = len(table)
             work_ms = 0.0
             if n > 0:
                 effs = self._all_effects(force_custom=False)
@@ -436,10 +449,11 @@ class EffectEngine:
                 try:
                     if np.any(mask):
                         rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled, effs)
-                    else:
-                        synth = np.zeros((n, 3), dtype=np.float32)
-                        synth[:, 0] = np.linspace(-1.0, 1.0, n)
-                        rgb = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs).astype(np.float32, copy=False)
+                    elif len(ctx_template.global_ids) > 0:
+                        gids = ctx_template.global_ids
+                        synth = np.zeros((len(gids), 3), dtype=np.float32)
+                        synth[:, 0] = np.linspace(-1.0, 1.0, len(gids))
+                        rgb[gids] = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs).astype(np.float32, copy=False)
                 except Exception:
                     rgb.fill(0.0)
 

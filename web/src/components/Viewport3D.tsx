@@ -116,6 +116,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const onPaintLedsRef = useRef(onPaintLeds)
   onPaintLedsRef.current = onPaintLeds
   const requestRenderRef = useRef<() => void>(() => {})
+  const warnedOobRef = useRef(false)
 
   const polyScreenPtsRef = useRef<[number, number][]>([])
   const polyCursorRef = useRef<[number, number] | null>(null)
@@ -971,11 +972,21 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         colAttr.setXYZ(i, 1.0, 0.14, 0.14)
         continue
       }
-      if (colorMode === 'live' && liveRgb && led.global_id * 3 + 2 < liveRgb.length) {
-        const r = liveRgb[led.global_id * 3] / 255
-        const g = liveRgb[led.global_id * 3 + 1] / 255
-        const b = liveRgb[led.global_id * 3 + 2] / 255
-        colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
+      if (colorMode === 'live' && liveRgb) {
+        if (led.global_id * 3 + 2 < liveRgb.length) {
+          const r = liveRgb[led.global_id * 3] / 255
+          const g = liveRgb[led.global_id * 3 + 1] / 255
+          const b = liveRgb[led.global_id * 3 + 2] / 255
+          colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
+        } else {
+          colAttr.setXYZ(i, 0.18, 0.18, 0.22)
+          if (!warnedOobRef.current) {
+            warnedOobRef.current = true
+            console.warn(
+              `[Viewport3D] Live RGB buffer length (${liveRgb.length}) is smaller than LED global_id=${led.global_id} offset (${led.global_id * 3 + 2}); rendering out-of-bounds LEDs dim gray.`
+            )
+          }
+        }
       } else if (colorMode === 'coverage') {
         if (led.source === 'measured') {
           colAttr.setXYZ(i, 0.18, 0.9, 0.48)

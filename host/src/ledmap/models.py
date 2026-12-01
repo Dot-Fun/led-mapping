@@ -252,3 +252,69 @@ class ProjectData(BaseModel):
     patch_start_round: int = 0
     plane_presets: list[PlanePreset] = Field(default_factory=list)
     led_groups: list[LEDGroup] = Field(default_factory=list)
+
+
+def led_table_capacity(led_table: list[LEDDescriptor]) -> int:
+    """Return the required flat RGB/XYZ buffer length (max global_id + 1, or 0 if empty).
+
+    Always use this instead of len(led_table) when indexing buffers by LEDDescriptor.global_id
+    so sparse or filtered led_tables can never truncate trailing controllers.
+    """
+    if not led_table:
+        return 0
+    return max((int(d.global_id) for d in led_table), default=-1) + 1
+
+
+def validate_project_integrity(
+    project: ProjectData,
+    *,
+    active_controllers: list[WLEDController] | None = None,
+    engine_rgb_len: int | None = None,
+) -> list[str]:
+    """Fast, venue-agnostic invariant check for global_id / led_table / map_3d / engine alignment."""
+    warnings: list[str] = []
+    table = project.led_table
+    seen_gids: set[int] = set()
+    dup_gids = 0
+    ctrl_by_id = {c.id: c for c in project.controllers}
+    active_by_id = {c.id: c for c in (active_controllers if active_controllers is not None else project.controllers)}
+    oob_led_index_ctrls: set[str] = set()
+
+    for d in table:
+        if d.global_id < 0 or d.global_id in seen_gids:
+            dup_gids += 1
+        else:
+            seen_gids.add(d.global_id)
+        c = active_by_id.get(d.controller_id) or ctrl_by_id.get(d.controller_id)
+        if c is not None and c.led_count > 0 and not (0 <= d.led_index < c.led_count):
+            oob_led_index_ctrls.add(c.name or c.id)
+
+    if dup_gids > 0:
+        warnings.append(f"led_table has {dup_gids} duplicate or negative global_id entries")
+    for cname in sorted(oob_led_index_ctrls):
+        warnings.append(f"Controller '{cname}' has led_table indices outside its led_count")
+
+    if project.map_3d is not None:
+        orphan_map = 0
+        truncated_active: dict[str, int] = {}
+        for led in project.map_3d.leds:
+            if led.source not in ("measured", "interpolated"):
+                continue
+            if seen_gids and led.global_id not in seen_gids:
+                orphan_map += 1
+            if (
+                engine_rgb_len is not None
+                and led.controller_id in active_by_id
+                and led.global_id >= engine_rgb_len
+            ):
+                truncated_active[led.controller_name or led.controller_id] = (
+                    truncated_active.get(led.controller_name or led.controller_id, 0) + 1
+                )
+        if orphan_map > 0:
+            warnings.append(f"map_3d has {orphan_map} mapped LEDs whose global_id is absent from led_table")
+        for cname, cnt in sorted(truncated_active.items()):
+            warnings.append(
+                f"Active controller '{cname}' has {cnt} mapped LEDs beyond engine RGB length ({engine_rgb_len})"
+            )
+
+    return warnings

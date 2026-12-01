@@ -18,6 +18,7 @@ from ledmap.models import (
     ScanRound,
     ViewObservations,
     WLEDController,
+    led_table_capacity,
 )
 from ledmap.wled.ddp import DDPStreamer
 
@@ -390,7 +391,7 @@ async def run_scan_round(
         raise RuntimeError("No WLED controllers selected.")
 
     target_ids = active_global_ids if active_global_ids is not None else [d.global_id for d in led_table]
-    total_leds = len(led_table)
+    total_leds = led_table_capacity(led_table)
     settle_sec = max(0.03, settle_ms / 1000.0)
 
     async def emit(stage: str, step: int, total: int, message: str) -> None:

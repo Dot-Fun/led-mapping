@@ -11,6 +11,7 @@ Optimized for synchronized, low-jitter multi-ESP32 Wi-Fi streaming:
 """
 from __future__ import annotations
 
+import logging
 import socket
 import struct
 import threading
@@ -21,6 +22,8 @@ from typing import Iterable
 import numpy as np
 
 from ledmap.models import LEDDescriptor, WLEDController
+
+logger = logging.getLogger("ledmap.wled.ddp")
 
 DDP_PORT = 4048
 DDP_MAX_LEDS_PER_PACKET = 480  # 480 * 3 = 1440 bytes (fits cleanly in 1500 MTU)
@@ -141,6 +144,7 @@ class DDPStreamer:
         self._layout_sig: tuple | None = None
         self._prepared: list[_PreparedController] = []
         self._dither_err: np.ndarray | None = None
+        self._warned_oob_sig: tuple | None = None
 
     def close(self) -> None:
         try:
@@ -300,6 +304,16 @@ class DDPStreamer:
                     pc.buf[pc.dst_idx] = scaled[pc.src_idx]
                 else:
                     valid = pc.src_idx < n_global
+                    dropped = int((~valid).sum())
+                    if self._warned_oob_sig != self._layout_sig:
+                        logger.warning(
+                            "DDP global_rgb too small (%d) for controller %s (%d LEDs truncated; max global_id=%d)",
+                            n_global,
+                            pc.name,
+                            dropped,
+                            int(pc.src_idx.max()),
+                        )
+                        self._warned_oob_sig = self._layout_sig
                     pc.buf[pc.dst_idx[valid]] = scaled[pc.src_idx[valid]]
             raw = memoryview(pc.buf).cast("B")
             for offset, chunk_len, pkt in pc.packets:
