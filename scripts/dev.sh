@@ -5,7 +5,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${LEDMAP_BIND_HOST:-127.0.0.1}"
 export LEDMAP_BIND_HOST="$HOST"
 
-if [[ ! -x "$ROOT_DIR/macos-cam/.build/release/macos-cam" ]]; then
+SIM_MODE=0
+for arg in "$@"; do
+  if [[ "$arg" == "--sim" ]]; then
+    SIM_MODE=1
+    export LEDMAP_SIMULATION=1
+    export LEDMAP_DISABLE_HTTPS=1
+  fi
+done
+
+if [[ "$SIM_MODE" -eq 0 && ! -x "$ROOT_DIR/macos-cam/.build/release/macos-cam" ]]; then
   echo "Building macos-cam..."
   (cd "$ROOT_DIR/macos-cam" && swift build -c release)
 fi

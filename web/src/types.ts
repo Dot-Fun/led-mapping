@@ -185,6 +185,8 @@ export interface EffectMeta {
   description: string
   defaults: Record<string, unknown>
   scope?: 'scene' | 'custom' | 'builtin'
+  source_filename?: string
+  source_path?: string
 }
 
 export interface ProjectSummary {
@@ -210,6 +212,7 @@ export interface StudioSettings {
   scan_settle_ms: number
   walk_interval_sec: number
   diffused_recovery?: boolean
+  simulation_mode?: boolean
 }
 
 export interface PinTrimBusReport {
@@ -267,4 +270,8 @@ export interface EffectState {
   render_ms?: number
   jitter_ms?: number
   frames_sent?: number
+  simulation_mode?: boolean
+  paused?: boolean
+  phase_t?: number
+  effect_errors?: Record<string, string>
 }

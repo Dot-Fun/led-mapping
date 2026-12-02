@@ -5,6 +5,7 @@ import asyncio
 import base64
 import threading
 import time
+import traceback
 from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -56,9 +57,19 @@ class EffectEngine:
         # Cached custom & per-scene effects (reloaded only when file mtimes change)
         self._custom_cache: dict[str, dict[str, Any]] = {}
         self._custom_sig: tuple[tuple[str, int], ...] = ()
+        self._custom_errors: dict[str, str] = {}
         self._scene_cache: dict[str, dict[str, Any]] = {}
         self._scene_sig: tuple[tuple[str, int], ...] = ()
+        self._scene_errors: dict[str, str] = {}
+        self._runtime_errors: dict[str, str] = {}
         self._last_custom_check = 0.0
+
+        # Simulation mode & deterministic playback clock controls
+        self.simulation_mode: bool = False
+        self._paused: bool = False
+        self._pending_step_dt: float = 0.0
+        self._reset_phase_req: bool = False
+        self._phase_t: float = 0.0
 
         # Lock-free latest-frame slot for browser WebSocket mirroring
         self._latest_rgb: bytes | None = None
@@ -91,20 +102,38 @@ class EffectEngine:
         self._last_custom_check = now
 
         c_sig = self._dir_sig(self.custom_dir)
-        if c_sig != self._custom_sig:
-            self._custom_cache = load_custom_effects(self.custom_dir, scope="custom") if self.custom_dir else {}
+        if force or c_sig != self._custom_sig:
+            c_errs: dict[str, str] = {}
+            self._custom_cache = (
+                load_custom_effects(self.custom_dir, scope="custom", errors_out=c_errs)
+                if self.custom_dir
+                else {}
+            )
             self._custom_sig = c_sig
+            self._custom_errors = c_errs
             for eid in list(self._effect_states.keys()):
                 if eid.startswith("custom:"):
                     self._effect_states.pop(eid, None)
+            for eid in list(self._runtime_errors.keys()):
+                if eid.startswith("custom:"):
+                    self._runtime_errors.pop(eid, None)
 
         s_sig = self._dir_sig(self.scene_effects_dir)
-        if s_sig != self._scene_sig:
-            self._scene_cache = load_custom_effects(self.scene_effects_dir, scope="scene") if self.scene_effects_dir else {}
+        if force or s_sig != self._scene_sig:
+            s_errs: dict[str, str] = {}
+            self._scene_cache = (
+                load_custom_effects(self.scene_effects_dir, scope="scene", errors_out=s_errs)
+                if self.scene_effects_dir
+                else {}
+            )
             self._scene_sig = s_sig
+            self._scene_errors = s_errs
             for eid in list(self._effect_states.keys()):
                 if eid.startswith("scene:"):
                     self._effect_states.pop(eid, None)
+            for eid in list(self._runtime_errors.keys()):
+                if eid.startswith("scene:"):
+                    self._runtime_errors.pop(eid, None)
 
         return self._scene_cache, self._custom_cache
 
@@ -119,16 +148,48 @@ class EffectEngine:
 
     def list_effects(self) -> list[dict[str, Any]]:
         all_eff = self._all_effects(force_custom=True)
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for e in all_eff.values():
+            item: dict[str, Any] = {
                 "id": e["id"],
                 "name": e["name"],
                 "description": e["description"],
                 "defaults": e["defaults"],
                 "scope": e.get("scope", "builtin"),
             }
-            for e in all_eff.values()
-        ]
+            if e.get("source_filename"):
+                item["source_filename"] = e["source_filename"]
+            if e.get("source_path"):
+                item["source_path"] = e["source_path"]
+            out.append(item)
+        return out
+
+    def effect_errors(self) -> dict[str, str]:
+        with self._lock:
+            errs = dict(self._custom_errors)
+            errs.update(self._scene_errors)
+            errs.update(self._runtime_errors)
+            return errs
+
+    def sim_control(self, action: str, step_dt: float = 1.0 / 30.0) -> dict[str, Any]:
+        """Control simulation playback clock: pause, resume, step, or reset t=0."""
+        act = action.strip().lower()
+        with self._lock:
+            if act == "pause":
+                self._paused = True
+            elif act == "resume":
+                self._paused = False
+            elif act == "step":
+                self._paused = True
+                self._pending_step_dt += max(0.001, min(1.0, float(step_dt)))
+            elif act == "reset":
+                self._reset_phase_req = True
+                self._pending_step_dt = 0.0
+                self._phase_t = 0.0
+                self._effect_states.pop(self.effect_id, None)
+            else:
+                raise ValueError(f"Unsupported sim_control action: {action}")
+        return self.state_dict()
 
     def set_groups(self, groups: list[dict[str, Any]]) -> None:
         """Hot-update active scene LED groups without resetting running animation states."""
@@ -144,6 +205,7 @@ class EffectEngine:
         scene_name: str | None = None,
         scene_effects_dir: Path | None = None,
         groups: list[dict[str, Any]] | None = None,
+        simulation_mode: bool | None = None,
     ) -> None:
         ctrls = list(controllers)
         table = list(led_table)
@@ -195,11 +257,12 @@ class EffectEngine:
             groups=[dict(g) for g in groups] if groups is not None else list(self._ctx_template.groups),
         )
 
+        sim_active = self.simulation_mode if simulation_mode is None else bool(simulation_mode)
         # Compute safe fleet-wide sync FPS ceiling & longest WS2812B bus latch time
         active_cids = {d.controller_id for d in table}
         active_ctrls = [
             c for c in ctrls
-            if c.online and c.led_count > 0 and (not active_cids or c.id in active_cids)
+            if (sim_active or c.online) and c.led_count > 0 and (not active_cids or c.id in active_cids)
         ]
         rec_fps = 60.0
         bottleneck_name = ""
@@ -220,6 +283,7 @@ class EffectEngine:
                 self.scene_effects_dir = scene_effects_dir
                 self._scene_sig = ()
                 self._scene_cache = {}
+            self.simulation_mode = sim_active
             self._controllers = ctrls
             self._led_table = table
             self._rgb_capacity = n
@@ -230,7 +294,7 @@ class EffectEngine:
             self._recommended_fps = rec_fps
             self._bottleneck_controller = bottleneck_name
             self._max_bus_latch_ms = round(max_latch_ms, 1)
-            if ctrls and table:
+            if not sim_active and ctrls and table:
                 self.ddp.prepare_layout(ctrls, table)
 
     def _effective_fps_locked(self) -> float:
@@ -241,6 +305,9 @@ class EffectEngine:
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
             eff_fps = self._effective_fps_locked()
+            errs = dict(self._custom_errors)
+            errs.update(self._scene_errors)
+            errs.update(self._runtime_errors)
             return {
                 "running": self.running,
                 "effect_id": self.effect_id,
@@ -257,6 +324,10 @@ class EffectEngine:
                 "render_ms": round(self._render_ms, 2) if self.running else 0.0,
                 "jitter_ms": round(self._jitter_ms, 2) if self.running else 0.0,
                 "frames_sent": self._frames_sent,
+                "simulation_mode": bool(self.simulation_mode),
+                "paused": bool(self._paused),
+                "phase_t": round(self._phase_t, 3),
+                "effect_errors": errs,
             }
 
     def update_live(
@@ -345,7 +416,7 @@ class EffectEngine:
             self._render_ms = 0.0
             self._jitter_ms = 0.0
             ctrls = list(self._controllers)
-        if blackout and ctrls:
+        if blackout and ctrls and not self.simulation_mode:
             self.ddp.blackout(ctrls)
 
     def _invoke_effect(
@@ -427,6 +498,15 @@ class EffectEngine:
                 brightness = self.brightness
                 target_fps = self._effective_fps_locked()
                 sync_latch = self.sync_latch
+                sim_mode = self.simulation_mode
+                paused = self._paused
+                step_dt = self._pending_step_dt
+                self._pending_step_dt = 0.0
+                reset_req = self._reset_phase_req
+                self._reset_phase_req = False
+
+            if reset_req:
+                phase_t = 0.0
 
             # Integrate continuous phase so dragging the Speed slider smoothly accelerates/decelerates
             # without phase-teleporting t * speed by dozens of seconds!
@@ -434,7 +514,10 @@ class EffectEngine:
                 speed_mult = float(params.get("speed", 1.0))
             except (TypeError, ValueError):
                 speed_mult = 1.0
-            dt_scaled = dt_phase * speed_mult
+            if paused:
+                dt_scaled = step_dt * speed_mult
+            else:
+                dt_scaled = dt_phase * speed_mult
             phase_t += dt_scaled
             render_params = dict(params)
             render_params["speed"] = 1.0
@@ -454,32 +537,40 @@ class EffectEngine:
                         synth = np.zeros((len(gids), 3), dtype=np.float32)
                         synth[:, 0] = np.linspace(-1.0, 1.0, len(gids))
                         rgb[gids] = self._invoke_effect(eff, synth, phase_t, render_params, ctx_template, dt_scaled, effs).astype(np.float32, copy=False)
+                    if eid in self._runtime_errors:
+                        with self._lock:
+                            self._runtime_errors.pop(eid, None)
                 except Exception:
                     rgb.fill(0.0)
+                    tb = traceback.format_exc(limit=4).strip()[-1200:]
+                    with self._lock:
+                        self._runtime_errors[eid] = tb
 
                 render_s = time.perf_counter() - frame_start
                 work_ms = render_s * 1000.0
-                # Use idle inter-frame budget for paced pre-load + WS2812B bus-latch alignment
-                send_budget_s = max(0.0, period - render_s - 0.0025)
-                self.ddp.send_global_frame(
-                    ctrls,
-                    table,
-                    rgb,
-                    brightness=brightness,
-                    sync_latch=sync_latch,
-                    frame_budget_s=send_budget_s,
-                    stop_evt=self._stop_evt,
-                    dither=True,
-                )
+                if not sim_mode:
+                    # Use idle inter-frame budget for paced pre-load + WS2812B bus-latch alignment
+                    send_budget_s = max(0.0, period - render_s - 0.0025)
+                    self.ddp.send_global_frame(
+                        ctrls,
+                        table,
+                        rgb,
+                        brightness=brightness,
+                        sync_latch=sync_latch,
+                        frame_budget_s=send_budget_s,
+                        stop_evt=self._stop_evt,
+                        dither=True,
+                    )
 
                 # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected
                 has_ws = self._has_ws_clients
-                raw_bytes = (
-                    np.clip(np.rint(rgb), 0.0, 255.0).astype(np.uint8).tobytes()
-                    if (has_ws is None or has_ws())
-                    else None
-                )
+                if has_ws is None or has_ws():
+                    preview_rgb = rgb * np.float32(brightness) if (sim_mode and brightness < 0.999) else rgb
+                    raw_bytes = np.clip(np.rint(preview_rgb), 0.0, 255.0).astype(np.uint8).tobytes()
+                else:
+                    raw_bytes = None
                 with self._lock:
+                    self._phase_t = phase_t
                     if raw_bytes is not None:
                         self._latest_rgb = raw_bytes
                         self._latest_count = n
@@ -519,7 +610,7 @@ class EffectEngine:
         """Mirror the latest RGB frame to browser Three.js clients at ~15 FPS via raw binary WS frames."""
         last_sent_seq = -1
         while self.running:
-            await asyncio.sleep(0.066)
+            await asyncio.sleep(0.033 if self.simulation_mode else 0.066)
             has_ws = self._has_ws_clients
             if has_ws is not None and not has_ws():
                 continue

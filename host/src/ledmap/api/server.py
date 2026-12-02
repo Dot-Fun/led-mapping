@@ -25,6 +25,16 @@ from pydantic import BaseModel
 
 from ledmap.api.tls import HttpsSidecar
 from ledmap.api.webcam_page import render_webcam_html
+from ledmap.bundles import (
+    MAX_MODE_PY_BYTES,
+    MAX_SCENE_ZIP_BYTES,
+    export_modes_pack,
+    export_scene_bundle,
+    import_mode_or_pack,
+    import_scene_bundle,
+    scaffold_custom_effect,
+    validate_effect_filename,
+)
 from ledmap.cameras.manager import (
     CameraFleetManager,
     configured_public_origin as _configured_public_origin,
@@ -80,6 +90,8 @@ class AppState:
         self.fleet = CameraFleetManager(profiles_path=PROJECTS_DIR / "camera_profiles.json")
         self.engine = EffectEngine(self.ddp, custom_dir=CUSTOM_EFFECTS_DIR)
         self.studio_settings: StudioSettings = self.store.load_studio_settings()
+        if os.environ.get("LEDMAP_SIMULATION", "").strip().lower() in ("1", "true", "yes", "on"):
+            self.studio_settings.simulation_mode = True
         self.project: ProjectData = self.store.load_last_active_or_default(self.studio_settings)
         self.studio_settings.active_project = self.project.name
         self.ws_clients: set[WebSocket] = set()
@@ -167,9 +179,19 @@ class AppState:
             )
             await self.notify_state_changed("controllers")
 
+    def is_simulation_mode(self) -> bool:
+        return bool(self.studio_settings.simulation_mode)
+
+    def require_live_hardware(self, action: str = "perform hardware operations") -> None:
+        if self.is_simulation_mode():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Unavailable in Simulation Mode — disable SIM mode to {action}.",
+            )
+
     def sync_wled_watcher(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """Start WLED discovery/voice monitor when unlocked; stop completely when locked."""
-        if self.project.locked:
+        """Start WLED discovery/voice monitor when unlocked & live; stop completely when locked or in Simulation Mode."""
+        if self.project.locked or self.is_simulation_mode():
             if self.wled.is_watching:
                 self._has_wled_baseline = True
             self.wled.stop()
@@ -399,6 +421,7 @@ class AppState:
             "last_completion_status": self.last_completion_status,
             "last_completion_message": self.last_completion_message,
             "wled_watching": bool(self.wled.is_watching),
+            "simulation_mode": self.is_simulation_mode(),
             "server_boot_id": self.server_boot_id,
             "integrity_warnings": list(self.integrity_warnings),
         }
@@ -487,12 +510,16 @@ class AppState:
         return out
 
     def sync_engine_scene(self) -> None:
+        sim_mode = self.is_simulation_mode()
         bridge_ids = self.bridge_controller_ids()
         live_by_id = self.wled.controllers
-        all_ctrls = self.project.controllers or self.wled.list_controllers()
+        all_ctrls = self.project.controllers or ([] if sim_mode else self.wled.list_controllers())
         fx_ctrls: list[WLEDController] = []
         for c in all_ctrls:
             if c.id in bridge_ids or not c.selected:
+                continue
+            if sim_mode:
+                fx_ctrls.append(c.model_copy(update={"online": True}))
                 continue
             live = live_by_id.get(c.id)
             if live is not None:
@@ -518,6 +545,7 @@ class AppState:
             scene_name=self.project.name,
             scene_effects_dir=scene_effects_dir,
             groups=[g.model_dump() for g in self.project.led_groups],
+            simulation_mode=sim_mode,
         )
         self.integrity_warnings = validate_project_integrity(
             self.project,
@@ -540,17 +568,36 @@ state = AppState()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
+    sim_env = os.environ.get("LEDMAP_SIMULATION", "").strip().lower() in ("1", "true", "yes", "on")
+    import_path_raw = os.environ.get("LEDMAP_SIM_IMPORT_PATH", "").strip()
+    if import_path_raw:
+        imp_path = Path(import_path_raw).expanduser()
+        if imp_path.is_file():
+            try:
+                res = import_scene_bundle(state.store, imp_path.read_bytes(), filename=imp_path.name)
+                loaded = state.store.load(res["name"])
+                if loaded is not None:
+                    state.project = loaded
+                    state.restore_project_effect_settings()
+                    state.studio_settings.active_project = loaded.name
+                    state.studio_settings.simulation_mode = True
+                    state.store.save_studio_settings(state.studio_settings)
+            except Exception:
+                pass
     state.announcer.start(loop)
     state.sync_wled_watcher(loop)
-    await state.fleet.start()
-    state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
-    await state.https_sidecar.start()
+    if not sim_env:
+        await state.fleet.start()
+        state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
+        await state.https_sidecar.start()
     state.sync_engine_scene()
     if (
         "PYTEST_CURRENT_TEST" not in os.environ
-        and state.project.effect_settings is not None
-        and state.project.effect_settings.running
         and state.project.map_3d is not None
+        and (
+            (state.project.effect_settings is not None and state.project.effect_settings.running)
+            or sim_env
+        )
     ):
         try:
             await state.engine.start(
@@ -677,6 +724,7 @@ class StudioSettingsPatch(BaseModel):
     scan_settle_ms: int | None = None
     walk_interval_sec: int | None = None
     diffused_recovery: bool | None = None
+    simulation_mode: bool | None = None
 
 
 class ScanStartRequest(BaseModel):
@@ -747,19 +795,33 @@ async def _read_limited_body(request: Request, limit: int) -> bytes:
 
 @app.get("/api/controllers")
 async def get_controllers():
+    if state.is_simulation_mode():
+        sim_ctrls = [c.model_copy(update={"online": True}).model_dump() for c in state.project.controllers]
+        return {
+            "controllers": sim_ctrls,
+            "watching": False,
+            "simulation_mode": True,
+        }
     return {
         "controllers": [c.model_dump() for c in state.wled.list_controllers()],
         "watching": bool(state.wled.is_watching),
+        "simulation_mode": False,
     }
 
 
 @app.post("/api/controllers/refresh")
 async def refresh_controllers():
+    if state.is_simulation_mode():
+        return await get_controllers()
     if not state.project.locked:
         await state.wled.poll_nodes_gossip_once()
     ctrls = await state.wled.refresh_all()
     state.sync_engine_scene()
-    return {"controllers": [c.model_dump() for c in ctrls], "watching": bool(state.wled.is_watching)}
+    return {
+        "controllers": [c.model_dump() for c in ctrls],
+        "watching": bool(state.wled.is_watching),
+        "simulation_mode": False,
+    }
 
 
 @app.post("/api/controllers/add")
@@ -821,6 +883,7 @@ async def set_controller_bridge(controller_id: str, req: BridgeRequest):
 
 @app.post("/api/controllers/{controller_id}/identify")
 async def identify_controller(controller_id: str):
+    state.require_live_hardware("identify physical WLED controllers")
     c = state.wled.controllers.get(controller_id)
     if not c:
         raise HTTPException(status_code=404, detail="Controller not found")
@@ -905,6 +968,7 @@ async def pin_trim_preview():
 @app.post("/api/controllers/trim-pins")
 async def trim_controller_pins(req: TrimPinsRequest):
     """Safely trim oversized WLED per-pin lengths, back up project.json, remap indices, and re-solve 3D map."""
+    state.require_live_hardware("trim physical WLED pin lengths")
     state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LED table to remap")
@@ -1017,6 +1081,7 @@ async def trim_controller_pins(req: TrimPinsRequest):
 
 @app.post("/api/controllers/optimize-all")
 async def optimize_all_controllers():
+    state.require_live_hardware("optimize physical WLED controllers")
     ctrls = state.wled.list_controllers()
     diags = await asyncio.gather(
         *(inspect_wled_controller(c, state._proxy_client) for c in ctrls)
@@ -1047,6 +1112,7 @@ async def optimize_all_controllers():
 
 @app.post("/api/controllers/{controller_id}/optimize")
 async def optimize_one_controller(controller_id: str):
+    state.require_live_hardware("optimize physical WLED controllers")
     c = state.wled.controllers.get(controller_id)
     if not c:
         raise HTTPException(status_code=404, detail="Controller not found")
@@ -1349,6 +1415,7 @@ async def get_studio_settings():
 
 @app.post("/api/settings")
 async def update_studio_settings(req: StudioSettingsPatch):
+    prev_sim = state.is_simulation_mode()
     data = state.studio_settings.model_dump()
     patch = req.model_dump(exclude_none=True)
     if "color_mode" in patch and patch["color_mode"] not in ("live", "coverage", "controller"):
@@ -1364,6 +1431,13 @@ async def update_studio_settings(req: StudioSettingsPatch):
     data.update(patch)
     state.studio_settings = StudioSettings(**data)
     state.store.save_studio_settings(state.studio_settings)
+    if state.is_simulation_mode() != prev_sim:
+        if state.is_simulation_mode():
+            await state.stop_paint_hold()
+        state.sync_wled_watcher()
+        state.sync_engine_scene()
+        await state.broadcast_effect_state()
+        await state.notify_state_changed("simulation")
     await state.broadcast_ui_settings()
     return {"settings": state.studio_settings.model_dump()}
 
@@ -1490,11 +1564,98 @@ async def duplicate_project_route(name: str, req: ProjectDuplicateRequest):
     return {"ok": True, "name": copied.name, "locked": copied.locked}
 
 
+@app.get("/api/projects/{name}/export")
+async def export_project_bundle_route(name: str, include_rounds: bool = False):
+    try:
+        filename, payload = export_scene_bundle(state.store, name, include_rounds=include_rounds)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/projects/import")
+async def import_project_bundle_route(
+    request: Request,
+    filename: str = "",
+    target_name: str = "",
+    auto_sim: bool = True,
+):
+    state.require_not_busy()
+    raw = await _read_limited_body(request, MAX_SCENE_ZIP_BYTES)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty upload body")
+    try:
+        res = import_scene_bundle(
+            state.store,
+            raw,
+            target_name=target_name or None,
+            filename=filename,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to import scene: {exc}")
+
+    proj = state.store.load(res["name"])
+    if proj is None:
+        raise HTTPException(status_code=500, detail="Imported scene could not be loaded")
+
+    await state.stop_paint_hold()
+    await state.engine.stop(blackout=False)
+    state.project = proj
+    state.restore_project_effect_settings()
+    state.studio_settings.active_project = proj.name
+    # Auto-enable Simulation Mode when importing onto a machine with zero online WLEDs
+    has_online_wled = any(c.online for c in state.wled.list_controllers())
+    if auto_sim and not has_online_wled:
+        state.studio_settings.simulation_mode = True
+    state.store.save_studio_settings(state.studio_settings)
+    state.sync_wled_watcher()
+    state.sync_engine_scene()
+    if state.is_simulation_mode() and state.project.map_3d is not None:
+        await state.engine.start(
+            on_frame_bytes=state.broadcast_bytes,
+            has_ws_clients=lambda: bool(state.ws_clients),
+        )
+    await state.notify_state_changed("project")
+    await state.broadcast_ui_settings()
+    await state.broadcast_effect_state()
+    return {
+        "ok": True,
+        **res,
+        "active": proj.name,
+        "simulation_mode": state.is_simulation_mode(),
+    }
+
+
+@app.get("/api/projects/{name}/export-modes")
+async def export_project_modes_route(name: str, include_global: bool = False):
+    try:
+        filename, payload = export_modes_pack(
+            state.store,
+            name,
+            custom_dir=CUSTOM_EFFECTS_DIR,
+            include_global=include_global,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/api/controllers/sync-scene")
 async def sync_controllers_to_scene():
     """Sync live WLED hardware lengths & newly selected boxes into the active scene (shrinking,
     growing, and appending automatically, with backup before any shrink).
     """
+    state.require_live_hardware("sync live WLED hardware into the scene")
     state.require_not_busy()
     state.require_unlocked("sync controller lengths")
     await state.wled.poll_nodes_gossip_once()
@@ -1652,6 +1813,7 @@ async def get_active_project(full: bool = False):
 
 @app.post("/api/scan/start")
 async def start_scan_round(req: ScanStartRequest):
+    state.require_live_hardware("run camera/WLED scans")
     state.require_not_busy()
     state.require_unlocked("run new scans")
 
@@ -2173,6 +2335,7 @@ async def paint_coverage():
     - RED (255,0,0): unmapped LEDs (needs camera coverage)
     Holds continuously via 0.8s DDP refresh so WLED's live timeout never switches back off!
     """
+    state.require_live_hardware("paint physical WLEDs")
     state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
@@ -2211,6 +2374,8 @@ async def blink_single_led(req: BlinkLedRequest):
     cap = led_table_capacity(state.project.led_table)
     if not (0 <= req.global_id < cap):
         raise HTTPException(status_code=400, detail="Invalid global_id")
+    if state.is_simulation_mode():
+        return {"ok": True, "simulated": True}
     await state.stop_paint_hold()
     was_running = state.engine.running
     if was_running:
@@ -2284,6 +2449,185 @@ async def stop_effect(blackout: bool = False):
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
     return {"state": state.engine.state_dict()}
+
+
+class SimControlRequest(BaseModel):
+    action: str  # pause | resume | step | reset
+    step_dt: float = 1.0 / 30.0
+
+
+@app.post("/api/effects/sim-control")
+async def effect_sim_control(req: SimControlRequest):
+    try:
+        st = state.engine.sim_control(req.action, step_dt=req.step_dt)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    await state.broadcast_effect_state()
+    return {"state": st}
+
+
+class CustomEffectNewRequest(BaseModel):
+    name: str
+    scope: str = "scene"  # scene | custom
+
+
+class CustomEffectSourceUpdateRequest(BaseModel):
+    code: str
+
+
+def _resolve_custom_effect_path(effect_id: str) -> tuple[str, Path]:
+    if effect_id.startswith("scene:"):
+        stem = effect_id[len("scene:") :]
+        scope = "scene"
+        base_dir = state.store.project_path(state.project.name).parent / "effects"
+    elif effect_id.startswith("custom:"):
+        stem = effect_id[len("custom:") :]
+        scope = "custom"
+        base_dir = CUSTOM_EFFECTS_DIR
+    else:
+        raise HTTPException(status_code=400, detail="Only scene: and custom: Python modes have editable source")
+    try:
+        safe_fn = validate_effect_filename(f"{stem}.py")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return scope, base_dir / safe_fn
+
+
+@app.post("/api/effects/custom/new")
+async def create_custom_effect_route(req: CustomEffectNewRequest):
+    scope = "custom" if req.scope == "custom" else "scene"
+    target_dir = (
+        CUSTOM_EFFECTS_DIR
+        if scope == "custom"
+        else state.store.project_path(state.project.name).parent / "effects"
+    )
+    eid, path, code = scaffold_custom_effect(target_dir, req.name, scope=scope)
+    effects = state.engine.list_effects()
+    meta = next((e for e in effects if e["id"] == eid), None)
+    await state.engine.start(
+        effect_id=eid,
+        params=dict(meta["defaults"]) if meta else {},
+        on_frame_bytes=state.broadcast_bytes,
+        has_ws_clients=lambda: bool(state.ws_clients),
+    )
+    state.schedule_save_effect_settings()
+    await state.broadcast_effect_state()
+    await state.notify_state_changed("effects")
+    return {
+        "ok": True,
+        "effect_id": eid,
+        "filename": path.name,
+        "scope": scope,
+        "path": str(path),
+        "code": code,
+        "effects": effects,
+        "state": state.engine.state_dict(),
+    }
+
+
+@app.get("/api/effects/custom/{effect_id:path}/source")
+async def get_custom_effect_source(effect_id: str, download: bool = False):
+    scope, path = _resolve_custom_effect_path(effect_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Effect source not found for '{effect_id}'")
+    code = path.read_text(encoding="utf-8")
+    if download:
+        return Response(
+            content=code.encode("utf-8"),
+            media_type="text/x-python; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        )
+    errs = state.engine.effect_errors()
+    return {
+        "effect_id": effect_id,
+        "filename": path.name,
+        "scope": scope,
+        "path": str(path),
+        "code": code,
+        "error": errs.get(effect_id),
+    }
+
+
+@app.put("/api/effects/custom/{effect_id:path}/source")
+async def update_custom_effect_source(effect_id: str, req: CustomEffectSourceUpdateRequest):
+    scope, path = _resolve_custom_effect_path(effect_id)
+    raw = req.code.encode("utf-8")
+    if len(raw) > MAX_MODE_PY_BYTES:
+        raise HTTPException(status_code=413, detail="Effect source exceeds 512 KiB limit")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".py.tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(path)
+    effects = state.engine.list_effects()
+    errs = state.engine.effect_errors()
+    err = errs.get(effect_id)
+    await state.broadcast_effect_state()
+    await state.notify_state_changed("effects")
+    return {
+        "ok": err is None,
+        "effect_id": effect_id,
+        "filename": path.name,
+        "scope": scope,
+        "path": str(path),
+        "error": err,
+        "effects": effects,
+        "state": state.engine.state_dict(),
+    }
+
+
+@app.post("/api/effects/custom/import")
+async def import_custom_effect_route(
+    request: Request,
+    filename: str = "",
+    scope: str = "scene",
+    merge_presets: bool = True,
+    activate: bool = True,
+):
+    raw = await _read_limited_body(request, 10 * 1024 * 1024)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty upload body")
+    try:
+        res = import_mode_or_pack(
+            state.store,
+            state.project.name,
+            CUSTOM_EFFECTS_DIR,
+            raw,
+            filename=filename,
+            scope="custom" if scope == "custom" else "scene",
+            merge_presets=merge_presets,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    if res.get("project_modified"):
+        reloaded = state.store.load(state.project.name)
+        if reloaded is not None:
+            state.project = reloaded
+            state.sync_engine_scene()
+
+    effects = state.engine.list_effects()
+    first_eid = (res.get("imported_effect_ids") or [None])[0]
+    if activate and first_eid:
+        meta = next((e for e in effects if e["id"] == first_eid), None)
+        if meta is not None:
+            await state.engine.start(
+                effect_id=first_eid,
+                params=dict(meta["defaults"]),
+                on_frame_bytes=state.broadcast_bytes,
+                has_ws_clients=lambda: bool(state.ws_clients),
+            )
+            state.schedule_save_effect_settings()
+
+    await state.broadcast_effect_state()
+    await state.notify_state_changed("effects")
+    return {
+        "ok": True,
+        **res,
+        "effects": effects,
+        "state": state.engine.state_dict(),
+    }
 
 
 # ── Parallel Planes Presets (Per-Scene Saved 3D Corridors) ──────────────────

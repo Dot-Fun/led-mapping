@@ -121,6 +121,25 @@ export default function App() {
   const [brightness, setBrightness] = useState(140)
   const [settleMs, setSettleMs] = useState(110)
   const [diffusedRecovery, setDiffusedRecovery] = useState(false)
+  const [simulationMode, setSimulationMode] = useState(false)
+  const [nightMode, setNightMode] = useState(false)
+  const [ledSize, setLedSize] = useState(0.045)
+  const [recordingClip, setRecordingClip] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
+  const [exportIncludeRounds, setExportIncludeRounds] = useState(false)
+  const [codeEditor, setCodeEditor] = useState<{
+    effectId: string
+    filename: string
+    scope: string
+    path: string
+    code: string
+    dirty: boolean
+    saving: boolean
+    error: string | null
+  } | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const sceneFileInputRef = useRef<HTMLInputElement | null>(null)
+  const modeFileInputRef = useRef<HTMLInputElement | null>(null)
 
   const [selectedLed, setSelectedLed] = useState<MappedLED3D | null>(null)
   const [selectedCamera, setSelectedCamera] = useState<SolvedCameraPose | null>(null)
@@ -206,6 +225,7 @@ export default function App() {
     if (typeof s.scan_settle_ms === 'number') setSettleMs(s.scan_settle_ms)
     if (typeof s.walk_interval_sec === 'number') setWalkIntervalSec(s.walk_interval_sec)
     if (typeof s.diffused_recovery === 'boolean') setDiffusedRecovery(s.diffused_recovery)
+    if (typeof s.simulation_mode === 'boolean') setSimulationMode(s.simulation_mode)
   }, [])
 
   const patchStudioSettings = useCallback(
@@ -982,6 +1002,7 @@ export default function App() {
   }, [map3d])
   const offlineControllerIds = useMemo(() => {
     const ids = new Set<string>()
+    if (simulationMode) return ids
     const liveById = new Map(controllers.map((c) => [c.id, c]))
     for (const c of controllers) {
       if (!c.online) ids.add(c.id)
@@ -995,7 +1016,7 @@ export default function App() {
       }
     }
     return ids
-  }, [controllers, project])
+  }, [controllers, project, simulationMode])
   const offlineMappedNames = useMemo(() => {
     if (!project?.controllers) return [] as string[]
     return project.controllers
@@ -1455,8 +1476,308 @@ export default function App() {
     return { min: Math.floor((lo - pad) * 100) / 100, max: Math.ceil((hi + pad) * 100) / 100 }
   }, [map3d, planeNormal])
 
+  const handleToggleSimulationMode = useCallback(async () => {
+    const next = !simulationMode
+    await patchStudioSettings({ simulation_mode: next })
+    notify(
+      next ? 'celebrate' : 'info',
+      next
+        ? 'Simulation Mode ON — zero UDP traffic, offline preview active.'
+        : 'Simulation Mode OFF — live WLED hardware mode restored.'
+    )
+    await refreshAll()
+  }, [notify, patchStudioSettings, refreshAll, simulationMode])
+
+  const handleExportScene = useCallback(
+    (sceneName: string) => {
+      const url = `/api/projects/${encodeURIComponent(sceneName)}/export?include_rounds=${exportIncludeRounds ? 'true' : 'false'}`
+      window.open(url, '_blank', 'noopener')
+      notify('info', `Exporting "${sceneName}.ledscene.zip"...`)
+    },
+    [exportIncludeRounds, notify]
+  )
+
+  const handleImportSceneFile = useCallback(
+    async (file: File) => {
+      setSceneBusy(true)
+      try {
+        const r = await fetch(`/api/projects/import?filename=${encodeURIComponent(file.name)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: await file.arrayBuffer(),
+        })
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(data.detail || `Import failed (${r.status})`)
+        projectRevRef.current = -1
+        await refreshAll()
+        setScenesOpen(false)
+        const simNote = data.simulation_mode ? ' · Simulation Mode enabled' : ''
+        notify('celebrate', `Imported scene "${data.active}" (${data.mapped_count}/${data.total_leds} LEDs${simNote}).`)
+      } catch (e) {
+        notify('error', String(e))
+      } finally {
+        setSceneBusy(false)
+      }
+    },
+    [notify, refreshAll]
+  )
+
+  const handleExportModesPack = useCallback(() => {
+    const name = project?.name || 'default'
+    window.open(`/api/projects/${encodeURIComponent(name)}/export-modes`, '_blank', 'noopener')
+    notify('info', `Exporting "${name}.ledmodes.zip"...`)
+  }, [notify, project?.name])
+
+  const handleImportModeFile = useCallback(
+    async (file: File) => {
+      const lower = file.name.toLowerCase()
+      if (lower.endsWith('.py')) {
+        const ok = window.confirm(
+          `Import Python shader "${file.name}" into scene "${project?.name || 'default'}"?\n\nOnly import .py mode code from people you trust.`
+        )
+        if (!ok) return
+      }
+      try {
+        const r = await fetch(
+          `/api/effects/custom/import?filename=${encodeURIComponent(file.name)}&scope=scene&merge_presets=true&activate=true`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: await file.arrayBuffer(),
+          }
+        )
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(data.detail || `Mode import failed (${r.status})`)
+        if (Array.isArray(data.effects)) setEffects(data.effects)
+        if (data.state) setEffState(data.state)
+        if (data.project_modified) {
+          projectRevRef.current = -1
+          await refreshAll()
+        }
+        const ids = (data.imported_effect_ids || []) as string[]
+        notify(
+          'celebrate',
+          `Imported ${ids.length} mode${ids.length === 1 ? '' : 's'}${data.merged_groups ? ` · ${data.merged_groups} groups` : ''}${data.merged_presets ? ` · ${data.merged_presets} presets` : ''}.`
+        )
+      } catch (e) {
+        notify('error', String(e))
+      }
+    },
+    [notify, project?.name, refreshAll]
+  )
+
+  const handleOpenCodeEditor = useCallback(
+    async (effectId: string) => {
+      try {
+        const r = await fetch(`/api/effects/custom/${encodeURIComponent(effectId)}/source`)
+        const data = await r.json()
+        if (!r.ok) throw new Error(data.detail || `Failed to load source (${r.status})`)
+        setCodeEditor({
+          effectId,
+          filename: data.filename,
+          scope: data.scope,
+          path: data.path,
+          code: data.code,
+          dirty: false,
+          saving: false,
+          error: data.error || null,
+        })
+      } catch (e) {
+        notify('error', String(e))
+      }
+    },
+    [notify]
+  )
+
+  const handleSaveCodeEditor = useCallback(async () => {
+    if (!codeEditor || codeEditor.saving) return
+    setCodeEditor((prev) => (prev ? { ...prev, saving: true } : null))
+    try {
+      const r = await fetch(`/api/effects/custom/${encodeURIComponent(codeEditor.effectId)}/source`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: codeEditor.code }),
+      })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.detail || `Save failed (${r.status})`)
+      if (Array.isArray(data.effects)) setEffects(data.effects)
+      if (data.state) setEffState(data.state)
+      setCodeEditor((prev) =>
+        prev ? { ...prev, dirty: false, saving: false, error: data.error || null } : null
+      )
+      if (data.error) {
+        notify('error', `Saved ${codeEditor.filename} with syntax/load error — see traceback.`)
+      } else {
+        notify('celebrate', `Saved & hot-reloaded ${codeEditor.filename}.`)
+      }
+    } catch (e) {
+      setCodeEditor((prev) => (prev ? { ...prev, saving: false } : null))
+      notify('error', String(e))
+    }
+  }, [codeEditor, notify])
+
+  const handleCreateNewMode = useCallback(async () => {
+    const raw = window.prompt('New custom 3D mode name (e.g. Northern Lights):')?.trim()
+    if (!raw) return
+    try {
+      const res = await apiPost('/api/effects/custom/new', { name: raw, scope: 'scene' })
+      if (Array.isArray(res.effects)) setEffects(res.effects)
+      if (res.state) setEffState(res.state)
+      void patchStudioSettings({ color_mode: 'live' })
+      setCodeEditor({
+        effectId: res.effect_id,
+        filename: res.filename,
+        scope: res.scope,
+        path: res.path,
+        code: res.code,
+        dirty: false,
+        saving: false,
+        error: null,
+      })
+      notify('celebrate', `Created ${res.filename} — edit here or in your IDE for live hot-reload.`)
+    } catch (e) {
+      notify('error', String(e))
+    }
+  }, [apiPost, notify, patchStudioSettings])
+
+  const handleCopyModeCode = useCallback(
+    async (effectId: string) => {
+      try {
+        const r = await fetch(`/api/effects/custom/${encodeURIComponent(effectId)}/source`)
+        const data = await r.json()
+        if (!r.ok) throw new Error(data.detail || 'Could not load mode source')
+        await navigator.clipboard.writeText(data.code || '')
+        notify('celebrate', `Copied ${data.filename} to clipboard!`)
+      } catch (e) {
+        notify('error', String(e))
+      }
+    },
+    [notify]
+  )
+
+  const handleSimControl = useCallback(
+    async (action: 'pause' | 'resume' | 'step' | 'reset') => {
+      try {
+        const res = await apiPost('/api/effects/sim-control', { action, step_dt: 1 / 30 })
+        if (res.state) setEffState(res.state)
+      } catch (e) {
+        notify('error', String(e))
+      }
+    },
+    [apiPost, notify]
+  )
+
+  const handleRecordClip = useCallback(() => {
+    const canvas = canvasRef.current
+    if (!canvas || recordingClip) return
+    if (typeof MediaRecorder === 'undefined' || !('captureStream' in canvas)) {
+      notify('error', 'Canvas video recording is not supported in this browser.')
+      return
+    }
+    try {
+      const stream = canvas.captureStream(30)
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+        ? 'video/webm;codecs=vp9'
+        : 'video/webm'
+      const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_000_000 })
+      const chunks: BlobPart[] = []
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data)
+      }
+      rec.onstop = () => {
+        setRecordingClip(false)
+        const blob = new Blob(chunks, { type: mime })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        const effSlug = (effState?.effect_id || 'preview').replace(/[^A-Za-z0-9_-]+/g, '_')
+        a.href = url
+        a.download = `${project?.name || 'scene'}-${effSlug}.webm`
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(url), 5000)
+        notify('celebrate', `Saved 6s preview clip (${a.download}).`)
+      }
+      setRecordingClip(true)
+      rec.start()
+      notify('info', 'Recording 6s 3D preview clip...')
+      window.setTimeout(() => {
+        if (rec.state !== 'inactive') rec.stop()
+      }, 6000)
+    } catch (e) {
+      setRecordingClip(false)
+      notify('error', `Could not record clip: ${String(e)}`)
+    }
+  }, [effState?.effect_id, notify, project?.name, recordingClip])
+
+  const handleStageDragOver = useCallback((ev: React.DragEvent) => {
+    if (Array.from(ev.dataTransfer.types).includes('Files')) {
+      ev.preventDefault()
+      setDragActive(true)
+    }
+  }, [])
+
+  const handleStageDragLeave = useCallback((ev: React.DragEvent) => {
+    if (ev.currentTarget === ev.target) {
+      setDragActive(false)
+    }
+  }, [])
+
+  const handleStageDrop = useCallback(
+    async (ev: React.DragEvent) => {
+      ev.preventDefault()
+      setDragActive(false)
+      const file = ev.dataTransfer.files?.[0]
+      if (!file) return
+      const lower = file.name.toLowerCase()
+      if (lower.endsWith('.ledscene.zip') || lower.endsWith('.json')) {
+        await handleImportSceneFile(file)
+      } else if (lower.endsWith('.py') || lower.endsWith('.ledmodes.zip')) {
+        await handleImportModeFile(file)
+      } else if (lower.endsWith('.zip')) {
+        await handleImportSceneFile(file)
+      } else {
+        notify('error', `Unsupported file "${file.name}". Drop a .ledscene.zip, .ledmodes.zip, or .py mode.`)
+      }
+    },
+    [handleImportModeFile, handleImportSceneFile, notify]
+  )
+
   return (
-    <div className="stage-root">
+    <div
+      className="stage-root"
+      onDragOver={handleStageDragOver}
+      onDragLeave={handleStageDragLeave}
+      onDrop={(ev) => void handleStageDrop(ev)}
+    >
+      <input
+        ref={sceneFileInputRef}
+        type="file"
+        accept=".zip,.json"
+        style={{ display: 'none' }}
+        onChange={(ev) => {
+          const f = ev.target.files?.[0]
+          ev.target.value = ''
+          if (f) void handleImportSceneFile(f)
+        }}
+      />
+      <input
+        ref={modeFileInputRef}
+        type="file"
+        accept=".py,.zip"
+        style={{ display: 'none' }}
+        onChange={(ev) => {
+          const f = ev.target.files?.[0]
+          ev.target.value = ''
+          if (f) void handleImportModeFile(f)
+        }}
+      />
+      {dragActive && (
+        <div className="drop-overlay" onDragLeave={() => setDragActive(false)}>
+          <div className="drop-overlay-card">
+            <strong>Drop to Load into Studio</strong>
+            <span><code>.ledscene.zip</code> loads a full 3D scene · <code>.py</code> or <code>.ledmodes.zip</code> installs &amp; plays a mode</span>
+          </div>
+        </div>
+      )}
       {/* FULL-BLEED 3D STAGE */}
       <div className="stage-canvas">
         <Viewport3D
@@ -1474,6 +1795,11 @@ export default function App() {
           onChangePlanes={handleViewportPlanesChange}
           captureTool={captureTool}
           onPaintLeds={handlePaintLeds}
+          nightMode={nightMode}
+          ledSize={ledSize}
+          onCanvasReady={(c) => {
+            canvasRef.current = c
+          }}
         />
       </div>
 
@@ -1553,11 +1879,15 @@ export default function App() {
                 : 'WLED Controller Fleet'
             }
           >
-            <span className="kpi-label">WLED FLEET</span>
+            <span className="kpi-label">{simulationMode ? 'SIMULATED FLEET' : 'WLED FLEET'}</span>
             <span className="kpi-val">
               {selectedCtrls.length} <small>({totalSelectedLeds} LEDs)</small>
-              {offlineMappedNames.length > 0 && (
-                <small className="offline-kpi-badge"> · {offlineMappedNames.length} offline</small>
+              {simulationMode ? (
+                <small className="sim-kpi-badge"> · SIM</small>
+              ) : (
+                offlineMappedNames.length > 0 && (
+                  <small className="offline-kpi-badge"> · {offlineMappedNames.length} offline</small>
+                )
               )}
             </span>
           </button>
@@ -1588,6 +1918,18 @@ export default function App() {
         </div>
 
         <div className="hud-right-tools">
+          <button
+            className={`sim-pill-btn ${simulationMode ? 'active' : ''}`}
+            onClick={() => void handleToggleSimulationMode()}
+            title={
+              simulationMode
+                ? 'Simulation Mode ON (zero UDP/WLED traffic) — click to switch to Live Hardware Mode'
+                : 'Switch to Offline Simulation Mode (preview & develop modes with zero WLED hardware)'
+            }
+          >
+            <span className="sim-dot" />
+            <span>{simulationMode ? 'SIM MODE' : 'LIVE'}</span>
+          </button>
           <button
             className={`sfx-btn ${sfxEnabled ? '' : 'muted-sfx'}`}
             onClick={() => setSfxEnabled((v) => !v)}
@@ -2326,29 +2668,175 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="section-label">Whole-Scene Shaders (UDP DDP :4048)</div>
-                <div className="effect-grid">
-                  {effects.map((e) => (
+                <div className="card-block sim-preview-card">
+                  <div className="groups-head">
+                    <div className="section-label" style={{ marginBottom: 0 }}>
+                      3D Preview &amp; Mode Dev {simulationMode ? '· SIM' : ''}
+                    </div>
+                    <div className="inline-btns">
+                      <button
+                        className={`mini-btn ${nightMode ? 'primary' : ''}`}
+                        onClick={() => setNightMode((v) => !v)}
+                        title="True-dark night background & realistic off-LED floor"
+                      >
+                        {nightMode ? '🌙 Night' : 'Night'}
+                      </button>
+                      <button
+                        className={`mini-btn ${recordingClip ? 'danger' : ''}`}
+                        disabled={recordingClip}
+                        onClick={handleRecordClip}
+                        title="Record a 6-second .webm video clip of the 3D viewport to share"
+                      >
+                        {recordingClip ? '● Rec 6s...' : '● Rec 6s'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="sim-control-row">
                     <button
-                      key={e.id}
-                      className={`fx-tile ${effState?.effect_id === e.id ? 'selected' : ''}`}
-                      onClick={async () => {
-                        const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
-                        setEffState(res.state)
-                        void patchStudioSettings({ color_mode: 'live' })
-                      }}
+                      className={`mini-btn ${effState?.paused ? 'primary' : ''}`}
+                      disabled={!effState?.running}
+                      onClick={() => void handleSimControl(effState?.paused ? 'resume' : 'pause')}
+                      title="Pause or resume animation clock while keeping live edits visible"
                     >
-                      <span className="fx-tile-head">
-                        <strong>{e.name}</strong>
-                        {e.scope && e.scope !== 'builtin' && (
-                          <span className={`fx-scope-badge ${e.scope}`}>
-                            {e.scope === 'scene' ? 'Scene' : 'Custom'}
-                          </span>
-                        )}
-                      </span>
-                      <small>{e.description}</small>
+                      {effState?.paused ? '▶ Resume' : '⏸ Pause'}
                     </button>
-                  ))}
+                    <button
+                      className="mini-btn"
+                      disabled={!effState?.running}
+                      onClick={() => void handleSimControl('step')}
+                      title="Advance one frame (1/30s)"
+                    >
+                      ⏭ Step
+                    </button>
+                    <button
+                      className="mini-btn"
+                      disabled={!effState?.running}
+                      onClick={() => void handleSimControl('reset')}
+                      title="Reset animation phase clock to t=0"
+                    >
+                      ↺ t=0
+                    </button>
+                    <label className="sim-bulb-slider" title="Adjust 3D LED bulb size">
+                      <span>Bulb</span>
+                      <input
+                        type="range"
+                        min={0.02}
+                        max={0.12}
+                        step={0.005}
+                        value={ledSize}
+                        onChange={(ev) => setLedSize(parseFloat(ev.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div className="inline-btns" style={{ marginTop: 6 }}>
+                    <button className="mini-btn primary" onClick={() => void handleCreateNewMode()}>
+                      + New Mode
+                    </button>
+                    <button
+                      className="mini-btn"
+                      onClick={() => modeFileInputRef.current?.click()}
+                      title="Import a .py shader or .ledmodes.zip pack (or drag-and-drop onto canvas)"
+                    >
+                      Import Mode
+                    </button>
+                    <button
+                      className="mini-btn"
+                      onClick={handleExportModesPack}
+                      title="Export all scene .py modes, LED groups, and plane presets as .ledmodes.zip"
+                    >
+                      Export Pack
+                    </button>
+                  </div>
+                </div>
+
+                {effState?.effect_errors && Object.keys(effState.effect_errors).length > 0 && (
+                  <div className="card-block effect-error-card">
+                    <div className="section-label" style={{ color: '#fca5a5', marginBottom: 4 }}>
+                      Custom Mode Errors ({Object.keys(effState.effect_errors).length})
+                    </div>
+                    {Object.entries(effState.effect_errors).map(([eid, errText]) => (
+                      <div key={eid} className="effect-error-item">
+                        <div className="groups-head">
+                          <strong>{eid}</strong>
+                          {(eid.startsWith('scene:') || eid.startsWith('custom:')) && (
+                            <button className="mini-btn" onClick={() => void handleOpenCodeEditor(eid)}>
+                              Edit Code
+                            </button>
+                          )}
+                        </div>
+                        <pre className="effect-traceback">{errText}</pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="section-label">
+                  {simulationMode ? 'Whole-Scene Shaders (3D Simulation · Zero UDP)' : 'Whole-Scene Shaders (UDP DDP :4048)'}
+                </div>
+                <div className="effect-grid">
+                  {effects.map((e) => {
+                    const isEditable = e.scope === 'scene' || e.scope === 'custom'
+                    return (
+                      <div
+                        key={e.id}
+                        role="button"
+                        tabIndex={0}
+                        className={`fx-tile ${effState?.effect_id === e.id ? 'selected' : ''}`}
+                        onClick={async () => {
+                          const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
+                          setEffState(res.state)
+                          void patchStudioSettings({ color_mode: 'live' })
+                        }}
+                        onKeyDown={async (ev) => {
+                          if (ev.key === 'Enter' || ev.key === ' ') {
+                            ev.preventDefault()
+                            const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
+                            setEffState(res.state)
+                            void patchStudioSettings({ color_mode: 'live' })
+                          }
+                        }}
+                      >
+                        <span className="fx-tile-head">
+                          <strong>{e.name}</strong>
+                          {isEditable && (
+                            <span className={`fx-scope-badge ${e.scope}`}>
+                              {e.scope === 'scene' ? 'Scene' : 'Custom'}
+                            </span>
+                          )}
+                        </span>
+                        <small>{e.description}</small>
+                        {isEditable && (
+                          <div
+                            className="fx-tile-actions"
+                            onClick={(ev) => ev.stopPropagation()}
+                          >
+                            <button
+                              className="tiny-pill-btn"
+                              onClick={() => void handleOpenCodeEditor(e.id)}
+                              title="Edit Python source live in Studio (⌘S hot-reload)"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              className="tiny-pill-btn"
+                              onClick={() => void handleCopyModeCode(e.id)}
+                              title="Copy Python mode source to clipboard"
+                            >
+                              Copy
+                            </button>
+                            <a
+                              className="tiny-pill-btn"
+                              href={`/api/effects/custom/${encodeURIComponent(e.id)}/source?download=true`}
+                              download
+                              title="Download .py file"
+                            >
+                              ↓ .py
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
 
                 {effState && isPlaneMode && (
@@ -3275,23 +3763,47 @@ export default function App() {
       {/* BOTTOM FLOATING FIELD DOCK */}
       <div className="floating-dock">
         <button className={`dock-btn ${effState?.running ? 'live' : ''}`} onClick={togglePlay} title="Space">
-          <span>{effState?.running ? '■ Stop DDP' : '▶ Play DDP'}</span>
+          <span>
+            {effState?.running
+              ? simulationMode
+                ? '■ Stop Sim'
+                : '■ Stop DDP'
+              : simulationMode
+                ? '▶ Play Sim'
+                : '▶ Play DDP'}
+          </span>
           <kbd>Space</kbd>
         </button>
         <button
           className="dock-btn primary"
-          disabled={scanning || sceneLocked}
+          disabled={scanning || sceneLocked || simulationMode}
           onClick={handleStartScan}
-          title={sceneLocked ? 'Scene is locked — unlock in Scene Picker to scan' : 'S'}
+          title={
+            simulationMode
+              ? 'Disabled in Simulation Mode'
+              : sceneLocked
+                ? 'Scene is locked — unlock in Scene Picker to scan'
+                : 'S'
+          }
         >
-          <span>{scanning ? 'Scanning...' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
+          <span>{scanning ? 'Scanning...' : simulationMode ? 'Sim Mode' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
           <kbd>S</kbd>
         </button>
-        <button className="dock-btn" onClick={handlePaintUnmapped} title="P">
+        <button
+          className="dock-btn"
+          disabled={simulationMode}
+          onClick={handlePaintUnmapped}
+          title={simulationMode ? 'Disabled in Simulation Mode' : 'P'}
+        >
           <span>Paint Unmapped</span>
           <kbd>P</kbd>
         </button>
-        <button className="dock-btn" onClick={handleLockAllCams} title="L">
+        <button
+          className="dock-btn"
+          disabled={simulationMode}
+          onClick={handleLockAllCams}
+          title={simulationMode ? 'Disabled in Simulation Mode' : 'L'}
+        >
           <span>Lock Cams</span>
           <kbd>L</kbd>
         </button>
@@ -3337,7 +3849,23 @@ export default function App() {
               >
                 + New Scene
               </button>
+              <button
+                className="mini-btn"
+                disabled={sceneBusy || scanning}
+                onClick={() => sceneFileInputRef.current?.click()}
+                title="Import a shared .ledscene.zip or project.json (or drag-and-drop onto canvas)"
+              >
+                Import Scene
+              </button>
             </div>
+            <label className="tiny muted" style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '6px 0 8px' }}>
+              <input
+                type="checkbox"
+                checked={exportIncludeRounds}
+                onChange={(ev) => setExportIncludeRounds(ev.target.checked)}
+              />
+              Include raw 2D scan rounds when exporting (larger backup file; unchecked = compact ~300 KB sim bundle + MODE_GUIDE.md)
+            </label>
             <div className="scene-list">
               {scenes.map((sc) => {
                 const isActive = sc.name === project?.name
@@ -3375,6 +3903,14 @@ export default function App() {
                         onClick={() => void handleToggleLockScene(sc.name, !sc.locked)}
                       >
                         {sc.locked ? '🔓 Unlock' : '🔒 Lock'}
+                      </button>
+                      <button
+                        className="mini-btn"
+                        disabled={sceneBusy || scanning}
+                        title="Export shareable .ledscene.zip bundle for offline Simulation Mode"
+                        onClick={() => handleExportScene(sc.name)}
+                      >
+                        Export
                       </button>
                       <button
                         className="mini-btn"
@@ -3522,6 +4058,99 @@ export default function App() {
                 })
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* IN-BROWSER PYTHON MODE CODE EDITOR MODAL */}
+      {codeEditor && (
+        <div
+          className="cmd-backdrop"
+          onClick={() => {
+            if (!codeEditor.dirty || window.confirm('Discard unsaved changes?')) {
+              setCodeEditor(null)
+            }
+          }}
+        >
+          <div className="code-editor-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="qr-head">
+              <div>
+                <strong>
+                  {codeEditor.filename} {codeEditor.dirty ? '●' : ''}
+                </strong>
+                <div className="muted tiny" style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                  {codeEditor.path} (edits sync 1:1 with disk &amp; hot-reload live)
+                </div>
+              </div>
+              <div className="inline-btns">
+                <button
+                  className="mini-btn primary"
+                  disabled={codeEditor.saving}
+                  onClick={() => void handleSaveCodeEditor()}
+                >
+                  {codeEditor.saving ? 'Saving...' : 'Save & Reload (⌘S)'}
+                </button>
+                <button
+                  className="mini-btn"
+                  onClick={() => void handleCopyModeCode(codeEditor.effectId)}
+                >
+                  Copy
+                </button>
+                <a
+                  className="mini-btn"
+                  href={`/api/effects/custom/${encodeURIComponent(codeEditor.effectId)}/source?download=true`}
+                  download
+                >
+                  ↓ .py
+                </a>
+                <button
+                  className="icon-btn"
+                  onClick={() => {
+                    if (!codeEditor.dirty || window.confirm('Discard unsaved changes?')) {
+                      setCodeEditor(null)
+                    }
+                  }}
+                  aria-label="Close code editor"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <textarea
+              className="code-editor-textarea"
+              spellCheck={false}
+              value={codeEditor.code}
+              onChange={(ev) =>
+                setCodeEditor((prev) =>
+                  prev ? { ...prev, code: ev.target.value, dirty: true } : null
+                )
+              }
+              onKeyDown={(ev) => {
+                if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+                  ev.preventDefault()
+                  void handleSaveCodeEditor()
+                } else if (ev.key === 'Tab') {
+                  ev.preventDefault()
+                  const el = ev.currentTarget
+                  const start = el.selectionStart
+                  const end = el.selectionEnd
+                  const next = codeEditor.code.slice(0, start) + '    ' + codeEditor.code.slice(end)
+                  setCodeEditor((prev) => (prev ? { ...prev, code: next, dirty: true } : null))
+                  requestAnimationFrame(() => {
+                    el.selectionStart = el.selectionEnd = start + 4
+                  })
+                }
+              }}
+            />
+            {codeEditor.error || effState?.effect_errors?.[codeEditor.effectId] ? (
+              <pre className="effect-traceback" style={{ marginTop: 8 }}>
+                {codeEditor.error || effState?.effect_errors?.[codeEditor.effectId]}
+              </pre>
+            ) : (
+              <div className="tiny" style={{ color: '#34d399', marginTop: 6 }}>
+                ✓ Loaded cleanly — press ⌘S / Ctrl+S anytime to save and hot-reload in 3D.
+              </div>
+            )}
           </div>
         </div>
       )}

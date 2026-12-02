@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -257,7 +258,12 @@ def _render_accepts_ctx(fn: Callable[..., Any]) -> bool:
     return pos_count >= 4
 
 
-def load_custom_effects(custom_dir: Path, *, scope: str = "custom") -> dict[str, dict[str, Any]]:
+def load_custom_effects(
+    custom_dir: Path,
+    *,
+    scope: str = "custom",
+    errors_out: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Hot-load user .py files defining render(xyz, t, params[, ctx])."""
     out: dict[str, dict[str, Any]] = {}
     if not custom_dir.exists():
@@ -266,6 +272,7 @@ def load_custom_effects(custom_dir: Path, *, scope: str = "custom") -> dict[str,
     for py_file in sorted(custom_dir.glob("*.py")):
         if py_file.name.startswith("_"):
             continue
+        eid = f"{prefix}:{py_file.stem}"
         try:
             spec = importlib.util.spec_from_file_location(f"{prefix}_eff_{py_file.stem}", py_file)
             if not spec or not spec.loader:
@@ -274,7 +281,6 @@ def load_custom_effects(custom_dir: Path, *, scope: str = "custom") -> dict[str,
             spec.loader.exec_module(mod)
             fn = getattr(mod, "render", None)
             if callable(fn):
-                eid = f"{prefix}:{py_file.stem}"
                 out[eid] = {
                     "id": eid,
                     "name": getattr(mod, "NAME", py_file.stem.replace("_", " ").title()),
@@ -283,7 +289,14 @@ def load_custom_effects(custom_dir: Path, *, scope: str = "custom") -> dict[str,
                     "defaults": dict(getattr(mod, "DEFAULTS", {})),
                     "scope": scope,
                     "wants_ctx": _render_accepts_ctx(fn),
+                    "source_filename": py_file.name,
+                    "source_path": str(py_file),
                 }
+            elif errors_out is not None:
+                errors_out[eid] = f"{py_file.name}: missing callable render(xyz, t, params[, ctx]) function"
         except Exception:
+            if errors_out is not None:
+                tb = traceback.format_exc(limit=4).strip()
+                errors_out[eid] = tb[-1200:]
             continue
     return out

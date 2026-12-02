@@ -119,6 +119,23 @@ Prefer running each service by hand?
 
 ---
 
+## Offline Simulation Mode & Sharing Modes
+
+Develop and preview new 3D modes on any Mac or Linux laptop with **zero WLED controllers or cameras on the network**:
+
+1. **Export a shareable scene bundle:** In Studio, open **Scenes → Export** to download a compact `<scene>.ledscene.zip` (~300 KB; strips raw 2D scan rounds by default while keeping the 3D map, controllers, LED groups, plane presets, custom `.py` modes, and an auto-generated **`MODE_GUIDE.md`** with your venue's exact geometry and shader API).
+2. **Launch Simulation Mode on another computer:**
+   ```bash
+   ./scripts/sim.sh path/to/scene.ledscene.zip
+   ```
+   Starts Studio in zero-UDP Simulation Mode (`LEDMAP_SIMULATION=1`), skips macOS camera builds, treats saved controllers as virtually online, and streams a smooth 30 FPS 3D preview. You can also toggle **SIM MODE** anytime in the top HUD or drag-and-drop a `.ledscene.zip` onto the 3D canvas.
+3. **Develop & preview modes live:**
+   - Click **+ New Mode** in the **3D FX** drawer to scaffold a custom Python shader and edit it directly in Studio's built-in **Code Editor** (`⌘S` hot-reloads live with inline syntax/runtime tracebacks), or open the `.py` file in your IDE / AI coding assistant alongside `MODE_GUIDE.md`.
+   - Use the **3D Preview** controls for **Night** mode (true-dark background & off-LED floor), **Bulb** size, **Pause / Step / t=0**, and **● Rec 6s** to save a `.webm` preview clip.
+4. **Share back to the live venue:** Click **Copy**, **↓ .py**, or **Export Pack** (`.ledmodes.zip` with modes + LED groups + plane presets). On the live venue Studio, drag-and-drop the `.py` or `.ledmodes.zip` onto the 3D canvas to hot-load and run it on your real WLEDs immediately.
+
+---
+
 ## Phone Fleet & Field Workflow
 
 You shouldn't have to sprint back to a laptop between camera angles.

@@ -37,6 +37,9 @@ interface Props {
   onChangePlanes?: (patch: { d_start?: number; d_end?: number }) => void
   captureTool?: CaptureToolState | null
   onPaintLeds?: (mode: 'add' | 'erase', ids: number[]) => void
+  nightMode?: boolean
+  ledSize?: number
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void
 }
 
 // Warm-forward high-contrast palette anchored on dotfun vermilion & gold
@@ -87,6 +90,9 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   onChangePlanes,
   captureTool,
   onPaintLeds,
+  nightMode = false,
+  ledSize = 0.045,
+  onCanvasReady,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const brushRingRef = useRef<HTMLDivElement | null>(null)
@@ -117,6 +123,14 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   onPaintLedsRef.current = onPaintLeds
   const requestRenderRef = useRef<() => void>(() => {})
   const warnedOobRef = useRef(false)
+  const nightModeRef = useRef(nightMode)
+  nightModeRef.current = nightMode
+  const ledSizeRef = useRef(ledSize)
+  ledSizeRef.current = ledSize
+  const onCanvasReadyRef = useRef(onCanvasReady)
+  onCanvasReadyRef.current = onCanvasReady
+  const gridRef = useRef<THREE.GridHelper | null>(null)
+  const axesRef = useRef<THREE.AxesHelper | null>(null)
 
   const polyScreenPtsRef = useRef<[number, number][]>([])
   const polyCursorRef = useRef<[number, number] | null>(null)
@@ -175,6 +189,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     renderer.setSize(el.clientWidth, el.clientHeight)
     el.appendChild(renderer.domElement)
     rendererRef.current = renderer
+    onCanvasReadyRef.current?.(renderer.domElement)
 
     const spriteTex = createLedSpriteTexture()
     spriteTexRef.current = spriteTex
@@ -185,10 +200,14 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const grid = new THREE.GridHelper(6, 24, 0x2f2621, 0x1a1513)
     grid.position.y = -1.2
+    grid.visible = !nightModeRef.current
     scene.add(grid)
+    gridRef.current = grid
 
     const axes = new THREE.AxesHelper(0.55)
+    axes.visible = !nightModeRef.current
     scene.add(axes)
+    axesRef.current = axes
 
     const camGroup = new THREE.Group()
     scene.add(camGroup)
@@ -774,6 +793,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       haloGeo.dispose()
       haloMat.dispose()
       controls.dispose()
+      onCanvasReadyRef.current?.(null)
       renderer.dispose()
       el.removeChild(renderer.domElement)
     }
@@ -846,7 +866,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     geom.setAttribute('color', new THREE.BufferAttribute(colors, 3))
 
     const mat = new THREE.PointsMaterial({
-      size: 0.045,
+      size: ledSizeRef.current,
       map: spriteTexRef.current ?? undefined,
       vertexColors: true,
       sizeAttenuation: true,
@@ -912,9 +932,15 @@ export const Viewport3D: React.FC<Props> = React.memo(({
         const r = rgb[src] / 255
         const g = rgb[src + 1] / 255
         const b = rgb[src + 2] / 255
-        arr[dst] = r > 0.14 ? r : 0.14
-        arr[dst + 1] = g > 0.11 ? g : 0.11
-        arr[dst + 2] = b > 0.09 ? b : 0.09
+        if (nightModeRef.current) {
+          arr[dst] = r > 0.02 ? r : 0.02
+          arr[dst + 1] = g > 0.02 ? g : 0.02
+          arr[dst + 2] = b > 0.025 ? b : 0.025
+        } else {
+          arr[dst] = r > 0.14 ? r : 0.14
+          arr[dst + 1] = g > 0.11 ? g : 0.11
+          arr[dst + 2] = b > 0.09 ? b : 0.09
+        }
       }
     }
     colAttr.needsUpdate = true
@@ -977,7 +1003,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
           const r = liveRgb[led.global_id * 3] / 255
           const g = liveRgb[led.global_id * 3 + 1] / 255
           const b = liveRgb[led.global_id * 3 + 2] / 255
-          colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
+          if (nightMode) {
+            colAttr.setXYZ(i, Math.max(r, 0.02), Math.max(g, 0.02), Math.max(b, 0.025))
+          } else {
+            colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
+          }
         } else {
           colAttr.setXYZ(i, 0.18, 0.18, 0.22)
           if (!warnedOobRef.current) {
@@ -1007,7 +1037,27 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
     colAttr.needsUpdate = true
     requestRenderRef.current()
-  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool])
+  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool, nightMode])
+
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (scene) {
+      scene.background = new THREE.Color(nightMode ? 0x030305 : 0x0d0b0a)
+    }
+    if (gridRef.current) gridRef.current.visible = !nightMode
+    if (axesRef.current) axesRef.current.visible = !nightMode
+    requestRenderRef.current()
+  }, [nightMode])
+
+  useEffect(() => {
+    const pts = pointsRef.current
+    if (pts) {
+      const mat = pts.material as THREE.PointsMaterial
+      mat.size = ledSize
+      mat.needsUpdate = true
+      requestRenderRef.current()
+    }
+  }, [ledSize])
 
   useEffect(() => {
     planeGroupRef.current?.userData.sync?.(planeEditor)
