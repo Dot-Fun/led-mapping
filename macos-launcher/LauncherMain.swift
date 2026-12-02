@@ -6,6 +6,62 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         let label: String
         let url: String
         let isLocal: Bool
+        let bootId: String
+        let via: String
+    }
+
+    private final class BonjourStudioFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+        private let browser = NetServiceBrowser()
+        private var services: [NetService] = []
+        private var found: [(label: String, url: String, via: String)] = []
+
+        func search(timeoutSec: Double = 1.1) -> [(label: String, url: String, via: String)] {
+            browser.delegate = self
+            browser.searchForServices(ofType: "_ledmap._tcp.", inDomain: "local.")
+            let deadline = Date().addingTimeInterval(timeoutSec)
+            while Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            browser.stop()
+            for svc in services {
+                svc.stop()
+            }
+            return found
+        }
+
+        func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+            services.append(service)
+            service.delegate = self
+            service.resolve(withTimeout: 0.9)
+        }
+
+        func netServiceDidResolveAddress(_ sender: NetService) {
+            var txt: [String: String] = [:]
+            if let data = sender.txtRecordData() {
+                let rawDict = NetService.dictionary(fromTXTRecord: data)
+                for (k, v) in rawDict {
+                    if let s = String(data: v, encoding: .utf8), !s.isEmpty {
+                        txt[k] = s
+                    }
+                }
+            }
+            let hostLabel = txt["host"] ?? sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? sender.name
+            if let primary = txt["url"], !primary.isEmpty {
+                let clean = primary.hasSuffix("/") ? String(primary.dropLast()) : primary
+                found.append((hostLabel, clean, "Wi-Fi"))
+            }
+            if let lan = txt["lan_url"], !lan.isEmpty, lan != txt["url"] {
+                let clean = lan.hasSuffix("/") ? String(lan.dropLast()) : lan
+                found.append((hostLabel, clean, "Wi-Fi"))
+            }
+            if txt["url"] == nil, txt["lan_url"] == nil,
+               let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+               sender.port > 0 {
+                let scheme = sender.port == 443 ? "https" : "http"
+                let url = sender.port == 443 ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(sender.port)"
+                found.append((hostLabel, url, "Wi-Fi"))
+            }
+        }
     }
 
     private let repoRoot: String
@@ -249,7 +305,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
                     self.startOrOpenLocalSync()
                     return
                 }
-                if self.isStudioEndpointHealthy(baseURL: saved, timeoutSec: 1.5) {
+                if self.probeStudioEndpoint(baseURL: saved, timeoutSec: 1.5) != nil {
                     self.activeURLOverride = saved
                     DispatchQueue.main.async { self.openWebApp(targetURL: saved) }
                     return
@@ -287,30 +343,30 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func isStudioEndpointHealthy(baseURL: String, timeoutSec: Double = 1.2) -> Bool {
+    private func probeStudioEndpoint(baseURL: String, timeoutSec: Double = 1.2) -> String? {
         let clean = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        guard let url = URL(string: "\(clean)/api/status") else { return false }
+        guard let url = URL(string: "\(clean)/api/status") else { return nil }
         let sem = DispatchSemaphore(value: 0)
-        var ok = false
+        var bootId: String? = nil
         var req = URLRequest(url: url)
         req.timeoutInterval = timeoutSec
         let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               obj["server_boot_id"] != nil {
-                ok = true
+               let bid = obj["server_boot_id"] as? String, !bid.isEmpty {
+                bootId = bid
             }
             sem.signal()
         }
         task.resume()
         _ = sem.wait(timeout: .now() + timeoutSec + 0.3)
-        return ok
+        return bootId
     }
 
     private func discoverServersSync() -> [DiscoveredServer] {
-        var candidates: [(label: String, url: String, isLocal: Bool)] = [
-            ("This Mac (127.0.0.1:\(port))", localURLString, true),
+        var candidates: [(label: String, url: String, isLocal: Bool, via: String)] = [
+            ("This Mac (127.0.0.1:\(port))", localURLString, true, "Local"),
         ]
         var seen = Set<String>([localURLString])
 
@@ -320,34 +376,57 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if !clean.isEmpty, seen.insert(clean).inserted {
                 let host = URL(string: clean)?.host ?? clean
-                candidates.append((host, clean, false))
+                candidates.append((host, clean, false, "Saved"))
             }
         }
 
-        // Online Tailnet peers (via `tailscale status --json`)
-        let env = buildEnvironment()
-        let res = runCommand("/usr/bin/env", ["tailscale", "status", "--json"], env: env)
-        if res.status == 0,
-           let idx = res.stdout.firstIndex(of: "{"),
-           let data = String(res.stdout[idx...]).data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let peers = obj["Peer"] as? [String: Any] {
-            for (_, rawPeer) in peers {
-                guard let peer = rawPeer as? [String: Any],
-                      (peer["Online"] as? Bool) == true,
-                      let rawDns = peer["DNSName"] as? String else {
-                    continue
-                }
-                let dns = rawDns.trimmingCharacters(in: CharacterSet(charactersIn: " .\n\r\t")).lowercased()
-                guard !dns.isEmpty else { continue }
-                let url = "https://\(dns)"
-                if seen.insert(url).inserted {
-                    let hostName = (peer["HostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let label = (hostName?.isEmpty == false) ? "\(hostName!) (\(dns))" : dns
-                    candidates.append((label, url, false))
+        // Run Wi-Fi/LAN Bonjour (_ledmap._tcp.local.) + Tailnet peer discovery in parallel
+        let discGroup = DispatchGroup()
+        let discLock = NSLock()
+
+        discGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let bonjourHits = BonjourStudioFinder().search(timeoutSec: 1.1)
+            discLock.lock()
+            for hit in bonjourHits {
+                if seen.insert(hit.url).inserted {
+                    candidates.append((hit.label, hit.url, false, hit.via))
                 }
             }
+            discLock.unlock()
+            discGroup.leave()
         }
+
+        discGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let env = self.buildEnvironment()
+            let res = self.runCommand("/usr/bin/env", ["tailscale", "status", "--json"], env: env)
+            if res.status == 0,
+               let idx = res.stdout.firstIndex(of: "{"),
+               let data = String(res.stdout[idx...]).data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let peers = obj["Peer"] as? [String: Any] {
+                discLock.lock()
+                for (_, rawPeer) in peers {
+                    guard let peer = rawPeer as? [String: Any],
+                          (peer["Online"] as? Bool) == true,
+                          let rawDns = peer["DNSName"] as? String else {
+                        continue
+                    }
+                    let dns = rawDns.trimmingCharacters(in: CharacterSet(charactersIn: " .\n\r\t")).lowercased()
+                    guard !dns.isEmpty else { continue }
+                    let url = "https://\(dns)"
+                    if seen.insert(url).inserted {
+                        let hostName = (peer["HostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let label = (hostName?.isEmpty == false) ? "\(hostName!) (\(dns))" : dns
+                        candidates.append((label, url, false, "Tailnet"))
+                    }
+                }
+                discLock.unlock()
+            }
+            discGroup.leave()
+        }
+        _ = discGroup.wait(timeout: .now() + 1.8)
 
         let group = DispatchGroup()
         let lock = NSLock()
@@ -355,21 +434,35 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         for cand in candidates {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                if self.isStudioEndpointHealthy(baseURL: cand.url, timeoutSec: 1.0) {
+                if let bid = self.probeStudioEndpoint(baseURL: cand.url, timeoutSec: 1.0) {
                     lock.lock()
-                    live.append(DiscoveredServer(label: cand.label, url: cand.url, isLocal: cand.isLocal))
+                    live.append(DiscoveredServer(label: cand.label, url: cand.url, isLocal: cand.isLocal, bootId: bid, via: cand.via))
                     lock.unlock()
                 }
                 group.leave()
             }
         }
         _ = group.wait(timeout: .now() + 2.0)
-        // Sort remote live servers first, then local
-        live.sort { a, b in
+
+        // Deduplicate by server_boot_id (prefer Local > HTTPS > HTTP)
+        var byBoot: [String: DiscoveredServer] = [:]
+        for srv in live {
+            if let existing = byBoot[srv.bootId] {
+                let preferNew = (srv.isLocal && !existing.isLocal)
+                    || (!existing.isLocal && srv.url.hasPrefix("https://") && !existing.url.hasPrefix("https://"))
+                if preferNew {
+                    byBoot[srv.bootId] = srv
+                }
+            } else {
+                byBoot[srv.bootId] = srv
+            }
+        }
+        var deduped = Array(byBoot.values)
+        deduped.sort { a, b in
             if a.isLocal != b.isLocal { return !a.isLocal }
             return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
         }
-        return live
+        return deduped
     }
 
     private func promptAndConnectServer(discovered: [DiscoveredServer]) {
@@ -378,13 +471,13 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = "Choose LED Mapping Studio Server"
         alert.informativeText = discovered.isEmpty
-            ? "No running Studio servers were found on your Tailnet. Start a local server on this Mac or enter a remote server URL."
-            : "Found \(discovered.count) live Studio server\(discovered.count == 1 ? "" : "s"). Pick one to connect to, or start a local server on this Mac."
+            ? "No running Studio servers were found on Wi-Fi or Tailnet. Start a local server on this Mac or enter a remote server URL."
+            : "Found \(discovered.count) live Studio server\(discovered.count == 1 ? "" : "s") on your network. Pick one to connect to, or start a local server on this Mac."
 
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 28, width: 380, height: 26), pullsDown: false)
         var optionValues: [String] = []
         for srv in discovered {
-            let title = srv.isLocal ? "● \(srv.label) — Running Locally" : "● \(srv.label) — Live on Network"
+            let title = srv.isLocal ? "● \(srv.label) — Running Locally" : "● \(srv.label) — \(srv.via)"
             popup.addItem(withTitle: title)
             optionValues.append(srv.isLocal ? "local" : srv.url)
         }

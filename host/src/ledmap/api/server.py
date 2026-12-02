@@ -612,6 +612,85 @@ class AppState:
 state = AppState()
 
 
+class _StudioMdnsAdvertiser:
+    """Broadcasts `_ledmap._tcp.local.` over Wi-Fi/LAN Bonjour so nearby Macs & tools can discover Studio."""
+
+    SERVICE_TYPE = "_ledmap._tcp.local."
+
+    def __init__(self) -> None:
+        self._azc: Any = None
+        self._info: Any = None
+
+    @staticmethod
+    def _detect_lan_ipv4() -> str:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 80))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except OSError:
+            pass
+        return ""
+
+    async def start(self, *, port: int, boot_id: str, project_name: str, https_port: int, https_active: bool) -> None:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        try:
+            from zeroconf import ServiceInfo
+            from zeroconf.asyncio import AsyncZeroconf
+
+            lan_ip = self._detect_lan_ipv4()
+            if not lan_ip:
+                return
+            host_label = (socket.gethostname().split(".")[0] or "ledmap").strip()
+            bind_host = os.environ.get("LEDMAP_BIND_HOST", "127.0.0.1").strip()
+            https_bind = os.environ.get("LEDMAP_HTTPS_BIND_HOST", bind_host).strip()
+            public_origin = _configured_public_origin() or ""
+            lan_url = f"http://{lan_ip}:{port}" if bind_host not in ("127.0.0.1", "localhost", "::1") else ""
+            if not lan_url and https_active and https_bind not in ("127.0.0.1", "localhost", "::1"):
+                lan_url = f"https://{lan_ip}:{https_port}"
+            primary_url = public_origin or lan_url
+            if not primary_url:
+                return
+            props = {
+                "url": primary_url,
+                "lan_url": lan_url,
+                "boot_id": boot_id,
+                "project": project_name,
+                "host": host_label,
+            }
+            adv_port = 443 if primary_url.startswith("https://") and f":{https_port}" not in primary_url else port
+            self._info = ServiceInfo(
+                self.SERVICE_TYPE,
+                f"{host_label}-{boot_id[:6]}.{self.SERVICE_TYPE}",
+                addresses=[socket.inet_aton(lan_ip)],
+                port=adv_port,
+                properties={k: v.encode("utf-8") for k, v in props.items() if v},
+                server=f"{host_label}.local.",
+            )
+            self._azc = AsyncZeroconf()
+            await self._azc.async_register_service(self._info)
+        except Exception:
+            self._azc = None
+            self._info = None
+
+    async def stop(self) -> None:
+        if self._azc is not None:
+            try:
+                if self._info is not None:
+                    await self._azc.async_unregister_service(self._info)
+                await self._azc.async_close()
+            except Exception:
+                pass
+            finally:
+                self._azc = None
+                self._info = None
+
+
+_studio_mdns = _StudioMdnsAdvertiser()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
@@ -637,6 +716,13 @@ async def lifespan(_app: FastAPI):
         await state.fleet.start()
         state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
         await state.https_sidecar.start()
+        await _studio_mdns.start(
+            port=int(os.environ.get("LEDMAP_PORT", "8780")),
+            boot_id=state.server_boot_id,
+            project_name=state.project.name,
+            https_port=state.https_port,
+            https_active=bool(state.https_sidecar and state.https_sidecar.active),
+        )
     state.sync_engine_scene()
     if (
         "PYTEST_CURRENT_TEST" not in os.environ
@@ -662,6 +748,7 @@ async def lifespan(_app: FastAPI):
             state.store.save(state.project)
         except Exception:
             pass
+    await _studio_mdns.stop()
     if state.https_sidecar:
         await state.https_sidecar.stop()
     await state.engine.stop(blackout=False)
