@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable
 
 import httpx
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
@@ -73,8 +73,9 @@ class WLEDRegistry:
       2. Dynamic WLED `/json/nodes` gossip (~1 seed GET per discovered `/24` subnet every 5 s).
       3. Lightweight heartbeat of already-known controllers every 10 s (60 s offline debounce).
 
-    When stopped (active scene locked), mDNS browsers and background tasks are completely
-    shut down (0% CPU, 0 background packets) while preserving known controllers & online baseline.
+    When stopped (active scene locked), mDNS browsers and discovery/voice-alert tasks are
+    shut down while an optional silent locked-scene liveness probe can keep known saved
+    project controllers' reachability and IPs fresh without discovering unknown boxes.
     """
 
     def __init__(
@@ -83,6 +84,8 @@ class WLEDRegistry:
         gossip_interval_sec: float = 5.0,
         heartbeat_interval_sec: float = 10.0,
         offline_miss_threshold: int = 9,
+        locked_liveness_interval_sec: float = 45.0,
+        locked_offline_miss_threshold: int = 2,
         startup_warmup_sec: float = 3.5,
         enable_mdns: bool = True,
     ) -> None:
@@ -90,6 +93,8 @@ class WLEDRegistry:
         self.gossip_interval_sec = gossip_interval_sec
         self.heartbeat_interval_sec = heartbeat_interval_sec
         self.offline_miss_threshold = max(1, int(offline_miss_threshold))
+        self.locked_liveness_interval_sec = max(1.0, float(locked_liveness_interval_sec))
+        self.locked_offline_miss_threshold = max(1, int(locked_offline_miss_threshold))
         self.startup_warmup_sec = max(0.0, float(startup_warmup_sec))
         self.enable_mdns = enable_mdns
 
@@ -110,6 +115,7 @@ class WLEDRegistry:
         self._gossip_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._arm_task: asyncio.Task[None] | None = None
+        self._locked_liveness_task: asyncio.Task[None] | None = None
         self._http_client: httpx.AsyncClient | None = None
 
     @property
@@ -147,6 +153,7 @@ class WLEDRegistry:
 
     def start(self, loop: asyncio.AbstractEventLoop, *, armed_immediately: bool = False) -> None:
         """Start passive mDNS + dynamic `/json/nodes` gossip + known-box heartbeat."""
+        self.stop_locked_liveness()
         if self._watching:
             return
         self._loop = loop
@@ -176,9 +183,43 @@ class WLEDRegistry:
         self._gossip_task = loop.create_task(self._gossip_loop(), name="wled-gossip")
         self._heartbeat_task = loop.create_task(self._heartbeat_loop(), name="wled-heartbeat")
 
+    def stop_locked_liveness(self) -> None:
+        """Cancel any active locked-scene background liveness probe task."""
+        task = self._locked_liveness_task
+        self._locked_liveness_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def start_locked_liveness(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        controller_ids_fn: Callable[[], Iterable[str]] | None = None,
+        should_probe_fn: Callable[[], bool] | None = None,
+        on_change: Callable[[], Awaitable[None] | None] | None = None,
+    ) -> None:
+        """Start silent background liveness probes for known saved controllers while locked.
+
+        Never starts mDNS, never discovers unknown controllers, and never speaks voice alerts.
+        `is_watching` remains False.
+        """
+        self.stop_locked_liveness()
+        self._loop = loop
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=2.5)
+        self._locked_liveness_task = loop.create_task(
+            self._locked_liveness_loop(
+                controller_ids_fn=controller_ids_fn,
+                should_probe_fn=should_probe_fn,
+                on_change=on_change,
+            ),
+            name="wled-locked-liveness",
+        )
+
     def stop(self) -> None:
         """Completely stop mDNS & background tasks while preserving known controllers & baseline."""
         self._watching = False
+        self.stop_locked_liveness()
         for attr in ("_arm_task", "_gossip_task", "_heartbeat_task"):
             task = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -224,7 +265,9 @@ class WLEDRegistry:
                 if _norm_mac(c.mac) == nmac:
                     return cid
         if hint_id and hint_id in self.controllers:
-            return hint_id
+            existing_mac = _norm_mac(self.controllers[hint_id].mac)
+            if not nmac or not existing_mac or existing_mac == nmac:
+                return hint_id
         if ip:
             for cid, c in self.controllers.items():
                 if c.ip == ip and (not nmac or not _norm_mac(c.mac)):
@@ -276,6 +319,7 @@ class WLEDRegistry:
         *,
         allow_announce: bool = True,
         mark_offline_on_error: bool = True,
+        known_only_ids: set[str] | None = None,
     ) -> WLEDController | None:
         client, owns_client = await self._get_client()
         try:
@@ -288,6 +332,8 @@ class WLEDRegistry:
 
             mac = str(data.get("mac", ""))
             existing_id = self._find_existing_id(mac, ip, hint_id)
+            if known_only_ids is not None and (existing_id is None or existing_id not in known_only_ids):
+                return None
             cid = existing_id or hint_id or (f"wled-{_norm_mac(mac)[-6:]}" if len(_norm_mac(mac)) >= 6 else f"wled-{ip}")
             prev = self.controllers.get(cid)
             led_count = int(data.get("leds", {}).get("count", 0))
@@ -472,6 +518,184 @@ class WLEDRegistry:
                             await self._emit_controller_offline(c)
 
         await asyncio.gather(*(_check_one(c) for c in known), return_exceptions=True)
+
+    async def probe_known_liveness_once(
+        self,
+        controller_ids: Iterable[str] | None = None,
+        *,
+        check_nodes_for_ip_change: bool = True,
+    ) -> bool:
+        """Silently probe known saved controllers without mDNS, unknown discovery, or voice alerts.
+
+        Updates `online`, `ip`, and `uptime` for known controllers (including `/json/nodes` IP
+        recovery if a known MAC moved to a new DHCP IP) and returns True if any target's
+        reachability, IP, or reboot state changed.
+        """
+        if controller_ids is not None:
+            allowed_ids = {cid for cid in controller_ids if cid in self.controllers}
+        else:
+            allowed_ids = set(self.controllers.keys())
+        targets = [self.controllers[cid] for cid in sorted(allowed_ids)]
+        if not targets:
+            return False
+
+        before: dict[str, tuple[bool, str, int | None]] = {
+            c.id: (c.online, c.ip, self._last_uptime.get(_controller_key(c.mac, c.ip)))
+            for c in targets
+        }
+
+        async def _probe_target(c: WLEDController) -> tuple[str, WLEDController | None]:
+            if not c.ip.strip():
+                return c.id, None
+            res = await self.probe_ip(
+                c.ip,
+                hint_id=c.id,
+                allow_announce=False,
+                mark_offline_on_error=False,
+                known_only_ids=allowed_ids,
+            )
+            return c.id, res
+
+        direct_results = await asyncio.gather(
+            *(_probe_target(c) for c in targets),
+            return_exceptions=True,
+        )
+        responded_ids: set[str] = set()
+        for item in direct_results:
+            if isinstance(item, tuple):
+                cid, res = item
+                if isinstance(res, WLEDController):
+                    responded_ids.add(res.id)
+                    responded_ids.add(cid)
+
+        missed_ids = {c.id for c in targets if c.id not in responded_ids}
+
+        # If any known saved controller with a MAC failed its direct probe, check `/json/nodes`
+        # on reachable saved controllers to recover DHCP IP changes without ever adding unknown boxes.
+        if check_nodes_for_ip_change and missed_ids and responded_ids:
+            missed_with_mac = [
+                self.controllers[cid]
+                for cid in missed_ids
+                if cid in self.controllers and _norm_mac(self.controllers[cid].mac)
+            ]
+            if missed_with_mac:
+                seeds_by_subnet: dict[str, WLEDController] = {}
+                for cid in responded_ids:
+                    c = self.controllers.get(cid)
+                    if c is None:
+                        continue
+                    sub = _subnet_prefix(c.ip)
+                    if sub and sub not in seeds_by_subnet:
+                        seeds_by_subnet[sub] = c
+
+                if seeds_by_subnet:
+                    client, owns_client = await self._get_client()
+                    try:
+                        responded_ips = {
+                            self.controllers[cid].ip
+                            for cid in responded_ids
+                            if cid in self.controllers and self.controllers[cid].ip
+                        }
+                        peer_ips: set[str] = set()
+
+                        async def _fetch_nodes(seed: WLEDController) -> None:
+                            try:
+                                r = await client.get(f"http://{seed.ip}/json/nodes", timeout=2.0)
+                                if r.status_code != 200:
+                                    return
+                                nodes = r.json().get("nodes") or []
+                                for node in nodes:
+                                    if not isinstance(node, dict):
+                                        continue
+                                    nip = str(node.get("ip") or "").strip()
+                                    if nip and nip not in responded_ips and nip not in self._pending_ips:
+                                        peer_ips.add(nip)
+                            except Exception:
+                                pass
+
+                        await asyncio.gather(*(_fetch_nodes(s) for s in seeds_by_subnet.values()))
+
+                        if peer_ips:
+                            peer_results = await asyncio.gather(
+                                *(
+                                    self.probe_ip(
+                                        ip,
+                                        allow_announce=False,
+                                        mark_offline_on_error=False,
+                                        known_only_ids=missed_ids,
+                                    )
+                                    for ip in sorted(peer_ips)
+                                ),
+                                return_exceptions=True,
+                            )
+                            for res in peer_results:
+                                if isinstance(res, WLEDController) and res.id in missed_ids:
+                                    missed_ids.discard(res.id)
+                                    responded_ids.add(res.id)
+                    finally:
+                        if owns_client:
+                            try:
+                                await client.aclose()
+                            except Exception:
+                                pass
+
+        # Silently apply offline debounce for still-unreachable saved controllers (zero voice alerts).
+        for cid in sorted(missed_ids):
+            c = self.controllers.get(cid)
+            if c is None:
+                continue
+            key = _controller_key(c.mac, c.ip)
+            misses = self._missed_checks.get(key, 0) + 1
+            self._missed_checks[key] = misses
+            if misses >= self.locked_offline_miss_threshold:
+                was_actually_online = key in self._online_keys
+                if c.online or was_actually_online:
+                    c.online = False
+                    self._online_keys.discard(key)
+                    logger.info(
+                        "WLED silently marked offline while locked after %d missed checks: %s (%s)",
+                        misses,
+                        c.name,
+                        c.ip,
+                    )
+                    await self._emit_baseline_changed()
+
+        changed = False
+        for cid, (prev_online, prev_ip, prev_uptime) in before.items():
+            cur = self.controllers.get(cid)
+            if cur is None:
+                continue
+            cur_uptime = self._last_uptime.get(_controller_key(cur.mac, cur.ip))
+            rebooted = prev_uptime is not None and cur_uptime is not None and cur_uptime < prev_uptime
+            if cur.online != prev_online or cur.ip != prev_ip or rebooted:
+                changed = True
+                break
+        return changed
+
+    async def _locked_liveness_loop(
+        self,
+        *,
+        controller_ids_fn: Callable[[], Iterable[str]] | None = None,
+        should_probe_fn: Callable[[], bool] | None = None,
+        on_change: Callable[[], Awaitable[None] | None] | None = None,
+    ) -> None:
+        try:
+            # Yield once so FastAPI lifespan/route completes before the initial startup probe runs.
+            await asyncio.sleep(0)
+            while not self._watching:
+                if should_probe_fn is None or should_probe_fn():
+                    ids = list(controller_ids_fn()) if controller_ids_fn is not None else None
+                    changed = await self.probe_known_liveness_once(ids)
+                    if changed and on_change is not None:
+                        try:
+                            res = on_change()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception as exc:
+                            logger.debug("locked liveness on_change error: %r", exc)
+                await asyncio.sleep(self.locked_liveness_interval_sec)
+        except asyncio.CancelledError:
+            pass
 
     async def _gossip_loop(self) -> None:
         try:

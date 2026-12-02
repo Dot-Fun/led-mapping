@@ -546,3 +546,251 @@ def test_sync_engine_scene_preserves_full_led_table_when_middle_controller_unsel
     assert [c.id for c in server.state.engine._controllers] == ["c1", "c3"]
     assert len(server.state.engine._led_table) == 12
     assert bool(server.state.engine._mapped_mask[11]) is True  # last LED of c3 (AMMO8Tail) must stay mapped!
+
+
+def test_locked_scene_silent_liveness_heals_offline_and_ip_change_without_discovery_or_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Locked startup & liveness probes heal stale online=False and DHCP IP changes silently."""
+    from ledmap.models import Map3DResult, MappedLED3D
+
+    store = ProjectStore(tmp_path)
+    perl4 = WLEDController(
+        id="wled-perl4",
+        name="PERL4",
+        ip="192.168.0.113",
+        led_count=5,
+        mac="48e7298bedec",
+        online=True,
+        selected=True,
+        bus_lengths=[5],
+        max_pin_leds=5,
+    )
+    # AMMO8 was saved/seeded with stale online=False and is missing from last_online_wled_macs
+    ammo8 = WLEDController(
+        id="wled-ammo8",
+        name="AMMO8",
+        ip="192.168.0.213",
+        led_count=5,
+        mac="aabbccddeeff",
+        online=False,
+        selected=True,
+        bus_lengths=[5],
+        max_pin_leds=5,
+    )
+    table = [
+        LEDDescriptor(global_id=i, controller_id="wled-perl4", controller_name="PERL4", led_index=i)
+        for i in range(5)
+    ] + [
+        LEDDescriptor(global_id=5 + i, controller_id="wled-ammo8", controller_name="AMMO8", led_index=i)
+        for i in range(5)
+    ]
+    leds = [
+        MappedLED3D(
+            global_id=d.global_id,
+            controller_id=d.controller_id,
+            controller_name=d.controller_name,
+            led_index=d.led_index,
+            x=float(d.global_id),
+            y=0.0,
+            z=0.0,
+            source="measured",
+        )
+        for d in table
+    ]
+    proj = ProjectData(
+        name="locked-yard",
+        created_at=time.time(),
+        locked=True,
+        controllers=[perl4, ammo8],
+        led_table=table,
+        map_3d=Map3DResult(leds=leds, total_leds=len(leds), measured_count=len(leds)),
+    )
+    store.save(proj)
+    # Stale baseline only has PERL4, missing AMMO8
+    settings = StudioSettings(active_project="locked-yard", last_online_wled_macs=["48e7298bedec"])
+    store.save_studio_settings(settings)
+
+    reg = WLEDRegistry(
+        gossip_interval_sec=60.0,
+        heartbeat_interval_sec=60.0,
+        locked_liveness_interval_sec=60.0,
+        startup_warmup_sec=0.0,
+        enable_mdns=False,
+    )
+    announced_online: list[tuple[str, str]] = []
+    announced_offline: list[tuple[str, str]] = []
+    announcer = WLEDAnnouncer(muted=True)
+    announcer.announce_controller = lambda name, ip="", hostname="": (  # type: ignore[method-assign]
+        announced_online.append((name, ip)) or format_name_for_speech(name, hostname)
+    )
+    announcer.announce_controller_offline = lambda name, ip="", hostname="": (  # type: ignore[method-assign]
+        announced_offline.append((name, ip)) or format_name_for_speech(name, hostname)
+    )
+
+    monkeypatch.setattr(server.state, "store", store)
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state, "studio_settings", settings)
+    monkeypatch.setattr(server.state, "wled", reg)
+    monkeypatch.setattr(server.state, "announcer", announcer)
+    monkeypatch.setattr(server.state, "_has_wled_baseline", True)
+    monkeypatch.setattr(server.state, "_allow_locked_liveness_in_tests", True)
+
+    reg.on_controller_online = server.state._on_wled_online
+    reg.on_controller_offline = server.state._on_wled_offline
+    reg.on_online_baseline_changed = server.state._on_wled_baseline_changed
+    reg.default_selected_fn = server.state._default_wled_selected
+    reg.seed_known_baseline(
+        controllers=proj.controllers,
+        online_macs=settings.last_online_wled_macs,
+        mark_seeded_offline=False,
+    )
+    assert reg.controllers["wled-ammo8"].online is False
+
+    ammo8_ip = "192.168.0.213"
+    ammo8_uptime = 120
+    probed_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        probed_hosts.append(f"{host}{request.url.path}")
+        if host == "192.168.0.113":
+            if request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "PERL4", "mac": "48e7298bedec", "ver": "0.15.0", "arch": "esp32", "uptime": 500, "leds": {"count": 5}},
+                )
+            if request.url.path == "/json/nodes":
+                return httpx.Response(
+                    200,
+                    json={
+                        "nodes": [
+                            {"name": "AMMO8", "ip": ammo8_ip},
+                            {"name": "UNKNOWN_NEW", "ip": "192.168.0.99"},
+                        ]
+                    },
+                )
+        if host == ammo8_ip:
+            if request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "AMMO8", "mac": "aabbccddeeff", "ver": "0.15.0", "arch": "esp32", "uptime": ammo8_uptime, "leds": {"count": 5}},
+                )
+            if request.url.path == "/json/cfg":
+                return httpx.Response(200, json={"hw": {"led": {"ins": [{"len": 5}]}}})
+        if host == "192.168.0.99":
+            if request.url.path == "/json/info":
+                return httpx.Response(
+                    200,
+                    json={"name": "UNKNOWN_NEW", "mac": "999999999999", "ver": "0.15.0", "arch": "esp32", "uptime": 50, "leds": {"count": 10}},
+                )
+        raise httpx.ConnectError("unreachable")
+
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(server.state.fleet, "start", AsyncMock())
+    monkeypatch.setattr(server.state.fleet, "stop", AsyncMock())
+    monkeypatch.setattr(server.HttpsSidecar, "start", AsyncMock())
+    monkeypatch.setattr(server.HttpsSidecar, "stop", AsyncMock())
+
+    with TestClient(server.app) as client:
+        # Wait briefly for startup silent liveness probe to heal AMMO8
+        deadline = time.time() + 2.5
+        while not reg.controllers["wled-ammo8"].online and time.time() < deadline:
+            time.sleep(0.05)
+
+        assert reg.is_watching is False
+        assert reg._zc is None
+        assert reg.controllers["wled-ammo8"].online is True
+        assert set(reg.controllers.keys()) == {"wled-perl4", "wled-ammo8"}  # UNKNOWN_NEW never added
+        assert announced_online == []
+        assert announced_offline == []
+
+        # EffectEngine must have both controllers online so DDPStreamer streams to AMMO8
+        eng_by_id = {c.id: c for c in server.state.engine._controllers}
+        assert eng_by_id["wled-perl4"].online is True
+        assert eng_by_id["wled-ammo8"].online is True
+
+        # Now simulate AMMO8 power-cycling onto a new DHCP IP (.220); silent liveness recovers IP via /json/nodes
+        ammo8_ip = "192.168.0.220"
+        ammo8_uptime = 3
+        changed = asyncio.run(server.state.probe_locked_controllers_once())
+        assert changed is True
+        assert reg.controllers["wled-ammo8"].online is True
+        assert reg.controllers["wled-ammo8"].ip == "192.168.0.220"
+        assert set(reg.controllers.keys()) == {"wled-perl4", "wled-ammo8"}  # UNKNOWN_NEW still rejected
+        assert announced_online == []
+        assert announced_offline == []
+        eng_by_id = {c.id: c for c in server.state.engine._controllers}
+        assert eng_by_id["wled-ammo8"].ip == "192.168.0.220"
+        assert eng_by_id["wled-ammo8"].online is True
+
+        # Simulation mode suppresses locked liveness probes completely
+        probed_before = len(probed_hosts)
+        monkeypatch.setattr(server.state, "simulation_mode", True, raising=False)
+        assert server.state._should_probe_locked_liveness() is False
+        assert asyncio.run(server.state.probe_locked_controllers_once()) is False
+        assert len(probed_hosts) == probed_before
+
+        r = client.get("/api/controllers")
+        assert r.status_code == 200
+        assert r.json()["watching"] is False
+
+
+@pytest.mark.asyncio
+async def test_locked_liveness_silent_offline_debounce_and_recovery() -> None:
+    """Locked liveness debounces offline silently (no offline callback) and heals on reconnect."""
+    ammo8 = WLEDController(
+        id="wled-ammo8",
+        name="AMMO8",
+        ip="192.168.0.213",
+        led_count=10,
+        mac="aabbccddeeff",
+        online=True,
+        selected=True,
+        bus_lengths=[10],
+        max_pin_leds=10,
+    )
+    reachable = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if reachable and request.url.host == "192.168.0.213" and request.url.path == "/json/info":
+            return httpx.Response(
+                200,
+                json={"name": "AMMO8", "mac": "aabbccddeeff", "ver": "0.15.0", "arch": "esp32", "uptime": 12, "leds": {"count": 10}},
+            )
+        raise httpx.ConnectError("offline")
+
+    reg = WLEDRegistry(
+        locked_liveness_interval_sec=45.0,
+        locked_offline_miss_threshold=2,
+        enable_mdns=False,
+    )
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    reg.seed_known_baseline(controllers=[ammo8], online_macs=["aabbccddeeff"], mark_seeded_offline=False)
+
+    online_events: list[tuple[str, bool]] = []
+    offline_events: list[str] = []
+    baseline_updates: list[list[str]] = []
+    reg.on_controller_online = lambda c, is_new: online_events.append((c.id, is_new))
+    reg.on_controller_offline = lambda c: offline_events.append(c.id)
+    reg.on_online_baseline_changed = lambda macs: baseline_updates.append(list(macs))
+
+    # 1st miss -> still online (debounced)
+    assert await reg.probe_known_liveness_once(["wled-ammo8"]) is False
+    assert reg.controllers["wled-ammo8"].online is True
+    assert offline_events == []
+
+    # 2nd miss -> silently marked offline (baseline updated, NO offline voice callback)
+    assert await reg.probe_known_liveness_once(["wled-ammo8"]) is True
+    assert reg.controllers["wled-ammo8"].online is False
+    assert offline_events == []
+    assert baseline_updates and baseline_updates[-1] == []
+
+    # Reconnect -> silently flips back online with is_new=False
+    reachable = True
+    assert await reg.probe_known_liveness_once(["wled-ammo8"]) is True
+    assert reg.controllers["wled-ammo8"].online is True
+    assert online_events == [("wled-ammo8", False)]
+    assert offline_events == []
+    await reg.aclose()

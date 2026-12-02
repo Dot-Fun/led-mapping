@@ -118,6 +118,7 @@ class AppState:
         self._paint_hold_task: asyncio.Task | None = None
         self.paint_holding: bool = False
         self._effect_save_task: asyncio.Task[None] | None = None
+        self._allow_locked_liveness_in_tests: bool = False
         self._has_wled_baseline: bool = bool(self.project.locked and self.studio_settings.last_online_wled_macs)
         self.wled.on_controller_online = self._on_wled_online
         self.wled.on_controller_offline = self._on_wled_offline
@@ -180,7 +181,10 @@ class AppState:
             await self.notify_state_changed("controllers")
 
     def is_simulation_mode(self) -> bool:
-        return bool(self.studio_settings.simulation_mode)
+        return bool(
+            getattr(self.studio_settings, "simulation_mode", False)
+            or getattr(self, "simulation_mode", False)
+        )
 
     def require_live_hardware(self, action: str = "perform hardware operations") -> None:
         if self.is_simulation_mode():
@@ -189,13 +193,56 @@ class AppState:
                 detail=f"Unavailable in Simulation Mode — disable SIM mode to {action}.",
             )
 
+    def _should_probe_locked_liveness(self) -> bool:
+        if not self.project.locked or self.is_simulation_mode():
+            return False
+        if "PYTEST_CURRENT_TEST" in os.environ and not self._allow_locked_liveness_in_tests:
+            return False
+        return bool(self.project.controllers)
+
+    async def _on_locked_liveness_change(self) -> None:
+        self.sync_engine_scene()
+        await self.notify_state_changed("controllers")
+
+    async def probe_locked_controllers_once(self) -> bool:
+        """Silently probe the locked scene's saved controllers once and re-sync if anything changed."""
+        if not self.project.locked or self.is_simulation_mode() or not self.project.controllers:
+            return False
+        self.wled.seed_known_baseline(controllers=self.project.controllers)
+        changed = await self.wled.probe_known_liveness_once(
+            controller_ids=[c.id for c in self.project.controllers]
+        )
+        if changed:
+            await self._on_locked_liveness_change()
+        return changed
+
     def sync_wled_watcher(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """Start WLED discovery/voice monitor when unlocked & live; stop completely when locked or in Simulation Mode."""
-        if self.project.locked or self.is_simulation_mode():
+        """Start WLED discovery/voice monitor when unlocked & live; stop completely in Simulation Mode;
+        when locked & live, stop discovery/voice alerts and run silent known-controller liveness probes."""
+        if self.is_simulation_mode():
+            if self.wled.is_watching:
+                self._has_wled_baseline = True
+            self.wled.stop()
+            self.wled.stop_locked_liveness()
+            self.announcer.clear_queue()
+            return
+        if self.project.locked:
             if self.wled.is_watching:
                 self._has_wled_baseline = True
             self.wled.stop()
             self.announcer.clear_queue()
+            self.wled.seed_known_baseline(controllers=self.project.controllers)
+            if self._should_probe_locked_liveness():
+                try:
+                    active_loop = loop or asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                self.wled.start_locked_liveness(
+                    active_loop,
+                    controller_ids_fn=lambda: [c.id for c in self.project.controllers],
+                    should_probe_fn=self._should_probe_locked_liveness,
+                    on_change=self._on_locked_liveness_change,
+                )
             return
         if not self.wled.is_watching:
             try:
