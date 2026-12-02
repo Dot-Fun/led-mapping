@@ -9,6 +9,7 @@ BUNDLE_ID="co.dotfun.led-mapping-studio"
 AGENT_LABEL="co.dotfun.led-mapping-studio"
 PORT="${LEDMAP_PORT:-8780}"
 OPEN_MODE="app"
+REMOTE_URL=""
 PIN_DOCK=1
 INSTALL_BOOT_AGENT=1
 
@@ -18,13 +19,17 @@ for arg in "$@"; do
     --no-boot) INSTALL_BOOT_AGENT=0 ;;
     --open-mode=app) OPEN_MODE="app" ;;
     --open-mode=browser) OPEN_MODE="browser" ;;
+    --remote-url=*)
+      REMOTE_URL="${arg#--remote-url=}"
+      INSTALL_BOOT_AGENT=0
+      ;;
     -h|--help)
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser]"
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser] [--remote-url=https://<host>]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser]" >&2
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser] [--remote-url=https://<host>]" >&2
       exit 2
       ;;
   esac
@@ -42,8 +47,8 @@ for tool in swiftc swift iconutil codesign; do
   fi
 done
 
-# Ensure web/dist is built so :8780 serves the Studio UI immediately
-if [[ ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
+# Ensure web/dist is built so :8780 serves the Studio UI immediately (skipped in remote-client mode)
+if [[ -z "$REMOTE_URL" && ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
   echo "Building Studio web UI..."
   (cd "$ROOT_DIR/web" && npm run build)
 fi
@@ -101,6 +106,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <integer>${PORT}</integer>
   <key>LEDMapOpenMode</key>
   <string>${OPEN_MODE}</string>
+  <key>LEDMapRemoteURL</key>
+  <string>${REMOTE_URL}</string>
   <key>LEDMapLaunchAgentLabel</key>
   <string>${AGENT_LABEL}</string>
 </dict>

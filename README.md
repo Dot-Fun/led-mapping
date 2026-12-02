@@ -71,7 +71,7 @@ Install the native macOS Dock launcher (`~/Applications/LED Mapping Studio.app`)
 ./scripts/install-macos-launcher.sh
 ```
 
-Clicking the Dock icon starts (or reuses) the single background server via `./scripts/run-server.sh` (Tailnet HTTPS + `--lan-cam` when Tailscale is connected, loopback fallback otherwise), restores the last active scene and playing effect automatically on boot, and opens Studio in a chromeless Chrome app window that auto-reloads whenever the server restarts or updates. Right-click the Dock icon to **Restart Server**, toggle **Start on Boot**, **Open Server Log**, or **Stop Server & Quit**. Pass `--no-dock`, `--no-boot`, or `--open-mode=browser` to customize.
+Clicking the Dock icon probes localhost and online Tailnet peers for any running Studio server—if one is already live on your network, it pops a native **Server Picker** letting you connect to it, enter a custom URL, or start a local server here (with an optional **Remember this server** checkbox and Dock right-click **Switch Server...**). When running locally, it manages the single background server via `./scripts/run-server.sh` (Tailnet HTTPS + `--lan-cam` when Tailscale is connected, loopback fallback otherwise), restores the last active scene and playing effect automatically on boot, and opens Studio in a chromeless Chrome app window that auto-reloads whenever the server restarts or updates. Pass `--no-dock`, `--no-boot`, `--open-mode=browser`, or `--remote-url=https://<studio-host>` (pin directly to a remote server with zero local backend) to customize.
 
 ### Security & Private Tailnet HTTPS
 

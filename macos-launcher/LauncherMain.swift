@@ -2,14 +2,25 @@ import AppKit
 import Foundation
 
 final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
+    private struct DiscoveredServer {
+        let label: String
+        let url: String
+        let isLocal: Bool
+    }
+
     private let repoRoot: String
     private let port: Int
     private let openMode: String
+    private let pinnedRemoteURL: String
+    private var activeURLOverride: String?
     private let agentLabel: String
     private let plistPath: String
     private let logPath: String
     private var managedProcess: Process?
     private var launchInFlight = false
+
+    private let prefServerKey = "LEDMapPreferredServer"
+    private let recentServersKey = "LEDMapRecentServers"
 
     override init() {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -18,18 +29,37 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         self.repoRoot = env["LEDMAP_REPO_ROOT"] ?? (info["LEDMapRepoRoot"] as? String) ?? ""
         self.port = Int(env["LEDMAP_PORT"] ?? "") ?? (info["LEDMapPort"] as? Int) ?? 8780
         self.openMode = (env["LEDMAP_OPEN_MODE"] ?? (info["LEDMapOpenMode"] as? String) ?? "app").lowercased()
+        let rawRemote = (env["LEDMAP_REMOTE_URL"] ?? (info["LEDMapRemoteURL"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pinnedRemoteURL = rawRemote.hasSuffix("/") ? String(rawRemote.dropLast()) : rawRemote
         self.agentLabel = (info["LEDMapLaunchAgentLabel"] as? String) ?? "co.dotfun.led-mapping-studio"
         self.plistPath = "\(home)/Library/LaunchAgents/\(self.agentLabel).plist"
         self.logPath = "\(home)/Library/Logs/led-mapping-studio.log"
         super.init()
     }
 
-    private var studioURLString: String {
+    private var localURLString: String {
         "http://127.0.0.1:\(port)"
     }
 
+    private var currentRemoteURL: String? {
+        if !pinnedRemoteURL.isEmpty { return pinnedRemoteURL }
+        if let ov = activeURLOverride, ov != localURLString { return ov }
+        if let saved = UserDefaults.standard.string(forKey: prefServerKey), !saved.isEmpty, saved != "local" {
+            return saved
+        }
+        return nil
+    }
+
+    private var isRemoteClient: Bool {
+        currentRemoteURL != nil
+    }
+
+    private var studioURLString: String {
+        currentRemoteURL ?? localURLString
+    }
+
     private var statusURL: URL {
-        URL(string: "http://127.0.0.1:\(port)/api/status")!
+        URL(string: "\(localURLString)/api/status")!
     }
 
     private var guiDomain: String {
@@ -70,9 +100,36 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
 
+        if let remote = currentRemoteURL {
+            let hostLabel = URL(string: remote)?.host ?? remote
+            let openItem = NSMenuItem(title: "Open Remote Studio (\(hostLabel))", action: #selector(menuOpenStudio), keyEquivalent: "")
+            openItem.target = self
+            menu.addItem(openItem)
+
+            let browserItem = NSMenuItem(title: "Open in Default Browser", action: #selector(menuOpenRemoteInBrowser), keyEquivalent: "")
+            browserItem.target = self
+            menu.addItem(browserItem)
+
+            if pinnedRemoteURL.isEmpty {
+                let switchItem = NSMenuItem(title: "Switch Server...", action: #selector(menuChooseServer), keyEquivalent: "")
+                switchItem.target = self
+                menu.addItem(switchItem)
+            }
+
+            menu.addItem(NSMenuItem.separator())
+
+            let quitItem = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+            menu.addItem(quitItem)
+            return menu
+        }
+
         let openItem = NSMenuItem(title: "Open Studio Web App", action: #selector(menuOpenStudio), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
+
+        let switchItem = NSMenuItem(title: "Switch Server...", action: #selector(menuChooseServer), keyEquivalent: "")
+        switchItem.target = self
+        menu.addItem(switchItem)
 
         if let tailnetURL = resolveTailnetURL() {
             let tsItem = NSMenuItem(title: "Open Tailnet URL (\(tailnetURL.host ?? "Tailnet"))", action: #selector(menuOpenTailnet), keyEquivalent: "")
@@ -108,6 +165,25 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenStudio() {
         ensureServerAndOpenWebApp()
+    }
+
+    @objc private func menuOpenRemoteInBrowser() {
+        if let url = URL(string: studioURLString) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func menuChooseServer() {
+        if launchInFlight { return }
+        launchInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let found = self.discoverServersSync()
+            DispatchQueue.main.async {
+                self.launchInFlight = false
+                self.promptAndConnectServer(discovered: found)
+            }
+        }
     }
 
     @objc private func menuOpenTailnet() {
@@ -155,6 +231,10 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Server Management
 
     private func ensureServerAndOpenWebApp() {
+        if !pinnedRemoteURL.isEmpty {
+            openWebApp(targetURL: pinnedRemoteURL)
+            return
+        }
         if launchInFlight { return }
         launchInFlight = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -162,18 +242,208 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             defer {
                 DispatchQueue.main.async { self.launchInFlight = false }
             }
-            if !self.isServerHealthy() {
-                self.startServerSync()
-                if !self.waitForServerReady(timeoutSec: 25.0) {
-                    DispatchQueue.main.async {
-                        self.showStartupFailureAlert(message: "LED Mapping Studio server failed to start on 127.0.0.1:\(self.port).")
-                    }
+
+            // 1. Honor remembered server choice if healthy
+            if let saved = UserDefaults.standard.string(forKey: self.prefServerKey), !saved.isEmpty {
+                if saved == "local" {
+                    self.startOrOpenLocalSync()
+                    return
+                }
+                if self.isStudioEndpointHealthy(baseURL: saved, timeoutSec: 1.5) {
+                    self.activeURLOverride = saved
+                    DispatchQueue.main.async { self.openWebApp(targetURL: saved) }
                     return
                 }
             }
-            DispatchQueue.main.async {
-                self.openWebApp()
+
+            // 2. Auto-discover local + Tailnet Studio servers in parallel
+            let discovered = self.discoverServersSync()
+            let remoteServers = discovered.filter { !$0.isLocal }
+            if !remoteServers.isEmpty {
+                DispatchQueue.main.async {
+                    self.promptAndConnectServer(discovered: discovered)
+                }
+                return
             }
+
+            // 3. No remote servers found -> start/open local server automatically
+            self.startOrOpenLocalSync()
+        }
+    }
+
+    private func startOrOpenLocalSync() {
+        activeURLOverride = localURLString
+        if !isServerHealthy() {
+            startServerSync()
+            if !waitForServerReady(timeoutSec: 25.0) {
+                DispatchQueue.main.async {
+                    self.showStartupFailureAlert(message: "LED Mapping Studio server failed to start on 127.0.0.1:\(self.port).")
+                }
+                return
+            }
+        }
+        DispatchQueue.main.async {
+            self.openWebApp(targetURL: self.localURLString)
+        }
+    }
+
+    private func isStudioEndpointHealthy(baseURL: String, timeoutSec: Double = 1.2) -> Bool {
+        let clean = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        guard let url = URL(string: "\(clean)/api/status") else { return false }
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeoutSec
+        let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["server_boot_id"] != nil {
+                ok = true
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeoutSec + 0.3)
+        return ok
+    }
+
+    private func discoverServersSync() -> [DiscoveredServer] {
+        var candidates: [(label: String, url: String, isLocal: Bool)] = [
+            ("This Mac (127.0.0.1:\(port))", localURLString, true),
+        ]
+        var seen = Set<String>([localURLString])
+
+        // Saved recent remote servers
+        let recents = (UserDefaults.standard.stringArray(forKey: recentServersKey) ?? [])
+        for raw in recents {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !clean.isEmpty, seen.insert(clean).inserted {
+                let host = URL(string: clean)?.host ?? clean
+                candidates.append((host, clean, false))
+            }
+        }
+
+        // Online Tailnet peers (via `tailscale status --json`)
+        let env = buildEnvironment()
+        let res = runCommand("/usr/bin/env", ["tailscale", "status", "--json"], env: env)
+        if res.status == 0,
+           let idx = res.stdout.firstIndex(of: "{"),
+           let data = String(res.stdout[idx...]).data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let peers = obj["Peer"] as? [String: Any] {
+            for (_, rawPeer) in peers {
+                guard let peer = rawPeer as? [String: Any],
+                      (peer["Online"] as? Bool) == true,
+                      let rawDns = peer["DNSName"] as? String else {
+                    continue
+                }
+                let dns = rawDns.trimmingCharacters(in: CharacterSet(charactersIn: " .\n\r\t")).lowercased()
+                guard !dns.isEmpty else { continue }
+                let url = "https://\(dns)"
+                if seen.insert(url).inserted {
+                    let hostName = (peer["HostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = (hostName?.isEmpty == false) ? "\(hostName!) (\(dns))" : dns
+                    candidates.append((label, url, false))
+                }
+            }
+        }
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var live: [DiscoveredServer] = []
+        for cand in candidates {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if self.isStudioEndpointHealthy(baseURL: cand.url, timeoutSec: 1.0) {
+                    lock.lock()
+                    live.append(DiscoveredServer(label: cand.label, url: cand.url, isLocal: cand.isLocal))
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        _ = group.wait(timeout: .now() + 2.0)
+        // Sort remote live servers first, then local
+        live.sort { a, b in
+            if a.isLocal != b.isLocal { return !a.isLocal }
+            return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
+        }
+        return live
+    }
+
+    private func promptAndConnectServer(discovered: [DiscoveredServer]) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Choose LED Mapping Studio Server"
+        alert.informativeText = discovered.isEmpty
+            ? "No running Studio servers were found on your Tailnet. Start a local server on this Mac or enter a remote server URL."
+            : "Found \(discovered.count) live Studio server\(discovered.count == 1 ? "" : "s"). Pick one to connect to, or start a local server on this Mac."
+
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 28, width: 380, height: 26), pullsDown: false)
+        var optionValues: [String] = []
+        for srv in discovered {
+            let title = srv.isLocal ? "● \(srv.label) — Running Locally" : "● \(srv.label) — Live on Network"
+            popup.addItem(withTitle: title)
+            optionValues.append(srv.isLocal ? "local" : srv.url)
+        }
+        if !discovered.contains(where: { $0.isLocal }) {
+            popup.addItem(withTitle: "Start Local Server on This Mac (127.0.0.1:\(port))")
+            optionValues.append("local")
+        }
+        popup.addItem(withTitle: "Enter Custom Server URL...")
+        optionValues.append("custom")
+
+        let rememberCheck = NSButton(checkboxWithTitle: "Remember this server (change anytime via Dock right-click → Switch Server)", target: nil, action: nil)
+        rememberCheck.frame = NSRect(x: 0, y: 0, width: 380, height: 20)
+        rememberCheck.state = .off
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 58))
+        accessory.addSubview(popup)
+        accessory.addSubview(rememberCheck)
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let idx = popup.indexOfSelectedItem
+        guard idx >= 0, idx < optionValues.count else { return }
+        var choice = optionValues[idx]
+
+        if choice == "custom" {
+            let inputAlert = NSAlert()
+            inputAlert.messageText = "Connect to Remote Studio Server"
+            inputAlert.informativeText = "Enter the server URL (e.g. https://host.tailnet.ts.net or http://192.168.0.10:8780):"
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+            field.placeholderString = "https://..."
+            inputAlert.accessoryView = field
+            inputAlert.addButton(withTitle: "Connect")
+            inputAlert.addButton(withTitle: "Cancel")
+            guard inputAlert.runModal() == .alertFirstButtonReturn else { return }
+            let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return }
+            choice = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            var recents = UserDefaults.standard.stringArray(forKey: recentServersKey) ?? []
+            if !recents.contains(choice) {
+                recents.insert(choice, at: 0)
+                UserDefaults.standard.set(Array(recents.prefix(8)), forKey: recentServersKey)
+            }
+        }
+
+        if rememberCheck.state == .on {
+            UserDefaults.standard.set(choice, forKey: prefServerKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: prefServerKey)
+        }
+
+        if choice == "local" {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.startOrOpenLocalSync()
+            }
+        } else {
+            activeURLOverride = choice
+            openWebApp(targetURL: choice)
         }
     }
 
@@ -309,17 +579,18 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Web App Launch
 
-    private func openWebApp() {
+    private func openWebApp(targetURL: String? = nil) {
+        let dest = targetURL ?? studioURLString
         let chromeApp = "/Applications/Google Chrome.app"
         let chromeBin = "\(chromeApp)/Contents/MacOS/Google Chrome"
         if openMode == "app", FileManager.default.isExecutableFile(atPath: chromeBin) {
-            // Focus existing Chrome app window for 127.0.0.1:<port> if already open
-            if focusExistingChromeAppWindow() {
+            // Focus existing Chrome app window for dest if already open
+            if focusExistingChromeAppWindow(targetURL: dest) {
                 return
             }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: chromeBin)
-            proc.arguments = ["--app=\(studioURLString)"]
+            proc.arguments = ["--app=\(dest)"]
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
             do {
@@ -329,12 +600,13 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
                 // Fall through to default browser
             }
         }
-        if let url = URL(string: studioURLString) {
+        if let url = URL(string: dest) {
             NSWorkspace.shared.open(url)
         }
     }
 
-    private func focusExistingChromeAppWindow() -> Bool {
+    private func focusExistingChromeAppWindow(targetURL: String? = nil) -> Bool {
+        let dest = targetURL ?? studioURLString
         let script = """
         tell application "System Events"
           if not (exists process "Google Chrome") then return "no"
@@ -343,7 +615,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
           repeat with w in windows
             try
               repeat with t in tabs of w
-                if (URL of t) starts with "\(studioURLString)" then
+                if (URL of t) starts with "\(dest)" then
                   set index of w to 1
                   activate
                   return "yes"
