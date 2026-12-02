@@ -225,11 +225,14 @@ def test_five_acts_chroma_contrast_landmarks_and_performance():
 
     params = {**meta["defaults"], "_float32": True}
 
-    # Evaluate peak center of each of the 5 Acts (110s cycle -> 11, 33, 55, 75, 95 s)
-    act_times = [11.0, 33.0, 55.0, 75.0, 95.0]
+    # Evaluate peak center of each of the 5 Acts (110s cycle -> 11, 33, 55, 71.5, 95 s)
+    # and verify temporal smoothness + low dither-chatter at 26 FPS (dt = 1/26)
+    act_times = [11.0, 33.0, 55.0, 71.5, 95.0]
+    dt_26 = 1.0 / 26.0
     frames = []
     for idx, t in enumerate(act_times):
         rgb = fn(ctx.xyz, t, params, ctx)
+        rgb_next = fn(ctx.xyz, t + dt_26, params, ctx)
         assert rgb.shape == (len(ctx.xyz), 3)
         assert rgb.dtype == np.float32
         assert np.all(np.isfinite(rgb))
@@ -241,6 +244,14 @@ def test_five_acts_chroma_contrast_landmarks_and_performance():
         assert int(np.sum(lit_mask)) > 80
         chroma = np.max(rgb[lit_mask], axis=1) - np.min(rgb[lit_mask], axis=1)
         assert float(np.mean(chroma)) > 55.0, f"Act {idx+1} chroma too low/muddy: {np.mean(chroma)}"
+
+        # Temporal smoothness & anti-dither checks at 26 FPS
+        step_diff = np.abs(rgb_next - rgb)
+        assert float(np.percentile(step_diff, 99)) < 24.0, f"Act {idx+1} p99_step too high: {np.percentile(step_diff, 99)}"
+        assert float(step_diff.max()) < 50.0, f"Act {idx+1} max_step too high: {step_diff.max()}"
+        low_dither_frac = float(((rgb > 0.01) & (rgb < 6.0)).any(axis=1).mean())
+        assert low_dither_frac < 0.25, f"Act {idx+1} low_dither_zone too high: {low_dither_frac:.2%}"
+
         frames.append(rgb)
 
     # All landmarks detected cleanly

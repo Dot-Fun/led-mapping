@@ -158,6 +158,67 @@ def test_ddp_sync_latch_lead_skips_empty_and_auto_sync_fps():
     assert engine.state_dict()["effective_fps"] == 60.0
 
 
+def test_ddp_bus_guard_paces_slow_controllers_and_fast_contiguous_scatter():
+    c_slow = WLEDController(
+        id="slow", name="Slow750", ip="10.0.0.1", led_count=750, max_pin_leds=750, online=True
+    )
+    c_fast = WLEDController(
+        id="fast", name="Fast150", ip="10.0.0.2", led_count=150, max_pin_leds=150, online=True
+    )
+    table = [
+        LEDDescriptor(global_id=i, controller_id="slow", controller_name="Slow750", led_index=i)
+        for i in range(750)
+    ] + [
+        LEDDescriptor(global_id=750 + i, controller_id="fast", controller_name="Fast150", led_index=i)
+        for i in range(150)
+    ]
+
+    ddp = DDPStreamer()
+    sent_by_ip: dict[str, list[bytes]] = {"10.0.0.1": [], "10.0.0.2": []}
+
+    class _CaptureSock:
+        def sendto(self, data, addr):
+            sent_by_ip[addr[0]].append(bytes(data))
+
+        def close(self):
+            pass
+
+    ddp._sock.close()
+    ddp._sock = _CaptureSock()  # type: ignore[assignment]
+
+    prepared = ddp.prepare_layout([c_slow, c_fast], table)
+    assert [p.controller_id for p in prepared] == ["slow", "fast"]
+    assert prepared[0].src_slice == slice(0, 750)
+    assert prepared[1].src_slice == slice(750, 900)
+    assert prepared[0].is_full_dst and prepared[1].is_full_dst
+
+    rgb_f32 = np.full((900, 3), 12.25, dtype=np.float32)
+
+    # Tick 0: both controllers fire
+    ddp.send_global_frame([c_slow, c_fast], table, rgb_f32, pace_us=0.0, dither=True, bus_guard=True)
+    assert len(sent_by_ip["10.0.0.1"]) == 2
+    assert len(sent_by_ip["10.0.0.2"]) == 1
+
+    # Contiguous fast slice must match build_ddp_packets() byte-for-byte
+    assert ddp._dither_scaled is not None
+    ref_fast = build_ddp_packets(ddp._dither_scaled[750:900], sequence=1)[0]
+    assert sent_by_ip["10.0.0.2"][0] == ref_fast
+
+    # Tick 1 (~16.7ms later, 60 Hz): Fast150 (~5.4ms min_interval) fires, Slow750 (~25.5ms) skips!
+    err_before_slow = ddp._dither_err[:750].copy()
+    time.sleep(0.017)
+    ddp.send_global_frame([c_slow, c_fast], table, rgb_f32, pace_us=0.0, dither=True, bus_guard=True)
+    assert len(sent_by_ip["10.0.0.1"]) == 2  # skipped
+    assert len(sent_by_ip["10.0.0.2"]) == 2  # sent
+    assert np.allclose(ddp._dither_err[:750], err_before_slow)
+
+    # Tick 2 (~17ms later, ~34ms total > 25.5ms): both controllers fire again!
+    time.sleep(0.017)
+    ddp.send_global_frame([c_slow, c_fast], table, rgb_f32, pace_us=0.0, dither=True, bus_guard=True)
+    assert len(sent_by_ip["10.0.0.1"]) == 4
+    assert len(sent_by_ip["10.0.0.2"]) == 3
+
+
 def test_all_3d_effects_render_fast_for_2000_leds():
     rng = np.random.default_rng(0)
     xyz = rng.uniform(-2.0, 2.0, size=(2000, 3)).astype(np.float32)

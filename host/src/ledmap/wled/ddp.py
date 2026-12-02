@@ -122,6 +122,11 @@ class _PreparedController:
     buf: np.ndarray  # reusable (led_count, 3) uint8
     packets: list[tuple[int, int, bytearray]]  # (byte_offset, byte_len, preallocated packet)
     bus_latch_s: float = 0.0  # physical WS2812B shift + reset latch time
+    min_interval_s: float = 0.0  # bus_latch_s * 1.12 safe physical refresh interval
+    last_send_t: float = 0.0
+    is_full_dst: bool = False
+    src_slice: slice | None = None
+    buf_mv: memoryview | None = None
 
 
 class DDPStreamer:
@@ -144,6 +149,10 @@ class DDPStreamer:
         self._layout_sig: tuple | None = None
         self._prepared: list[_PreparedController] = []
         self._dither_err: np.ndarray | None = None
+        self._dither_target: np.ndarray | None = None
+        self._dither_acc: np.ndarray | None = None
+        self._dither_out: np.ndarray | None = None
+        self._dither_scaled: np.ndarray | None = None
         self._warned_oob_sig: tuple | None = None
 
     def close(self) -> None:
@@ -208,16 +217,43 @@ class DDPStreamer:
                     chunk_len,
                 )
                 pkts.append((offset, chunk_len, pkt))
+            src_arr = np.asarray(src_lists[cid], dtype=np.intp)
+            dst_arr = np.asarray(dst_lists[cid], dtype=np.intp)
+            buf = np.zeros((c.led_count, 3), dtype=np.uint8)
+            is_identity_dst = (
+                dst_arr.size == c.led_count
+                and np.array_equal(dst_arr, np.arange(c.led_count, dtype=np.intp))
+            )
+            is_full_dst = is_identity_dst or (
+                dst_arr.size == c.led_count and int(np.unique(dst_arr).size) == c.led_count
+            )
+            src_slice: slice | None = None
+            if (
+                is_identity_dst
+                and src_arr.size > 0
+                and int(src_arr[0]) >= 0
+                and np.array_equal(
+                    src_arr,
+                    np.arange(int(src_arr[0]), int(src_arr[0]) + c.led_count, dtype=np.intp),
+                )
+            ):
+                src_slice = slice(int(src_arr[0]), int(src_arr[0]) + c.led_count)
+            latch_s = estimate_controller_bus_latch_s(c)
             prepared.append(
                 _PreparedController(
                     controller_id=cid,
                     name=c.name,
                     addr=(c.ip, self.port),
-                    src_idx=np.asarray(src_lists[cid], dtype=np.intp),
-                    dst_idx=np.asarray(dst_lists[cid], dtype=np.intp),
-                    buf=np.zeros((c.led_count, 3), dtype=np.uint8),
+                    src_idx=src_arr,
+                    dst_idx=dst_arr,
+                    buf=buf,
                     packets=pkts,
-                    bus_latch_s=estimate_controller_bus_latch_s(c),
+                    bus_latch_s=latch_s,
+                    min_interval_s=latch_s * 1.12,
+                    last_send_t=0.0,
+                    is_full_dst=is_full_dst,
+                    src_slice=src_slice,
+                    buf_mv=memoryview(buf).cast("B"),
                 )
             )
 
@@ -236,6 +272,17 @@ class DDPStreamer:
             except OSError:
                 pass
 
+    def _ensure_dither_buffers(self, shape: tuple[int, ...]) -> None:
+        if self._dither_err is None or self._dither_err.shape != shape:
+            idx = np.arange(shape[0], dtype=np.float32)[:, None]
+            ch = np.array([[0.0, 0.33333334, 0.6666667]], dtype=np.float32)
+            self._dither_err = np.mod(idx * np.float32(0.61803398875) + ch, 1.0) - np.float32(0.5)
+        if self._dither_target is None or self._dither_target.shape != shape:
+            self._dither_target = np.empty(shape, dtype=np.float32)
+            self._dither_acc = np.empty(shape, dtype=np.float32)
+            self._dither_out = np.empty(shape, dtype=np.float32)
+            self._dither_scaled = np.empty(shape, dtype=np.uint8)
+
     def send_global_frame(
         self,
         controllers: list[WLEDController],
@@ -247,6 +294,7 @@ class DDPStreamer:
         frame_budget_s: float = 0.0,
         stop_evt: threading.Event | None = None,
         dither: bool = False,
+        bus_guard: bool = False,
     ) -> None:
         """Split a unified (M, 3) RGB array by controller and transmit with synchronized DDP_PUSH.
 
@@ -258,27 +306,75 @@ class DDPStreamer:
         When ``dither=True``, applies 1st-order delta-sigma temporal error-diffusion dithering across
         frames (with per-LED golden-ratio phase spread and exact zero-black preservation) so slow
         animations and low-brightness fades never exhibit 8-bit integer stair-stepping.
+
+        When ``bus_guard=True``, controllers whose physical WS2812B bus latch interval has not yet
+        elapsed since their last frame are skipped for this tick (preserving their dither state) so
+        unlocked high-FPS playback never overflows slower strips or wastes 2.4 GHz airtime.
         """
         if not controllers or not led_table:
             return
+        prepared = self.prepare_layout(controllers, led_table)
+        if not prepared:
+            return
+
+        if bus_guard:
+            now = time.perf_counter()
+            active = [
+                pc
+                for pc in prepared
+                if pc.last_send_t == 0.0 or (now - pc.last_send_t) >= pc.min_interval_s
+            ]
+            if not active:
+                return
+        else:
+            active = prepared
+
+        n_global = global_rgb.shape[0]
         if dither:
-            target = global_rgb.astype(np.float32, copy=False)
-            if brightness < 0.999:
-                target = target * np.float32(brightness)
-            target = np.clip(target, 0.0, 255.0)
-            if self._dither_err is None or self._dither_err.shape != target.shape:
-                idx = np.arange(target.shape[0], dtype=np.float32)[:, None]
-                ch = np.array([[0.0, 0.33333334, 0.6666667]], dtype=np.float32)
-                self._dither_err = np.mod(idx * np.float32(0.61803398875) + ch, 1.0) - np.float32(0.5)
-            acc = target + self._dither_err
-            out = np.floor(acc + np.float32(0.5))
-            np.clip(out, 0.0, 255.0, out=out)
-            zero_mask = target <= np.float32(1e-4)
-            out[zero_mask] = 0.0
-            err = np.clip(acc - out, -0.5, 0.5)
-            err[zero_mask] = 0.0
-            self._dither_err = err
-            scaled = out.astype(np.uint8)
+            self._ensure_dither_buffers(global_rgb.shape)
+            assert self._dither_err is not None
+            assert self._dither_target is not None
+            assert self._dither_acc is not None
+            assert self._dither_out is not None
+            assert self._dither_scaled is not None
+
+            if bus_guard and len(active) < len(prepared):
+                active_chunks = [pc.src_idx[pc.src_idx < n_global] for pc in active if pc.src_idx.size > 0]
+                if active_chunks:
+                    active_idx = np.concatenate(active_chunks)
+                    sub_t = global_rgb[active_idx].astype(np.float32, copy=True)
+                    if brightness < 0.999:
+                        sub_t *= np.float32(brightness)
+                    np.clip(sub_t, 0.0, 255.0, out=sub_t)
+                    sub_acc = sub_t + self._dither_err[active_idx]
+                    sub_out = np.clip(np.floor(sub_acc + np.float32(0.5)), 0.0, 255.0)
+                    z_sub = sub_t <= np.float32(1e-4)
+                    sub_out[z_sub] = 0.0
+                    sub_err = np.clip(sub_acc - sub_out, -0.5, 0.5)
+                    sub_err[z_sub] = 0.0
+                    self._dither_err[active_idx] = sub_err
+                    self._dither_scaled[active_idx] = sub_out.astype(np.uint8)
+                scaled = self._dither_scaled
+            else:
+                target = self._dither_target
+                acc = self._dither_acc
+                out = self._dither_out
+                scaled = self._dither_scaled
+                if brightness < 0.999:
+                    np.multiply(global_rgb, np.float32(brightness), out=target, casting="unsafe")
+                else:
+                    np.copyto(target, global_rgb, casting="unsafe")
+                np.clip(target, 0.0, 255.0, out=target)
+                np.add(target, self._dither_err, out=acc)
+                np.add(acc, np.float32(0.5), out=out)
+                np.floor(out, out=out)
+                np.clip(out, 0.0, 255.0, out=out)
+                zero_mask = target <= np.float32(1e-4)
+                out[zero_mask] = 0.0
+                np.subtract(acc, out, out=self._dither_err)
+                np.clip(self._dither_err, -0.5, 0.5, out=self._dither_err)
+                self._dither_err[zero_mask] = 0.0
+                np.copyto(scaled, out, casting="unsafe")
         elif brightness < 0.999 or global_rgb.dtype != np.uint8:
             scaled = np.clip(
                 np.rint(global_rgb.astype(np.float32, copy=False) * np.float32(brightness)),
@@ -288,34 +384,33 @@ class DDPStreamer:
         else:
             scaled = np.ascontiguousarray(global_rgb, dtype=np.uint8)
 
-        prepared = self.prepare_layout(controllers, led_table)
-        if not prepared:
-            return
-
         seq = self._next_seq()
-        n_global = scaled.shape[0]
         max_data_chunks = 0
         total_data_pkts = 0
 
-        for pc in prepared:
-            pc.buf.fill(0)
-            if pc.src_idx.size > 0:
-                if int(pc.src_idx.max()) < n_global:
-                    pc.buf[pc.dst_idx] = scaled[pc.src_idx]
-                else:
-                    valid = pc.src_idx < n_global
-                    dropped = int((~valid).sum())
-                    if self._warned_oob_sig != self._layout_sig:
-                        logger.warning(
-                            "DDP global_rgb too small (%d) for controller %s (%d LEDs truncated; max global_id=%d)",
-                            n_global,
-                            pc.name,
-                            dropped,
-                            int(pc.src_idx.max()),
-                        )
-                        self._warned_oob_sig = self._layout_sig
-                    pc.buf[pc.dst_idx[valid]] = scaled[pc.src_idx[valid]]
-            raw = memoryview(pc.buf).cast("B")
+        for pc in active:
+            if pc.src_slice is not None and pc.src_slice.stop <= n_global:
+                np.copyto(pc.buf, scaled[pc.src_slice])
+            else:
+                if not pc.is_full_dst or (pc.src_idx.size > 0 and int(pc.src_idx.max()) >= n_global):
+                    pc.buf.fill(0)
+                if pc.src_idx.size > 0:
+                    if int(pc.src_idx.max()) < n_global:
+                        pc.buf[pc.dst_idx] = scaled[pc.src_idx]
+                    else:
+                        valid = pc.src_idx < n_global
+                        dropped = int((~valid).sum())
+                        if self._warned_oob_sig != self._layout_sig:
+                            logger.warning(
+                                "DDP global_rgb too small (%d) for controller %s (%d LEDs truncated; max global_id=%d)",
+                                n_global,
+                                pc.name,
+                                dropped,
+                                int(pc.src_idx.max()),
+                            )
+                            self._warned_oob_sig = self._layout_sig
+                        pc.buf[pc.dst_idx[valid]] = scaled[pc.src_idx[valid]]
+            raw = pc.buf_mv if pc.buf_mv is not None else memoryview(pc.buf).cast("B")
             for offset, chunk_len, pkt in pc.packets:
                 pkt[1] = seq
                 pkt[10:] = raw[offset : offset + chunk_len]
@@ -334,7 +429,7 @@ class DDPStreamer:
                 data_pace_s = min(data_pace_s, max_phase1_s / total_data_pkts)
             sent_data = 0
             for chunk_i in range(max_data_chunks):
-                for pc in prepared:
+                for pc in active:
                     if chunk_i < len(pc.packets) - 1:
                         try:
                             self._sock.sendto(pc.packets[chunk_i][2], pc.addr)
@@ -347,14 +442,14 @@ class DDPStreamer:
 
         # Phase 2: Synchronized DDP_PUSH latch barrier (slowest WS2812B bus first)
         push_spacing_s = (DDP_PUSH_SPACING_US * 1e-6) if pace_us > 0.0 else 0.0
-        if sync_latch and frame_budget_s > 0.0 and len(prepared) > 1:
+        if sync_latch and frame_budget_s > 0.0 and len(active) > 1:
             elapsed_phase1 = time.perf_counter() - t_send_start
             # Reserve 3.5 ms of slack before frame deadline so UDP send jitter never overruns target FPS
             push_budget_s = max(0.0, frame_budget_s - elapsed_phase1 - 0.0035)
-            max_latch_s = prepared[0].bus_latch_s
+            max_latch_s = active[0].bus_latch_s
             t_push_0 = time.perf_counter()
             last_target_s = -1.0
-            for pc in prepared:
+            for pc in active:
                 ideal_offset_s = max(0.0, max_latch_s - pc.bus_latch_s)
                 if last_target_s >= 0.0 and ideal_offset_s < last_target_s + push_spacing_s:
                     ideal_offset_s = last_target_s + push_spacing_s
@@ -367,14 +462,16 @@ class DDPStreamer:
                     self._sock.sendto(pc.packets[-1][2], pc.addr)
                 except OSError:
                     pass
+                pc.last_send_t = time.perf_counter()
                 last_target_s = target_s
         else:
-            for idx, pc in enumerate(prepared):
+            for idx, pc in enumerate(active):
                 try:
                     self._sock.sendto(pc.packets[-1][2], pc.addr)
                 except OSError:
                     pass
-                if push_spacing_s > 0.0 and idx + 1 < len(prepared):
+                pc.last_send_t = time.perf_counter()
+                if push_spacing_s > 0.0 and idx + 1 < len(active):
                     if _busy_or_event_wait(push_spacing_s, stop_evt):
                         return
 

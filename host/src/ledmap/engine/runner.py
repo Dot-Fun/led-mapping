@@ -481,6 +481,7 @@ class EffectEngine:
         intervals: deque[float] = deque(maxlen=60)
         render_times: deque[float] = deque(maxlen=60)
         last_stat_t = t0
+        rgb_buf: np.ndarray | None = None
 
         while not self._stop_evt.is_set():
             frame_start = time.perf_counter()
@@ -497,6 +498,7 @@ class EffectEngine:
                 params = dict(self.params)
                 brightness = self.brightness
                 target_fps = self._effective_fps_locked()
+                sync_fps = self.sync_fps
                 sync_latch = self.sync_latch
                 sim_mode = self.simulation_mode
                 paused = self._paused
@@ -528,7 +530,11 @@ class EffectEngine:
             if n > 0:
                 effs = self._all_effects(force_custom=False)
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
-                rgb = np.zeros((n, 3), dtype=np.float32)
+                if rgb_buf is None or rgb_buf.shape[0] != n:
+                    rgb_buf = np.zeros((n, 3), dtype=np.float32)
+                else:
+                    rgb_buf.fill(0.0)
+                rgb = rgb_buf
                 try:
                     if np.any(mask):
                         rgb[mask] = self._invoke_effect(eff, xyz[mask], phase_t, render_params, ctx_template, dt_scaled, effs)
@@ -560,6 +566,7 @@ class EffectEngine:
                         frame_budget_s=send_budget_s,
                         stop_evt=self._stop_evt,
                         dither=True,
+                        bus_guard=not sync_fps,
                     )
 
                 # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected

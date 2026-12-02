@@ -1,20 +1,21 @@
 """Aetheria Symphony — 5-Act 3D volumetric light masterpiece for tree-evening.
 
-Choreographed across every physical structure in the 3,944-LED scene:
+Anti-aliased, fluid-motion architecture tuned for synchronized multi-WLED DDP playback
+with temporal error-diffusion dithering:
   - Act I   (0.0-0.2) Kyoto Lantern Garden: 7 buoyant 3D sky lanterns drifting upward
-    through dark velvet hanging willow curtains, molten-gold koi in the Bell Tent
-    moon-pool, and falling sakura petals.
-  - Act II  (0.2-0.4) Arctic Borealis Cathedral: twin undulating 3D aurora sheets with
-    vertical picket-fence shimmer rays stratified in rose-magenta, aurora emerald,
+    through deep-sapphire willow curtains, molten-gold koi in the Bell Tent moon-pool,
+    and falling sakura petals.
+  - Act II  (0.2-0.4) Arctic Borealis Cathedral: twin broad undulating 3D aurora sheets
+    with liquid vertical shimmer folds stratified in rose-magenta, aurora emerald,
     electric turquoise, and royal ultraviolet.
   - Act III (0.4-0.6) Celestial Orrery: twin 180-degree Fire-and-Ice 3D spiral galaxy
-    arms spinning through the willow cathedral plus a synchronized relay comet shooting
-    from the Bell Tent astrolabe along the river, Art Space, Evergreen Tree, and Stairs.
-  - Act IV  (0.6-0.8) The Tree of Souls: breathing 3D spherical Lotus Domes launching
-    from the Bell Tent moon-pool across the entire 3D amphitheater to ignite the
-    Stairway Summit starburst, paired with pure jewel prism starfall.
-  - Act V   (0.8-1.0) Aetheria Finale: liquid iridescent 3D opal wave + twin symmetrical
-    Phoenix Wing arches unfurling across the willow cathedral before a starry exhale.
+    ribbons rotating hypnotically through the willow cathedral plus an 11 s relay comet
+    gliding from the Bell Tent astrolabe along the river, Art Space, Tree, and Stairs.
+  - Act IV  (0.6-0.8) The Tree of Souls: deep 9.5 s breathing 3D spherical Lotus Domes
+    launching from the Bell Tent moon-pool across the entire 3D amphitheater to bloom
+    at the Stairway Summit, paired with silky jewel prism cascades on the 87 drapes.
+  - Act V   (0.8-1.0) Aetheria Finale: liquid iridescent 3D opal wave + single slow
+    symmetrical Phoenix Wing arch unfurling across the cathedral before a starry exhale.
 """
 from __future__ import annotations
 
@@ -41,8 +42,10 @@ DEFAULTS = {
 # Canopy controllers whose draped strands form vertical hanging willow curtains
 _CANOPY_TOKENS = ("perl4", "ammo6", "ammo8", "ammo4")
 
+# Deep sapphire-indigo velvet night floor (R=0, G=0, B smoothly above low-bit dither chatter)
+_C_VELVET_NIGHT = np.array([0.000, 0.000, 0.115], dtype=np.float32)
+
 # High-chroma linear RGB anchors (never blended across complementary opposites)
-_C_OBSIDIAN = np.array([0.002, 0.005, 0.024], dtype=np.float32)
 _C_GOLD = np.array([1.000, 0.840, 0.220], dtype=np.float32)
 _C_TANGERINE = np.array([1.000, 0.280, 0.030], dtype=np.float32)
 _C_SAKURA = np.array([1.000, 0.070, 0.380], dtype=np.float32)
@@ -168,8 +171,8 @@ def _norm_01(vals: np.ndarray, lo_pct: float = 2.0, hi_pct: float = 98.0) -> np.
 
 
 def _act_weights(sym_u: float) -> tuple[float, float, float, float, float]:
-    """Compute smooth 5-Act weights over [0, 1) with ~2.6 s cosine crossfades."""
-    fade = 0.024
+    """Compute smooth 5-Act weights over [0, 1) with ~3.0 s cosine crossfades."""
+    fade = 0.028
     centers = (0.10, 0.30, 0.50, 0.70, 0.90)
     raw = []
     for c in centers:
@@ -186,7 +189,7 @@ def _act_weights(sym_u: float) -> tuple[float, float, float, float, float]:
 
 
 def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
-    """Classify tree-evening landmarks and initialize persistent particle pools."""
+    """Classify tree-evening landmarks and initialize smooth persistent particle pools."""
     n = len(xyz)
     scene_name = str(getattr(ctx, "scene_name", "") or "")
     masks_by_id: dict[str, np.ndarray] = getattr(ctx, "masks_by_id", {}) or {}
@@ -412,7 +415,7 @@ def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
 
     rng = np.random.default_rng(20261202)
 
-    # Willow droplets & rising firefly wisps
+    # Silky anti-aliased willow droplets & rising firefly wisps
     valid_idxs = np.flatnonzero(drop_id >= 0)
     valid_drops = drop_id[valid_idxs]
     valid_s = drop_s[valid_idxs]
@@ -420,9 +423,9 @@ def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     if num_drops > 0:
         p_active = np.zeros(num_drops, dtype=bool)
         p_pos = np.zeros(num_drops, dtype=np.float32)
-        p_vel = rng.uniform(0.26, 0.44, size=num_drops).astype(np.float32)
-        p_tail = rng.uniform(0.24, 0.42, size=num_drops).astype(np.float32)
-        p_cool = rng.uniform(0.0, 2.2, size=num_drops).astype(np.float32)
+        p_vel = rng.uniform(0.15, 0.27, size=num_drops).astype(np.float32)
+        p_tail = rng.uniform(0.34, 0.56, size=num_drops).astype(np.float32)
+        p_cool = rng.uniform(0.0, 2.4, size=num_drops).astype(np.float32)
         p_hue = rng.random(num_drops).astype(np.float32)
         init_p = rng.random(num_drops) < 0.36
         p_active[init_p] = True
@@ -431,7 +434,7 @@ def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
 
         w_active = np.zeros(num_drops, dtype=bool)
         w_pos = np.zeros(num_drops, dtype=np.float32)
-        w_vel = rng.uniform(0.15, 0.27, size=num_drops).astype(np.float32)
+        w_vel = rng.uniform(0.10, 0.18, size=num_drops).astype(np.float32)
         w_cool = rng.uniform(0.4, 4.5, size=num_drops).astype(np.float32)
         init_w = rng.random(num_drops) < 0.16
         w_active[init_w] = True
@@ -449,7 +452,7 @@ def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
         w_vel = np.zeros(0, dtype=np.float32)
         w_cool = np.zeros(0, dtype=np.float32)
 
-    # 7 Floating 3D Sky Lanterns (Act I)
+    # 7 Floating 3D Sky Lanterns (slow majestic drift across multiple drapes)
     vol_xyz = ref_xyz if len(canopy_idxs) > 0 else yard_xyz
     vx_lo, vx_hi = float(np.percentile(vol_xyz[:, 0], 10)), float(np.percentile(vol_xyz[:, 0], 90))
     vz_lo, vz_hi = float(np.percentile(vol_xyz[:, 2], 10)), float(np.percentile(vol_xyz[:, 2], 90))
@@ -459,15 +462,15 @@ def _build_scene_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     lan_x0 = rng.uniform(vx_lo, vx_hi, size=num_lan).astype(np.float32)
     lan_z0 = rng.uniform(vz_lo, vz_hi, size=num_lan).astype(np.float32)
     lan_y = np.linspace(y_l_lo, y_l_hi, num_lan, dtype=np.float32)
-    lan_vy = rng.uniform(0.08, 0.14, size=num_lan).astype(np.float32)
+    lan_vy = rng.uniform(0.045, 0.085, size=num_lan).astype(np.float32)
     lan_r = rng.uniform(0.08, 0.16, size=num_lan).astype(np.float32)
-    lan_om = rng.uniform(0.45, 0.95, size=num_lan).astype(np.float32) * rng.choice([-1.0, 1.0], size=num_lan)
+    lan_om = rng.uniform(0.25, 0.55, size=num_lan).astype(np.float32) * rng.choice([-1.0, 1.0], size=num_lan)
     lan_ph = rng.uniform(0.0, 2.0 * np.pi, size=num_lan).astype(np.float32)
 
-    # Sparse diamond starlight oscillators
-    star_freq = rng.uniform(0.90, 2.25, size=n).astype(np.float32)
+    # Slowly breathing starlight glints (never frantic strobe)
+    star_freq = rng.uniform(0.45, 1.05, size=n).astype(np.float32)
     star_phase = rng.uniform(0.0, 2.0 * np.pi, size=n).astype(np.float32)
-    star_gate = (rng.random(n) < 0.30).astype(np.float32)
+    star_gate = (rng.random(n) < 0.28).astype(np.float32)
 
     return {
         "n": n,
@@ -573,9 +576,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     sym_u = float((t_eff / act_cycle + act_offset) % 1.0)
     w0, w1, w2, w3, w4 = _act_weights(sym_u)
 
-    # Deep velvet obsidian floor preserves holographic 3D contrast
-    floor_scale = max(0.12, 1.20 - contrast)
-    rgb = np.broadcast_to(_C_OBSIDIAN * floor_scale, (n, 3)).copy()
+    # Rich sapphire-indigo night canvas keeps dark zones safely above 0<->1 dither flicker
+    floor_scale = 0.55 + 0.45 * (1.0 - contrast)
+    rgb = np.broadcast_to(_C_VELVET_NIGHT * floor_scale, (n, 3)).copy()
 
     x_n = st["x_norm"]
     z_n = st["z_norm"]
@@ -608,78 +611,78 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             lz = st["lan_z0"] + st["lan_r"] * np.sin(l_ph)
             l_pos = np.stack([lx, lan_y, lz], axis=1)
             l_u = np.clip((lan_y - y_lo_l) / y_span_l, 0.0, 1.0)
-            l_env = (np.maximum(0.0, np.sin(np.pi * l_u)) ** 0.6) * (0.86 + 0.14 * np.sin(t_eff * 6.5 + st["lan_ph"]))
+            l_env = (np.maximum(0.0, np.sin(np.pi * l_u)) ** 0.6) * (0.92 + 0.08 * np.sin(t_eff * 1.35 + st["lan_ph"]))
 
             diff = st["yard_xyz"][:, None, :] - l_pos[None, :, :]
             d2 = np.sum(diff * diff, axis=2)
-            core = np.exp(-d2 / (0.11 * 0.11)) * l_env[None, :]
-            body = np.exp(-d2 / (0.20 * 0.20)) * l_env[None, :]
-            corona = np.exp(-d2 / (0.30 * 0.30)) * l_env[None, :]
+            # Broad anti-aliased lantern spheres spanning 3-5 drapes smoothly
+            core = np.exp(-d2 / (0.22 * 0.22)) * l_env[None, :]
+            body = np.exp(-d2 / (0.36 * 0.36)) * l_env[None, :]
+            corona = np.exp(-d2 / (0.52 * 0.52)) * l_env[None, :]
 
             l_col = (
-                np.sum(core, axis=1)[:, None] * _C_GOLD * 1.15
-                + np.sum(body, axis=1)[:, None] * _C_TANGERINE * 0.72
-                + np.sum(corona, axis=1)[:, None] * _C_SAKURA * 0.42
+                np.sum(core, axis=1)[:, None] * _C_GOLD * 0.72
+                + np.sum(body, axis=1)[:, None] * _C_TANGERINE * 0.48
+                + np.sum(corona, axis=1)[:, None] * _C_SAKURA * 0.30
             )
             act_rgb[yard_idxs] += l_col
 
-        # Soft golden water ripple radiating from Bell Tent moon-pool
-        rip_r = ((t_eff * 0.16) % 1.0) * 1.10
-        rip = np.exp(-(((dist_pool - rip_r) / 0.055) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.10, 0.0, 1.0))
-        act_rgb += _C_GOLD * (rip[:, None] * 0.38)
+        # Soft broad golden water ripple radiating from Bell Tent moon-pool
+        rip_r = ((t_eff * 0.085) % 1.0) * 1.15
+        rip = np.exp(-(((dist_pool - rip_r) / 0.14) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
+        act_rgb += _C_GOLD * (rip[:, None] * 0.34)
 
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            koi1 = (0.5 + 0.5 * np.cos(th - t_eff * 1.15)) ** 4.0
-            koi2 = (0.5 + 0.5 * np.cos(th - t_eff * 1.15 + np.pi)) ** 4.0
-            act_rgb[ring_idxs] = _C_GOLD * (0.18 + 0.95 * koi1)[:, None] + _C_SAKURA * (0.12 + 0.85 * koi2)[:, None]
+            koi1 = (0.5 + 0.5 * np.cos(th - t_eff * 0.65)) ** 2.2
+            koi2 = (0.5 + 0.5 * np.cos(th - t_eff * 0.65 + np.pi)) ** 2.2
+            act_rgb[ring_idxs] = _C_GOLD * (0.20 + 0.85 * koi1)[:, None] + _C_SAKURA * (0.14 + 0.75 * koi2)[:, None]
 
         if len(river_idxs) > 0:
             ru = st["river_u"]
-            fl = (0.5 + 0.5 * np.sin(ru * 6.0 * np.pi - t_eff * 1.1)) ** 3.0
-            act_rgb[river_idxs] = _C_TANGERINE * (0.12 + 0.72 * fl)[:, None] + _C_GOLD * (fl ** 2 * 0.65)[:, None]
+            fl = (0.5 + 0.5 * np.sin(ru * 5.0 * np.pi - t_eff * 0.65)) ** 2.0
+            act_rgb[river_idxs] = _C_TANGERINE * (0.16 + 0.62 * fl)[:, None] + _C_GOLD * ((fl ** 1.6) * 0.58)[:, None]
 
         if len(hedge_idxs) > 0:
             hu = st["hedge_u"]
-            bud = (0.5 + 0.5 * np.sin(hu * 24.0 * np.pi + t_eff * 0.6) * np.cos(st["hedge_z01"] * 9.0 * np.pi - t_eff * 0.4)) ** 3.8
-            act_rgb[hedge_idxs] = _C_SAKURA * (bud * 0.95)[:, None] + _C_GOLD * ((bud ** 2.0) * 0.55)[:, None]
+            bud = (0.5 + 0.5 * np.sin(hu * 12.0 * np.pi + t_eff * 0.35) * np.cos(st["hedge_z01"] * 5.0 * np.pi - t_eff * 0.25)) ** 2.2
+            act_rgb[hedge_idxs] = _C_SAKURA * (0.06 + bud * 0.82)[:, None] + _C_GOLD * ((bud ** 1.6) * 0.50)[:, None]
 
         if len(art_idxs) > 0:
             au = st["art_u"]
-            g1 = (0.5 + 0.5 * np.sin(au * 4.5 * np.pi - t_eff * 1.2)) ** 2.4
-            act_rgb[art_idxs] = _C_SAKURA * (0.20 + 0.70 * (1.0 - g1))[:, None] + _C_GOLD * (0.18 + 0.90 * g1)[:, None]
+            g1 = (0.5 + 0.5 * np.sin(au * 4.0 * np.pi - t_eff * 0.70)) ** 1.8
+            act_rgb[art_idxs] = _C_SAKURA * (0.22 + 0.64 * (1.0 - g1))[:, None] + _C_GOLD * (0.20 + 0.82 * g1)[:, None]
 
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
             tth = st["tree_theta"]
-            g_spiral = (0.5 + 0.5 * np.cos(tth * 2.0 + ty * 10.0 - t_eff * 1.25)) ** 3.5
-            s_spiral = (0.5 + 0.5 * np.cos(tth * 2.0 - ty * 8.0 + t_eff * 0.9)) ** 3.5
-            crown = np.clip((ty - 0.85) / 0.15, 0.0, 1.0) ** 1.6
-            act_rgb[tree_idxs] = _C_GOLD * (g_spiral * 0.95 + crown)[:, None] + _C_SAKURA * (s_spiral * 0.80)[:, None]
+            g_spiral = (0.5 + 0.5 * np.cos(tth * 2.0 + ty * 7.5 - t_eff * 0.72)) ** 2.2
+            s_spiral = (0.5 + 0.5 * np.cos(tth * 2.0 - ty * 6.5 + t_eff * 0.55)) ** 2.2
+            crown = np.clip((ty - 0.84) / 0.16, 0.0, 1.0) ** 1.4
+            act_rgb[tree_idxs] = _C_GOLD * (g_spiral * 0.88 + crown)[:, None] + _C_SAKURA * (s_spiral * 0.74)[:, None]
 
         if len(stair_idxs) > 0:
             su = st["stair_u"]
-            st_w = (0.5 + 0.5 * np.sin(su * 4.5 * np.pi - t_eff * 1.3)) ** 2.6
-            act_rgb[stair_idxs] = _C_TANGERINE * 0.16 + _C_GOLD * (st_w * 0.92)[:, None] + _C_SAKURA * ((1.0 - st_w) * 0.35)[:, None]
+            st_w = (0.5 + 0.5 * np.sin(su * 4.0 * np.pi - t_eff * 0.75)) ** 1.9
+            act_rgb[stair_idxs] = _C_TANGERINE * 0.16 + _C_GOLD * (st_w * 0.86)[:, None] + _C_SAKURA * ((1.0 - st_w) * 0.34)[:, None]
 
         rgb += act_rgb * w0
 
     # ── ACT II (0.2-0.4): Arctic Borealis Cathedral ──────────────────────────────────────────────
     if w1 > 0.004:
-        d1 = (z_n * 0.85 + x_n * 0.52) - (0.52 * np.sin(x_n * 2.1 - t_eff * 0.44) + 0.32 * np.cos(t_eff * 0.26))
-        d2 = (x_n * 0.80 - z_n * 0.60) - (0.48 * np.cos(z_n * 2.3 + t_eff * 0.36) - 0.28 * np.sin(t_eff * 0.31))
-        rays1 = 0.42 + 0.58 * (0.5 + 0.5 * np.sin(x_n * 8.5 - t_eff * 2.3)) ** 1.8
-        rays2 = 0.42 + 0.58 * (0.5 + 0.5 * np.cos(z_n * 8.0 + t_eff * 1.9)) ** 1.8
-        sheet1 = np.exp(-((d1 / 0.23) ** 2)) * rays1
-        sheet2 = np.exp(-((d2 / 0.23) ** 2)) * rays2
+        d1 = (z_n * 0.85 + x_n * 0.52) - (0.48 * np.sin(x_n * 1.7 - t_eff * 0.28) + 0.28 * np.cos(t_eff * 0.18))
+        d2 = (x_n * 0.80 - z_n * 0.60) - (0.44 * np.cos(z_n * 1.8 + t_eff * 0.22) - 0.24 * np.sin(t_eff * 0.20))
+        rays1 = 0.55 + 0.45 * (0.5 + 0.5 * np.sin(x_n * 2.6 - t_eff * 0.68)) ** 1.4
+        rays2 = 0.55 + 0.45 * (0.5 + 0.5 * np.cos(z_n * 2.4 + t_eff * 0.56)) ** 1.4
+        sheet1 = np.exp(-((d1 / 0.42) ** 2)) * rays1
+        sheet2 = np.exp(-((d2 / 0.42) ** 2)) * rays2
         curtain = np.clip(np.maximum(sheet1, sheet2 * 0.92), 0.0, 1.0)
 
-        # Authentic vertical aurora stratification along world_y01 (no muddy middle!)
         yc = np.clip(y01, 0.0, 1.15)
-        w_rose = np.exp(-(((yc - 0.08) / 0.18) ** 2))
-        w_em = np.exp(-(((yc - 0.42) / 0.26) ** 2))
-        w_cy = np.exp(-(((yc - 0.68) / 0.24) ** 2))
-        w_vio = np.exp(-(((yc - 0.98) / 0.24) ** 2))
+        w_rose = np.exp(-(((yc - 0.08) / 0.20) ** 2))
+        w_em = np.exp(-(((yc - 0.42) / 0.28) ** 2))
+        w_cy = np.exp(-(((yc - 0.68) / 0.26) ** 2))
+        w_vio = np.exp(-(((yc - 0.98) / 0.26) ** 2))
         w_sum = np.maximum(1e-4, w_rose + w_em + w_cy + w_vio)
         aur_col = (
             (w_rose[:, None] * _C_AURORA_ROSE)
@@ -688,95 +691,94 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             + (w_vio[:, None] * _C_AURORA_VIOLET)
         ) / w_sum[:, None]
 
-        act_rgb = aur_col * (curtain[:, None] * 1.08)
+        act_rgb = aur_col * (curtain[:, None] * 0.96)
 
-        # Ensure architectural borders & indoor sculptures shimmer brightly in aurora silk
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            sh1 = (0.5 + 0.5 * np.cos(2.0 * th - t_eff * 0.9)) ** 2.4
-            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], _mix(_C_AURORA_EMERALD, _C_AURORA_CYAN, sh1) * (0.28 + 0.78 * sh1)[:, None])
+            sh1 = (0.5 + 0.5 * np.cos(2.0 * th - t_eff * 0.55)) ** 1.8
+            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], _mix(_C_AURORA_EMERALD, _C_AURORA_CYAN, sh1) * (0.28 + 0.72 * sh1)[:, None])
         if len(river_idxs) > 0:
             ru = st["river_u"]
-            fl = (0.5 + 0.5 * np.sin(ru * 7.0 * np.pi - t_eff * 1.25)) ** 2.4
-            act_rgb[river_idxs] = np.maximum(act_rgb[river_idxs], _mix(_C_AURORA_EMERALD, _C_AURORA_VIOLET, ru) * (0.20 + 0.80 * fl)[:, None])
+            fl = (0.5 + 0.5 * np.sin(ru * 5.0 * np.pi - t_eff * 0.75)) ** 1.8
+            act_rgb[river_idxs] = np.maximum(act_rgb[river_idxs], _mix(_C_AURORA_EMERALD, _C_AURORA_VIOLET, ru) * (0.22 + 0.72 * fl)[:, None])
         if len(art_idxs) > 0:
             ay = st["art_y01"]
-            gl = (0.5 + 0.5 * np.sin(st["art_u"] * 5.0 * np.pi - t_eff * 1.4)) ** 2.0
+            gl = (0.5 + 0.5 * np.sin(st["art_u"] * 4.0 * np.pi - t_eff * 0.78)) ** 1.8
             ac = _mix(_C_AURORA_ROSE, _C_AURORA_EMERALD, np.clip(ay * 1.5, 0.0, 1.0))
             ac = _mix(ac, _C_AURORA_VIOLET, np.clip((ay - 0.55) * 2.2, 0.0, 1.0))
-            act_rgb[art_idxs] = ac * (0.28 + 0.82 * gl)[:, None]
+            act_rgb[art_idxs] = ac * (0.28 + 0.74 * gl)[:, None]
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
             tth = st["tree_theta"]
-            rib = (0.5 + 0.5 * np.cos(tth * 2.0 + ty * 9.0 - t_eff * 1.5)) ** 2.6
+            rib = (0.5 + 0.5 * np.cos(tth * 2.0 + ty * 7.5 - t_eff * 0.85)) ** 2.0
             tc = _mix(_C_AURORA_EMERALD, _C_AURORA_CYAN, ty)
             tc = _mix(tc, _C_AURORA_VIOLET, np.clip((ty - 0.65) * 2.8, 0.0, 1.0))
-            act_rgb[tree_idxs] = tc * (0.25 + 0.85 * rib)[:, None]
+            act_rgb[tree_idxs] = tc * (0.26 + 0.78 * rib)[:, None]
         if len(stair_idxs) > 0:
             su = st["stair_u"]
-            sw = (0.5 + 0.5 * np.sin(su * 5.0 * np.pi - t_eff * 1.5)) ** 2.2
+            sw = (0.5 + 0.5 * np.sin(su * 4.0 * np.pi - t_eff * 0.85)) ** 1.8
             sc = _mix(_C_AURORA_EMERALD, _C_AURORA_CYAN, su)
             sc = _mix(sc, _C_AURORA_VIOLET, np.clip((su - 0.60) * 2.5, 0.0, 1.0))
-            act_rgb[stair_idxs] = sc * (0.28 + 0.80 * sw)[:, None]
+            act_rgb[stair_idxs] = sc * (0.28 + 0.74 * sw)[:, None]
 
         rgb += act_rgb * w1
 
     # ── ACT III (0.4-0.6): Celestial Orrery (Twin Fire-and-Ice Spiral Galaxy) ────────────────────
     if w2 > 0.004:
-        phi = st["theta_can"] + y01 * 4.4 + st["r_can"] * 2.5 - t_eff * 1.40
-        arm_ice = (0.5 + 0.5 * np.cos(phi)) ** 6.0
-        arm_fire = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 6.0
-        ice_spine = (0.5 + 0.5 * np.cos(phi)) ** 16.0
-        fire_spine = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 16.0
+        phi = st["theta_can"] + y01 * 2.6 + st["r_can"] * 1.6 - t_eff * 0.65
+        arm_ice = (0.5 + 0.5 * np.cos(phi)) ** 2.4
+        arm_fire = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 2.4
+        ice_spine = (0.5 + 0.5 * np.cos(phi)) ** 4.8
+        fire_spine = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 4.8
 
         ice_col = _mix(_C_ICE_BLUE, _C_ICE_CYAN, np.clip(y01 * 0.7 + 0.3 * arm_ice, 0.0, 1.0))
         fire_col = _mix(_C_FIRE_MAGENTA, _C_FIRE_GOLD, np.clip(y01 * 0.7 + 0.3 * arm_fire, 0.0, 1.0))
         act_rgb = (
-            ice_col * (arm_ice[:, None] * 0.98)
-            + _C_PEARL * (ice_spine[:, None] * 0.55)
-            + fire_col * (arm_fire[:, None] * 0.98)
-            + _C_GOLD * (fire_spine[:, None] * 0.55)
+            ice_col * (arm_ice[:, None] * 0.88)
+            + _C_PEARL * (ice_spine[:, None] * 0.38)
+            + fire_col * (arm_fire[:, None] * 0.88)
+            + _C_GOLD * (fire_spine[:, None] * 0.38)
         )
 
-        # Synchronized 7.0 s Relay Comet racing from Moon-Pool -> River -> Art -> Tree -> Stairs
-        relay_u = (t_eff % 7.0) / 7.0
-        comet_pulse = np.exp(-(((journey_u - relay_u * 1.10) / 0.055) ** 2))
-        act_rgb += _C_PEARL * (comet_pulse[:, None] * 0.90)
+        # Smooth 11.0 s Relay Comet gliding from Moon-Pool -> River -> Art -> Tree -> Stairs
+        relay_u = (t_eff % 11.0) / 11.0
+        comet_pulse = np.exp(-(((journey_u - relay_u * 1.12) / 0.13) ** 2))
+        act_rgb += _C_PEARL * (comet_pulse[:, None] * 0.62)
 
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            a1 = (0.5 + 0.5 * np.cos(th - t_eff * 1.8)) ** 5.0
-            a2 = (0.5 + 0.5 * np.cos(th - t_eff * 1.8 + np.pi)) ** 5.0
-            act_rgb[ring_idxs] = _C_ICE_CYAN * (0.14 + 0.95 * a1)[:, None] + _C_FIRE_GOLD * (0.14 + 0.95 * a2)[:, None]
+            a1 = (0.5 + 0.5 * np.cos(th - t_eff * 0.85)) ** 2.4
+            a2 = (0.5 + 0.5 * np.cos(th - t_eff * 0.85 + np.pi)) ** 2.4
+            act_rgb[ring_idxs] = _C_ICE_CYAN * (0.16 + 0.84 * a1)[:, None] + _C_FIRE_GOLD * (0.16 + 0.84 * a2)[:, None]
         if len(river_idxs) > 0:
             ru = st["river_u"]
-            c_ice = (0.5 + 0.5 * np.sin(ru * 6.0 * np.pi - t_eff * 2.0)) ** 4.0
-            c_fire = (0.5 + 0.5 * np.sin(ru * 6.0 * np.pi - t_eff * 2.0 + np.pi)) ** 4.0
-            act_rgb[river_idxs] = _C_ICE_CYAN * (c_ice * 0.95)[:, None] + _C_FIRE_GOLD * (c_fire * 0.95)[:, None]
+            c_ice = (0.5 + 0.5 * np.sin(ru * 4.5 * np.pi - t_eff * 0.95)) ** 2.2
+            c_fire = (0.5 + 0.5 * np.sin(ru * 4.5 * np.pi - t_eff * 0.95 + np.pi)) ** 2.2
+            act_rgb[river_idxs] = _C_ICE_CYAN * (c_ice * 0.86)[:, None] + _C_FIRE_GOLD * (c_fire * 0.86)[:, None]
         if len(art_idxs) > 0:
             au = st["art_u"]
-            ai = (0.5 + 0.5 * np.sin(au * 4.0 * np.pi - t_eff * 1.9)) ** 4.0
-            af = (0.5 + 0.5 * np.sin(au * 4.0 * np.pi - t_eff * 1.9 + np.pi)) ** 4.0
-            act_rgb[art_idxs] = _C_ICE_CYAN * (0.15 + 0.90 * ai)[:, None] + _C_FIRE_MAGENTA * (0.15 + 0.90 * af)[:, None]
+            ai = (0.5 + 0.5 * np.sin(au * 3.5 * np.pi - t_eff * 0.92)) ** 2.2
+            af = (0.5 + 0.5 * np.sin(au * 3.5 * np.pi - t_eff * 0.92 + np.pi)) ** 2.2
+            act_rgb[art_idxs] = _C_ICE_CYAN * (0.16 + 0.80 * ai)[:, None] + _C_FIRE_MAGENTA * (0.16 + 0.80 * af)[:, None]
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
             tth = st["tree_theta"]
-            tp = tth + ty * 9.0 - t_eff * 2.1
-            ti = (0.5 + 0.5 * np.cos(tp)) ** 4.5
-            tf = (0.5 + 0.5 * np.cos(tp + np.pi)) ** 4.5
-            crown = np.clip((ty - 0.85) / 0.15, 0.0, 1.0) ** 1.5
-            act_rgb[tree_idxs] = _C_ICE_CYAN * (ti * 0.98)[:, None] + _C_FIRE_GOLD * (tf * 0.98)[:, None] + _C_PEARL * (crown * 0.85)[:, None]
+            tp = tth + ty * 6.5 - t_eff * 1.00
+            ti = (0.5 + 0.5 * np.cos(tp)) ** 2.5
+            tf = (0.5 + 0.5 * np.cos(tp + np.pi)) ** 2.5
+            crown = np.clip((ty - 0.85) / 0.15, 0.0, 1.0) ** 1.4
+            act_rgb[tree_idxs] = _C_ICE_CYAN * (ti * 0.88)[:, None] + _C_FIRE_GOLD * (tf * 0.88)[:, None] + _C_PEARL * (crown * 0.72)[:, None]
         if len(stair_idxs) > 0:
             su = st["stair_u"]
-            si = (0.5 + 0.5 * np.sin(su * 5.0 * np.pi - t_eff * 2.1)) ** 4.0
-            sf = (0.5 + 0.5 * np.sin(su * 5.0 * np.pi - t_eff * 2.1 + np.pi)) ** 4.0
-            act_rgb[stair_idxs] = _C_ICE_CYAN * (si * 0.95)[:, None] + _C_FIRE_GOLD * (sf * 0.95)[:, None]
+            si = (0.5 + 0.5 * np.sin(su * 4.0 * np.pi - t_eff * 1.02)) ** 2.2
+            sf = (0.5 + 0.5 * np.sin(su * 4.0 * np.pi - t_eff * 1.02 + np.pi)) ** 2.2
+            act_rgb[stair_idxs] = _C_ICE_CYAN * (si * 0.86)[:, None] + _C_FIRE_GOLD * (sf * 0.86)[:, None]
 
         rgb += act_rgb * w2
 
     # ── ACT IV (0.6-0.8): The Tree of Souls (3D Spherical Lotus Domes) ───────────────────────────
     if w3 > 0.004:
-        breath_period = 6.5
+        breath_period = 9.5
         b_u = (t_eff % breath_period) / breath_period
         dome_idx = int(t_eff // breath_period)
         dome_hue = float((dome_idx * 0.29 + 0.54) % 1.0)
@@ -784,79 +786,75 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         act_rgb = np.zeros((n, 3), dtype=np.float32)
 
-        # Inhale gather at Bell Tent moon-pool (b_u < 0.24)
-        if b_u < 0.26:
-            in_env = float(np.sin(np.pi * np.clip(b_u / 0.26, 0.0, 1.0)))
-            gather = np.exp(-((dist_pool / 0.19) ** 2)) * in_env
-            act_rgb += _mix(dome_col, _C_PEARL, 0.45) * (gather[:, None] * 1.15)
+        # Inhale gather at Bell Tent moon-pool
+        if b_u < 0.28:
+            in_env = float(np.sin(np.pi * np.clip(b_u / 0.28, 0.0, 1.0)))
+            gather = np.exp(-((dist_pool / 0.28) ** 2)) * in_env
+            act_rgb += _mix(dome_col, _C_PEARL, 0.35) * (gather[:, None] * 0.92)
 
-        # Exhale 3D spherical Lotus Dome sweeping Moon-Pool -> Stairway Summit (b_u >= 0.20)
-        if b_u >= 0.20:
-            ex_u = (b_u - 0.20) / 0.80
+        # Broad luminous 3D spherical Lotus Dome sweeping Moon-Pool -> Stairway Summit
+        if b_u >= 0.18:
+            ex_u = (b_u - 0.18) / 0.82
             r_dome = ex_u * 1.18
             d_dome = dist_pool - r_dome
-            shell = np.exp(-((d_dome / 0.056) ** 2))
-            wake = np.where((d_dome <= 0.0) & (d_dome > -0.24), np.exp(d_dome * 11.0), 0.0) * 0.42
-            ex_fade = float(np.sin(np.pi * np.clip(ex_u / 0.98, 0.0, 1.0))) ** 0.40
-            env = (shell + wake) * ex_fade
-            act_rgb += dome_col * (env[:, None] * 1.08) + _C_PEARL * ((shell * ex_fade) ** 2.2)[:, None] * 0.55
+            shell = np.exp(-((d_dome / 0.15) ** 2))
+            wake = np.where((d_dome <= 0.0) & (d_dome > -0.45), np.exp(d_dome * 4.8), 0.0) * 0.55
+            ex_fade = float(np.sin(np.pi * np.clip(ex_u / 0.98, 0.0, 1.0))) ** 0.45
+            env = np.clip((shell + wake) * ex_fade, 0.0, 1.2)
+            act_rgb += dome_col * (env[:, None] * 0.94) + _C_PEARL * ((shell * ex_fade) ** 1.6)[:, None] * 0.42
 
             # Stairway Summit Starburst when Lotus Dome strikes apex
-            if len(stair_idxs) > 0 and ex_u > 0.65:
-                burst = float(np.sin(np.pi * np.clip((ex_u - 0.65) / 0.35, 0.0, 1.0)))
+            if len(stair_idxs) > 0 and ex_u > 0.55:
+                burst = float(np.sin(np.pi * np.clip((ex_u - 0.55) / 0.45, 0.0, 1.0)))
                 su = st["stair_u"]
-                act_rgb[stair_idxs] += _C_GOLD * ((su ** 1.4) * burst * 1.05)[:, None] + _C_PEARL * ((su ** 3.0) * burst * 0.70)[:, None]
+                act_rgb[stair_idxs] += _C_GOLD * ((su ** 1.2) * burst * 0.85)[:, None] + _C_PEARL * ((su ** 2.2) * burst * 0.45)[:, None]
 
-        # Moon-pool heart beacon
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            petal = (0.5 + 0.5 * np.cos(6.0 * th - t_eff * 1.2)) ** 2.6
-            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], dome_col * (0.35 + 0.75 * petal)[:, None])
+            petal = (0.5 + 0.5 * np.cos(3.0 * th - t_eff * 0.65)) ** 2.0
+            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], dome_col * (0.34 + 0.68 * petal)[:, None])
 
-        # Indoor Evergreen Tree responds to the Lotus Dome with rising emerald/gold sap pulse
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
-            pulse_t = (0.5 + 0.5 * np.sin(ty * 6.0 - t_eff * 2.4)) ** 3.0
-            act_rgb[tree_idxs] = np.maximum(act_rgb[tree_idxs], dome_col * (0.18 + 0.68 * pulse_t)[:, None])
+            pulse_t = (0.5 + 0.5 * np.sin(ty * 4.5 - t_eff * 1.15)) ** 2.0
+            act_rgb[tree_idxs] = np.maximum(act_rgb[tree_idxs], dome_col * (0.20 + 0.65 * pulse_t)[:, None])
 
         rgb += act_rgb * w3
 
     # ── ACT V (0.8-1.0): Aetheria Finale (Iridescent 3D Opal + Phoenix Wing Arch) ────────────────
     if w4 > 0.004:
         local_u = max(0.0, min(1.0, (sym_u - 0.80) / 0.20))
-        # Smooth symphonic exhale over final 16% of Act V
-        exhale = 1.0 if local_u < 0.82 else max(0.08, float(np.cos(0.5 * np.pi * (local_u - 0.82) / 0.18)))
+        exhale = 1.0 if local_u < 0.82 else max(0.14, float(np.cos(0.5 * np.pi * (local_u - 0.82) / 0.18)))
 
-        hue_opal = (journey_u * 0.78 + y01 * 0.30 - t_eff * 0.13) % 1.0
-        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 9.0 + y01 * 4.0 - t_eff * 1.35)) ** 2.2
-        opal_rgb = _hsv_rgb(hue_opal, 0.93, (0.08 + 0.90 * wave_opal) * exhale)
-        act_rgb = opal_rgb
+        hue_opal = (journey_u * 0.72 + y01 * 0.28 - t_eff * 0.08) % 1.0
+        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 4.5 + y01 * 2.4 - t_eff * 0.68)) ** 1.7
+        act_rgb = _hsv_rgb(hue_opal, 0.92, (0.16 + 0.82 * wave_opal) * exhale)
 
-        # Twin Symmetrical Phoenix Wing Arches sweeping outward across the cathedral
+        # Single majestic symmetrical Phoenix Wing Arch sweeping outward across the cathedral
         if 0.08 <= local_u <= 0.82:
             wu = (local_u - 0.08) / 0.74
-            w_env = float(np.sin(np.pi * wu)) ** 1.15
-            span_pos = (wu * 2.0 % 1.0) * 1.60
+            w_env = float(np.sin(np.pi * wu)) ** 1.1
+            span_pos = wu * 1.55
             wax = st["wing_abs_x"]
-            y_arch = 0.14 + 0.65 * np.sin(np.pi * np.clip(wax / 1.35, 0.0, 1.0))
-            wing_band = np.exp(-(((wax - span_pos) / 0.22) ** 2))
-            arch_band = np.exp(-(((y01 - y_arch) / 0.30) ** 2))
-            ribs = 0.68 + 0.32 * np.cos(wax * 20.0 - wu * 14.0)
-            wing_glow = wing_band * (0.35 + 0.65 * arch_band) * ribs * w_env
-            act_rgb += _C_GOLD * (wing_glow[:, None] * 1.10) + _C_PEARL * ((wing_glow ** 2.0)[:, None] * 0.65)
+            y_arch = 0.14 + 0.62 * np.sin(np.pi * np.clip(wax / 1.35, 0.0, 1.0))
+            wing_band = np.exp(-(((wax - span_pos) / 0.34) ** 2))
+            arch_band = np.exp(-(((y01 - y_arch) / 0.36) ** 2))
+            ribs = 0.82 + 0.18 * np.cos(wax * 7.5 - wu * 6.0)
+            wing_glow = wing_band * (0.38 + 0.62 * arch_band) * ribs * w_env
+            act_rgb += _C_GOLD * (wing_glow[:, None] * 0.85) + _C_PEARL * ((wing_glow ** 1.8)[:, None] * 0.42)
 
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            ring_h = (th / (2.0 * np.pi) - t_eff * 0.18) % 1.0
-            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], _hsv_rgb(ring_h, 0.95, 0.95 * exhale))
+            ring_h = (th / (2.0 * np.pi) - t_eff * 0.12) % 1.0
+            act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], _hsv_rgb(ring_h, 0.94, 0.90 * exhale))
         if len(stair_idxs) > 0:
             su = st["stair_u"]
-            crest = np.clip((su - 0.68) / 0.32, 0.0, 1.0) ** 1.5
-            act_rgb[stair_idxs] += _C_GOLD * (crest * exhale * 0.65)[:, None]
+            crest = np.clip((su - 0.65) / 0.35, 0.0, 1.0) ** 1.4
+            act_rgb[stair_idxs] += _C_GOLD * (crest * exhale * 0.55)[:, None]
 
         rgb += act_rgb * w4
 
-    # ── Harmonized Willow Cascades (Bottom U-Turn Masked) & Firefly Wisps ────────────────────────
+    # ── Silky Willow Cascades (Bottom U-Turn Masked) & Firefly Wisps ─────────────────────────────
     num_drops = st["num_drops"]
     if num_drops > 0 and cascades_amt > 0.01:
         rng: np.random.Generator = st["rng"]
@@ -871,15 +869,15 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         w_vel: np.ndarray = st["w_vel"]
         w_cool: np.ndarray = st["w_cool"]
 
-        wind = 0.65 + 0.75 * (0.5 + 0.5 * np.cos(st["drop_az"] - t_eff * 0.38))
+        wind = 0.65 + 0.70 * (0.5 + 0.5 * np.cos(st["drop_az"] - t_eff * 0.28))
 
         if np.any(p_active) and dt > 0.0:
-            glide = np.clip(1.12 - 0.45 * p_pos[p_active], 0.45, 1.15)
+            glide = np.clip(1.08 - 0.42 * p_pos[p_active], 0.48, 1.12)
             p_pos[p_active] += dt * p_vel[p_active] * glide
-            p_done = p_active & (p_pos > 1.04 + p_tail)
+            p_done = p_active & (p_pos > 1.06 + p_tail)
             if np.any(p_done):
                 p_active[p_done] = False
-                mean_wait = max(0.18, (1.14 - cascades_amt) * (2.2 if w3 > 0.4 else 3.4))
+                mean_wait = max(0.22, (1.16 - cascades_amt) * (2.4 if w3 > 0.4 else 3.6))
                 p_cool[p_done] = rng.exponential(scale=mean_wait, size=int(np.sum(p_done))).astype(np.float32)
 
         p_wait = ~p_active
@@ -889,17 +887,17 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             if np.any(p_spawn):
                 n_sp = int(np.sum(p_spawn))
                 p_active[p_spawn] = True
-                p_pos[p_spawn] = -0.04
-                p_vel[p_spawn] = rng.uniform(0.26, 0.45, size=n_sp).astype(np.float32)
-                p_tail[p_spawn] = rng.uniform(0.24, 0.42, size=n_sp).astype(np.float32)
+                p_pos[p_spawn] = -0.24
+                p_vel[p_spawn] = rng.uniform(0.15, 0.27, size=n_sp).astype(np.float32)
+                p_tail[p_spawn] = rng.uniform(0.34, 0.56, size=n_sp).astype(np.float32)
                 p_hue[p_spawn] = rng.random(n_sp).astype(np.float32)
 
         if np.any(w_active) and dt > 0.0:
             w_pos[w_active] -= dt * w_vel[w_active]
-            w_done = w_active & (w_pos < -0.08)
+            w_done = w_active & (w_pos < -0.24)
             if np.any(w_done):
                 w_active[w_done] = False
-                w_cool[w_done] = rng.exponential(scale=max(1.0, 4.8 - 2.8 * cascades_amt), size=int(np.sum(w_done))).astype(np.float32)
+                w_cool[w_done] = rng.exponential(scale=max(1.2, 5.0 - 2.8 * cascades_amt), size=int(np.sum(w_done))).astype(np.float32)
 
         w_wait = ~w_active
         if np.any(w_wait):
@@ -908,8 +906,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             if np.any(w_spawn):
                 n_ws = int(np.sum(w_spawn))
                 w_active[w_spawn] = True
-                w_pos[w_spawn] = 0.90
-                w_vel[w_spawn] = rng.uniform(0.15, 0.27, size=n_ws).astype(np.float32)
+                w_pos[w_spawn] = 1.05
+                w_vel[w_spawn] = rng.uniform(0.10, 0.18, size=n_ws).astype(np.float32)
 
         v_idxs = st["valid_idxs"]
         v_drops = st["valid_drops"]
@@ -921,18 +919,17 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             d_head = p_pos[v_drops]
             d_tail = p_tail[v_drops]
             behind = d_head - v_s
-            tip = np.exp(-((behind / 0.036) ** 2))
-            in_wake = (behind >= 0.0) & (behind <= d_tail * 1.7)
-            wake_u = np.clip(behind / np.maximum(0.08, d_tail), 0.0, 2.0)
-            wake = np.where(in_wake, np.exp(-wake_u * 2.5), 0.0)
-            p_int = np.where(d_on, np.maximum(tip * 1.12, wake * 0.84) * skirt_fade, 0.0)
-            # Boost cascades dramatically during Act IV Jewel Starfall
-            p_int *= (0.35 + 0.72 * cascades_amt) * (0.68 + 0.55 * w3)
+            # ~3.5 LEDs wide Gaussian tip prevents single-pixel pop-hopping
+            tip = np.exp(-((behind / 0.085) ** 2))
+            in_wake = (behind >= 0.0) & (behind <= d_tail * 1.8)
+            wake_u = np.clip(behind / np.maximum(0.10, d_tail), 0.0, 2.0)
+            wake = np.where(in_wake, np.exp(-wake_u * 2.0), 0.0)
+            p_int = np.where(d_on, np.maximum(tip * 0.95, wake * 0.78) * skirt_fade, 0.0)
+            p_int *= (0.32 + 0.68 * cascades_amt) * (0.72 + 0.45 * w3)
 
-            # Act-harmonized pure hues (zero muddy cross-averaging)
             h_drop = p_hue[v_drops]
             if w3 >= max(w0, w1, w2, w4):
-                drop_col = _hsv_rgb(h_drop, 0.96, 1.0)
+                drop_col = _hsv_rgb(h_drop, 0.95, 1.0)
             elif w0 >= max(w1, w2, w3, w4):
                 drop_col = np.where(h_drop[:, None] < 0.65, _C_SAKURA, _C_GOLD)
             elif w1 >= max(w0, w2, w3, w4):
@@ -940,32 +937,40 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             elif w2 >= max(w0, w1, w3, w4):
                 drop_col = np.where(h_drop[:, None] < 0.5, _C_ICE_CYAN, _C_FIRE_GOLD)
             else:
-                drop_col = _hsv_rgb((h_drop + t_eff * 0.05) % 1.0, 0.94, 1.0)
+                drop_col = _hsv_rgb((h_drop + t_eff * 0.03) % 1.0, 0.93, 1.0)
 
-            drop_col = _mix(drop_col, _C_PEARL, np.clip(tip * 0.90, 0.0, 1.0))
+            drop_col = _mix(drop_col, _C_PEARL, np.clip(tip * 0.65, 0.0, 1.0))
             rgb[v_idxs] += drop_col * p_int[:, None]
 
-        # Rising warm firefly wisps (brightest in Act I & Act V)
-        firefly_gain = (0.35 + 0.65 * (w0 + w4)) * cascades_amt
+        firefly_gain = (0.32 + 0.55 * (w0 + w4)) * cascades_amt
         w_on = w_active[v_drops]
         if np.any(w_on) and firefly_gain > 0.02:
             w_dist = v_s - w_pos[v_drops]
-            w_glow = np.exp(-((w_dist / 0.050) ** 2)) * np.where(w_on, 1.0, 0.0) * skirt_fade
-            rgb[v_idxs] += _mix(_C_GOLD, _C_PEARL, np.clip(w_glow * 0.5, 0.0, 1.0)) * (w_glow[:, None] * firefly_gain)
+            w_glow = np.exp(-((w_dist / 0.10) ** 2)) * np.where(w_on, 1.0, 0.0) * skirt_fade
+            rgb[v_idxs] += _mix(_C_GOLD, _C_PEARL, np.clip(w_glow * 0.40, 0.0, 1.0)) * (w_glow[:, None] * firefly_gain)
 
-    # ── Sparse Diamond Starlight Shimmer ─────────────────────────────────────────────────────────
+    # ── Slowly Breathing Starlight Glints (No Frantic Flicker) ───────────────────────────────────
     if sparkle_amt > 0.01:
         tw1 = 0.5 + 0.5 * np.sin(t_eff * st["star_freq"] + st["star_phase"])
-        tw2 = 0.5 + 0.5 * np.cos(t_eff * (st["star_freq"] * 0.61) - st["star_phase"] * 1.5)
-        spark = (tw1 ** 16.0) * (tw2 ** 6.0) * st["star_gate"] * (0.55 + 0.95 * sparkle_amt)
+        tw2 = 0.5 + 0.5 * np.cos(t_eff * (st["star_freq"] * 0.58) - st["star_phase"] * 1.4)
+        spark = (tw1 ** 6.0) * (tw2 ** 3.0) * st["star_gate"] * (0.25 + 0.45 * sparkle_amt)
         rgb += _C_PEARL * spark[:, None]
 
-    # ── Perceptual WS2812B Chroma-Preserving Tone Map & Gamma ────────────────────────────────────
+    # ── Chroma-Preserving Tone Map, Smooth Gamma, & Anti-Dither Low-End Snap ─────────────────────
     rgb = np.maximum(rgb, 0.0) * np.float32(0.30 + 0.85 * intensity)
     peak = np.max(rgb, axis=1, keepdims=True)
     mapped_peak = peak / (1.0 + 0.24 * peak)
     scale = np.where(peak > 1e-5, mapped_peak / np.maximum(peak, 1e-5), 1.0)
     rgb = rgb * scale
 
-    rgb = np.power(np.clip(rgb, 0.0, 1.0), 1.32) * np.float32(255.0)
-    return _finalize_rgb(rgb, params)
+    rgb_255 = np.power(np.clip(rgb, 0.0, 1.0), 1.14) * np.float32(255.0)
+    # Smoothly snap sub-1.2 noise to exact 0.0 so DDP dither holds dark channels rock-solid
+    u_low = np.clip((rgb_255 - np.float32(1.2)) / np.float32(2.2), 0.0, 1.0)
+    low_gate = np.where(
+        rgb_255 < np.float32(3.4),
+        u_low * u_low * (np.float32(3.0) - np.float32(2.0) * u_low),
+        np.float32(1.0),
+    )
+    rgb_255 = rgb_255 * low_gate
+
+    return _finalize_rgb(rgb_255, params)
