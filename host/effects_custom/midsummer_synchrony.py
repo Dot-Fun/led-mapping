@@ -6,16 +6,20 @@ clock and pulls on the clocks of its 3D neighbors. Coupling rises and falls over
 ~150 s night, so the installation goes from random sparks, to flash waves that roll
 through the space, to the whole scene flashing as one, and back.
 
-- Dusk (0-25%): moonlit-water caustics drift over the canopy. Fireflies wake one by
-  one and blink with no order.
+- Dusk (0-25%): moonlit ripples spread from the Bell Tent and run down the drapes.
+  Fireflies wake one by one, fly slow loops, and blink with no order. Each flash lifts
+  in a J-stroke and leaves a short light trail.
 - Kindling (25-55%): coupling rises. Neighbors lock first, so flashes travel as waves
   through the 88 willow drapes, across the Bell Tent, and up the stairway.
-- Synchrony (55-80%): near-global lock. The swarm flashes in bursts of six with dark
-  pauses, as real Photinus carolinus do. The first flash of every burst pours light
-  down each drape, rings the Bell Tent halo, and sends a moon-shell through the scene.
+- Synchrony (55-80%): near-global lock. The swarm flashes in bursts of six with pauses,
+  as real Photinus carolinus do. Each burst rolls outward from a leader landmark (tent
+  halo, stair top, tree, Art Space, or a drape), and flashes leave warm embers that fade
+  through the pauses. The first flash of every burst pours light down each drape, flares
+  the halo, climbs the stairs, blooms the tree crown, and sends a moon-shell outward.
 - Release (80-100%): coupling drops and noise rises. The swarm scatters, and dew drops
   slide down the drapes and ripple across the ground where they land.
 
+The Art Space ribbon is too dense for 3D glow, so its fireflies glide along the strand.
 The live order parameter r (how in-sync the swarm is) warms the palette from cool
 moonlight toward gold.
 """
@@ -133,6 +137,17 @@ def _find_prominent_extrema(y: np.ndarray, min_swing: float) -> list[tuple[int, 
     return extrema
 
 
+def _norm_01(vals: np.ndarray, lo_pct: float = 2.0, hi_pct: float = 98.0) -> np.ndarray:
+    """Percentile-safe normalization into [0, 1]."""
+    if len(vals) == 0:
+        return np.zeros(0, dtype=np.float32)
+    lo = float(np.percentile(vals, lo_pct))
+    hi = float(np.percentile(vals, hi_pct))
+    if hi - lo < 1e-5:
+        return np.full(len(vals), 0.5, dtype=np.float32)
+    return np.clip((vals - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+
+
 def _smoothstep(e0: float, e1: float, x: Any) -> Any:
     v = np.clip((np.asarray(x, dtype=np.float32) - e0) / (e1 - e0), 0.0, 1.0)
     return v * v * (3.0 - 2.0 * v)
@@ -169,6 +184,9 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     drop_s = np.zeros(n, dtype=np.float32)
     drop_xz: list[tuple[float, float]] = []
     ring_mask = np.zeros(n, dtype=bool)
+    art_mask = np.zeros(n, dtype=bool)
+    tree_mask = np.zeros(n, dtype=bool)
+    stair_mask = np.zeros(n, dtype=bool)
 
     for cid, c_mask in masks_by_id.items():
         idxs = np.flatnonzero(c_mask)
@@ -208,6 +226,15 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
             b0, b1 = int(buses[0]), int(buses[1])
             ring_start = 635 if b1 >= 600 else max(20, b1 - max(40, int(round(b1 * 0.153))))
             ring_mask[idxs[(c_lidx - b0) >= ring_start]] = True
+        elif ("art space" in cname or "tuirya" in cname) and len(idxs) >= 20:
+            art_mask[idxs] = True
+        elif "stair" in cname:
+            # Bus 0 is the indoor evergreen tree, bus 1 the stairway (same split as Seraphim Cathedral).
+            if len(buses) >= 2:
+                tree_mask[idxs[c_lidx < int(buses[0])]] = True
+                stair_mask[idxs[c_lidx >= int(buses[0])]] = True
+            else:
+                stair_mask[idxs] = True
 
     pts = xyz.astype(np.float32)
     if ring_mask.any():
@@ -220,6 +247,26 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     y_lo, y_hi = float(np.percentile(pts[:, 1], 2)), float(np.percentile(pts[:, 1], 98))
     y01 = np.clip((pts[:, 1] - y_lo) / max(0.25, y_hi - y_lo), 0.0, 1.0).astype(np.float32)
     scene_span = max(0.5, float(np.linalg.norm(np.ptp(pts, axis=0))))
+
+    # Art Space is a dense ribbon: 3D glow would light it as one blob, so it gets its own 1D strand pass.
+    art_idxs = np.flatnonzero(art_mask)
+    art_idxs = art_idxs[np.argsort(led_indices[art_idxs])]
+    stair_idxs = np.flatnonzero(stair_mask)
+    stair_u = _norm_01(pts[stair_idxs, 1]) if len(stair_idxs) else np.zeros(0, dtype=np.float32)
+    tree_idxs = np.flatnonzero(tree_mask)
+    tree_y01 = _norm_01(pts[tree_idxs, 1]) if len(tree_idxs) else np.zeros(0, dtype=np.float32)
+
+    # Flash-sweep leaders: the synchronized flash starts from one landmark per burst and rolls outward.
+    leaders = [halo_center]
+    if len(stair_idxs):
+        leaders.append(pts[stair_idxs[np.argmax(pts[stair_idxs, 1])]])
+    if len(tree_idxs):
+        leaders.append(pts[tree_idxs].mean(axis=0))
+    if len(art_idxs):
+        leaders.append(pts[art_idxs].mean(axis=0))
+    for k in range(min(3, len(drop_xz))):
+        dx, dz = drop_xz[(k * 37) % len(drop_xz)]
+        leaders.append(np.array([dx, y_lo, dz], dtype=np.float32))
 
     # Firefly homes: sample 10 cm voxels, not LEDs, so dense clusters (Art Space) don't hog the swarm.
     rng = np.random.default_rng(20260621)
@@ -236,10 +283,25 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     np.fill_diagonal(w, 0.0)
 
     drop_xz_arr = np.array(drop_xz, dtype=np.float32).reshape(-1, 2)
+    art_flies = (
+        np.argsort(((homes - pts[art_idxs].mean(axis=0)) ** 2).sum(axis=1))[:5]
+        if len(art_idxs)
+        else np.zeros(0, dtype=np.int64)
+    )
+    hx = pts[:, [0, 2]] - halo_center[[0, 2]][None, :]
+
+    # Shrink firefly glow where LEDs are packed tight (hedgerow) so one firefly reads as a point, not a patch.
+    pts_sq = (pts**2).sum(axis=1)
+    count = np.zeros(n, dtype=np.float32)
+    for c0 in range(0, n, 512):
+        blk = pts_sq[c0 : c0 + 512, None] + pts_sq[None, :] - 2.0 * (pts[c0 : c0 + 512] @ pts.T)
+        count[c0 : c0 + 512] = (blk < 0.06**2).sum(axis=1)
+    sigma = 0.06 * np.clip(np.sqrt(np.median(count) / np.maximum(count, 1.0)), 0.35, 1.0)
     return {
         "n": n,
         "pts": pts,
-        "pts_sq": (pts**2).sum(axis=1),
+        "pts_sq": pts_sq,
+        "inv_2s2": (1.0 / (2.0 * sigma**2)).astype(np.float32),
         "y01": y01,
         "drop_id": drop_id,
         "drop_s": drop_s,
@@ -247,14 +309,26 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
         "num_drops": len(drop_xz),
         "canopy": drop_id >= 0,
         "ring": ring_mask,
-        "halo_dist": np.linalg.norm(pts - halo_center[None, :], axis=1).astype(np.float32),
+        "halo_xz": np.sqrt((hx**2).sum(axis=1)).astype(np.float32),
+        "leaders": np.array(leaders, dtype=np.float32),
+        "leader": 0,
+        "fly_rows": ~art_mask,
+        "art_idxs": art_idxs,
+        "art_u": np.linspace(0.0, 1.0, len(art_idxs), dtype=np.float32),
+        "art_flies": art_flies,
+        "stair_idxs": stair_idxs,
+        "stair_u": stair_u,
+        "tree_idxs": tree_idxs,
+        "tree_y01": tree_y01,
+        "trail": np.zeros((n, 3), dtype=np.float32),
+        "ember": np.zeros((n, 3), dtype=np.float32),
         "scene_span": scene_span,
         "homes": homes.astype(np.float32),
         "w": w,
         "w_row": w.sum(axis=1),
         "omega": (2.0 * np.pi / FLASH_PERIOD_S * rng.uniform(0.85, 1.15, MAX_FLIES)).astype(np.float32),
         "theta": rng.uniform(0.0, 2.0 * np.pi, MAX_FLIES).astype(np.float32),
-        "drift_f": rng.uniform(0.05, 0.16, (MAX_FLIES, 3)).astype(np.float32),
+        "drift_f": rng.uniform(0.10, 0.28, (MAX_FLIES, 3)).astype(np.float32),
         "drift_p": rng.uniform(0.0, 2.0 * np.pi, (MAX_FLIES, 3)).astype(np.float32),
         "tint": rng.uniform(0.0, 1.0, MAX_FLIES).astype(np.float32),
         "wake_u": rng.uniform(0.01, 0.20, MAX_FLIES).astype(np.float32),
@@ -323,45 +397,77 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     psi = st["psi"]
     if st["psi_prev"] < 0.0 <= psi and psi - st["psi_prev"] < np.pi:
         st["flash_count"] += 1
-        if lock > 0.5 and st["flash_count"] % BURST_LEN == 0:
+        phase_in_burst = st["flash_count"] % BURST_LEN
+        if lock > 0.5 and phase_in_burst == 0:
             st["events"] = (st["events"] + [t])[-MAX_EVENTS:]
+        if phase_in_burst == BURST_ON + 1:
+            # Pick the next burst's leader during the dark pause so no flash jumps mid-sweep.
+            st["leader"] = int(st["rng"].integers(len(st["leaders"])))
     st["psi_prev"] = psi
     burst_on = 1.0 if (st["flash_count"] % BURST_LEN) < BURST_ON else 0.0
     gate = 1.0 - lock * (1.0 - burst_on)
 
     pts, y01 = st["pts"], st["y01"]
+    leader = st["leaders"][st["leader"]]
+    span = st["scene_span"]
     rgb = np.zeros((n, 3), dtype=np.float32)
 
-    # ── Moonlit water caustics: three drifting wave trains; bright filaments where they cancel ──
+    # ── Moonlit pool: rings spread from the Bell Tent and cross a drifting swell; filaments where they cancel ──
     x, z = pts[:, 0] + 0.35 * pts[:, 1], pts[:, 2] - 0.25 * pts[:, 1]
     wave = (
-        np.sin(3.1 * x + 1.7 * z - 0.55 * t)
+        np.sin(7.5 * st["halo_xz"] - 0.9 * t)
+        + np.sin(3.1 * x + 1.7 * z - 0.55 * t)
         + np.sin(-2.4 * x + 2.9 * z + 0.47 * t + 1.3)
-        + np.sin(0.8 * x - 3.4 * z + 0.38 * t + 2.1)
     )
     filament = 1.0 / (1.0 + 9.0 * wave * wave)
-    moon_level = moonlight * (1.0 - 0.55 * lock) * (0.55 + 0.45 * y01)
+    # Moonlight runs slowly down each drape like water on silk.
+    silk = np.where(st["canopy"], 0.5 + 0.5 * np.sin(9.0 * st["drop_s"] - 1.3 * t + st["drop_id"] * 1.7), 0.5)
+    moon_level = moonlight * (1.0 - 0.35 * lock) * (0.55 + 0.45 * y01) * (0.75 + 0.5 * silk)
     moon_tint = _C_DEEP_WATER + (_C_EMBER_GOLD * 0.05 - _C_DEEP_WATER * 0.2) * lock
     rgb += moon_level[:, None] * (moon_tint[None, :] + _C_CAUSTIC[None, :] * (0.32 * filament)[:, None])
 
-    # ── Fireflies: gaussian glow around each drifting firefly, scaled by its flash pulse ──
+    # ── Fireflies: each flies a slow loop and lifts in a J-stroke while lit; trails persist in a decay buffer ──
+    # Synchronized flashes are delayed by distance from this burst's leader, so unison rolls through the space.
+    sweep = lock * 2.0 * np.pi * 0.45 * np.linalg.norm(st["homes"] - leader[None, :], axis=1) / span
+    theta_r = st["theta"] - sweep.astype(np.float32)
     alive = _smoothstep(0.0, 0.02, u - st["wake_u"]) * (1.0 - _smoothstep(0.0, 0.02, u - st["sleep_u"]))
-    pulse = _flash_pulse(st["theta"]) * alive * gate
+    pulse = _flash_pulse(theta_r) * alive * gate
     pulse[active:] = 0.0
+    fly_light = np.zeros((n, 3), dtype=np.float32)
     lit = np.flatnonzero(pulse > 0.01)
     if len(lit):
-        drift = 0.07 * np.sin(st["drift_f"][lit] * t * 2.0 * np.pi + st["drift_p"][lit])
+        p_frac = np.mod(theta_r[lit], 2.0 * np.pi) / (2.0 * np.pi)
+        drift = 0.16 * np.sin(st["drift_f"][lit] * t * 2.0 * np.pi + st["drift_p"][lit])
+        drift[:, 1] += 0.5 * np.minimum(p_frac, 0.25)  # J-stroke: rise while glowing
         flies = st["homes"][lit] + drift
-        d2 = st["pts_sq"][:, None] + (flies**2).sum(axis=1)[None, :] - 2.0 * (pts @ flies.T)
-        glow = np.exp(-np.maximum(d2, 0.0) / (2.0 * 0.065**2)).astype(np.float32)
+        rows = st["fly_rows"]
+        fp = pts[rows]
+        d2 = st["pts_sq"][rows][:, None] + (flies**2).sum(axis=1)[None, :] - 2.0 * (fp @ flies.T)
+        glow = np.exp(-np.maximum(d2, 0.0) * st["inv_2s2"][rows][:, None]).astype(np.float32)
         warm = np.clip(0.15 + 0.6 * r * r + 0.25 * st["tint"][lit], 0.0, 1.0)
         fly_col = _C_FIREFLY[None, :] * (1.0 - warm[:, None]) + _C_EMBER_GOLD[None, :] * warm[:, None]
-        light = glow @ (fly_col * pulse[lit][:, None] * (0.7 + 0.5 * swarm))
-        heat = np.clip(light.max(axis=1) - 0.75, 0.0, 1.0)
-        rgb += light + _C_CORE[None, :] * (heat * 0.6)[:, None]
+        fly_light[rows] = glow @ (fly_col * pulse[lit][:, None] * (0.7 + 0.5 * swarm))
 
-    # ── Burst-opening events: canopy cascade, halo ring, and moon-shell through the scene ──
-    st["events"] = [e for e in st["events"] if t - e < 3.5]
+    # Art Space ribbon: its nearest fireflies glide along the strand itself instead of lighting it as a blob.
+    art = st["art_idxs"]
+    if len(art):
+        af = st["art_flies"]
+        pos = 0.5 + 0.48 * np.sin(t * (0.21 + 0.05 * np.arange(len(af))) + 1.9 * np.arange(len(af)))
+        beads = np.exp(-(((st["art_u"][:, None] - pos[None, :]) / 0.035) ** 2))
+        fly_light[art] = (beads @ pulse[af])[:, None] * (_C_FIREFLY * (1.0 - r) + _C_EMBER_GOLD * r)[None, :]
+
+    decay = np.float32(np.exp(-dt / (0.22 + 0.5 * lock)))
+    trail = np.maximum(st["trail"] * decay, fly_light)
+    st["trail"] = trail
+    # Synchronized flashes leave warm embers that fade over seconds, so the pauses glow instead of going black.
+    ember = np.maximum(st["ember"] * np.float32(np.exp(-dt / 2.2)), fly_light * (0.22 * lock))
+    st["ember"] = ember
+    heat = np.clip(trail.max(axis=1) - 0.75, 0.0, 1.0)
+    rgb += trail + ember + _C_CORE[None, :] * (heat * 0.6)[:, None]
+
+    # ── Burst-opening events: canopy cascade, halo flare, stair climb, tree crown, and a moon-shell from the leader ──
+    st["events"] = [e for e in st["events"] if t - e < 4.0]
+    leader_dist = np.linalg.norm(pts - leader[None, :], axis=1)
     for e in st["events"]:
         age = t - e
         canopy = st["canopy"]
@@ -369,15 +475,24 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         s = st["drop_s"][canopy]
         head = np.exp(-(((s - front) / 0.07) ** 2))
         tail = np.where(s < front, np.exp(-(front - s) / 0.25), 0.0) * 0.45
-        fade = np.exp(-age / 1.4)
         col = _C_EMBER_GOLD * 0.6 + _C_CORE * 0.4
-        rgb[canopy] += col[None, :] * ((head + tail) * fade)[:, None]
+        rgb[canopy] += col[None, :] * ((head + tail) * np.exp(-age / 1.4))[:, None]
 
-        ring = st["ring"]
-        rgb[ring] += _C_CORE[None, :] * (1.1 * np.exp(-age / 0.5))
+        rgb[st["ring"]] += _C_CORE[None, :] * (1.1 * np.exp(-age / 0.5))
 
-        radius = age * 0.55 * st["scene_span"]
-        shell = np.exp(-(((st["halo_dist"] - radius) / (0.04 * st["scene_span"])) ** 2))
+        if len(st["stair_idxs"]):
+            climb = age * 0.8
+            step = np.exp(-(((st["stair_u"] - climb) / 0.06) ** 2)) + np.where(
+                st["stair_u"] < climb, 0.3 * np.exp(-(climb - st["stair_u"]) / 0.3), 0.0
+            )
+            rgb[st["stair_idxs"]] += _C_CORE[None, :] * (0.9 * step * np.exp(-age / 2.0))[:, None]
+        if len(st["tree_idxs"]):
+            crown = np.exp(-(((1.0 - st["tree_y01"]) / 0.18) ** 2))
+            bloom = float(_smoothstep(0.9, 1.4, age)) * np.exp(-max(0.0, age - 1.4) / 1.0)
+            rgb[st["tree_idxs"]] += _C_CORE[None, :] * (1.2 * crown * bloom)[:, None]
+
+        radius = age * 0.55 * span
+        shell = np.exp(-(((leader_dist - radius) / (0.04 * span)) ** 2))
         rgb += _C_MOON[None, :] * (0.55 * shell * np.exp(-age / 2.2))[:, None]
 
     # Halo ring answers every synchronized flash softly.
