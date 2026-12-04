@@ -8,9 +8,11 @@ exact EffectContext contract from ledmap.engine.runner.
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import inspect
 import json
+import math
 import subprocess
 import sys
 import time
@@ -89,30 +91,253 @@ CAMERAS: dict[str, dict[str, Any]] = {
     },
 }
 
+KPI_GATES = {
+    "render_ms_median_lt": 4.5,
+    "render_ms_p99_lt": 8.0,
+    "dark_void_pct_range": (25.0, 42.0),
+    "mid_nebula_pct_range": (40.0, 60.0),
+    "radiant_rim_pct_range": (10.0, 24.0),
+    "mean_chroma_ge": 0.55,
+    "mud_pct_lt": 2.0,
+    "low_dither_pct_lt": 25.0,
+    "seam_ratio_le": 1.35,
+    "temporal_p99_255_le": 14.0,
+    "art_space_mean_luma_le": 0.65,
+    "art_space_clip_pct_lt": 5.0,
+    "cross_epoch_cosine_sim_lt": 0.82,
+}
+
+AESTHETIC_EXEMPTABLE_GATES: frozenset[str] = frozenset({"chiaroscuro", "chroma_and_mud"})
+
+
+def build_auto_cameras(
+    xyz: np.ndarray,
+    street_dir: np.ndarray | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Construct a 5-camera nighttime optical inspection rig framed to any 3D LED point cloud.
+
+    ``street_dir`` points from scene center toward the primary viewer/street vantage in XZ
+    (defaults to ``[0, 0, -1]`` when omitted).
+    """
+    pts = np.asarray(xyz, dtype=np.float32)
+    if len(pts) == 0:
+        return dict(CAMERAS)
+
+    lo = np.percentile(pts, 2.0, axis=0)
+    hi = np.percentile(pts, 98.0, axis=0)
+    center = (0.5 * (lo + hi)).astype(np.float32)
+    span = np.maximum(hi - lo, np.float32(0.5))
+    radius = max(0.8, 0.5 * float(np.linalg.norm(span)))
+
+    if street_dir is None:
+        v_street = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+    else:
+        v_street = np.asarray(street_dir, dtype=np.float32).reshape(3)
+        nrm = float(np.linalg.norm(v_street))
+        v_street = (v_street / nrm) if nrm > 1e-5 else np.array([0.0, 0.0, -1.0], dtype=np.float32)
+
+    up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    fwd_hero = -v_street
+    right = np.cross(fwd_hero, up)
+    r_nrm = float(np.linalg.norm(right))
+    right = (right / r_nrm) if r_nrm > 1e-5 else np.array([-1.0, 0.0, 0.0], dtype=np.float32)
+
+    dist_hero = max(1.8, radius * 1.75)
+    dist_obl = max(2.2, radius * 2.05)
+    ang = math.radians(38.0)
+    dir_obl_l = v_street * math.cos(ang) + right * math.sin(ang)
+    dir_obl_r = v_street * math.cos(ang) - right * math.sin(ang)
+
+    return {
+        "street_hero": {
+            "label": "Street Hero (Primary Vantage)",
+            "pos": (center + v_street * dist_hero).astype(np.float32),
+            "target": center.copy(),
+            "up": up,
+            "fov_deg": 34.0,
+        },
+        "oblique_left": {
+            "label": "Oblique Left (-38 deg)",
+            "pos": (center + dir_obl_l * dist_obl).astype(np.float32),
+            "target": center.copy(),
+            "up": up,
+            "fov_deg": 38.0,
+        },
+        "oblique_right": {
+            "label": "Oblique Right (+38 deg)",
+            "pos": (center + dir_obl_r * dist_obl).astype(np.float32),
+            "target": center.copy(),
+            "up": up,
+            "fov_deg": 38.0,
+        },
+        "courtyard": {
+            "label": "Interior Looking Toward Street",
+            "pos": (center - v_street * (radius * 0.55) - up * (0.15 * float(span[1]))).astype(np.float32),
+            "target": (center + v_street * (radius * 0.35)).astype(np.float32),
+            "up": up,
+            "fov_deg": 54.0,
+        },
+        "top_down": {
+            "label": "Top-Down Plan (+Y, Primary Bottom)",
+            "pos": (center + up * (radius * 2.55)).astype(np.float32),
+            "target": center.copy(),
+            "up": fwd_hero.astype(np.float32),
+            "fov_deg": 56.0,
+        },
+    }
+
+
+def evaluate_gates(
+    kpis: dict[str, Any],
+    *,
+    exempt_gates: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the 7 quantitative beauty & engineering gates against computed KPI metrics."""
+    exempt = {str(g) for g in (exempt_gates or ())}
+    invalid = exempt - AESTHETIC_EXEMPTABLE_GATES
+    if invalid:
+        raise ValueError(
+            f"Only aesthetic gates {sorted(AESTHETIC_EXEMPTABLE_GATES)} may be exempted, got {sorted(invalid)}"
+        )
+
+    seam_app = bool(kpis.get("seam_applicable", True))
+    dense_app = bool(kpis.get("dense_applicable", True))
+    temp_ceil = float(kpis.get("temporal_gate_255", KPI_GATES["temporal_p99_255_le"]))
+
+    checks = {
+        "render_ms": {
+            "applicable": True,
+            "passed": (
+                float(kpis["render_ms_median"]) < KPI_GATES["render_ms_median_lt"]
+                and float(kpis["render_ms_p99"]) < KPI_GATES["render_ms_p99_lt"]
+            ),
+            "detail": f"median={kpis['render_ms_median']}ms (<4.5), p99={kpis['render_ms_p99']}ms (<8.0)",
+        },
+        "chiaroscuro": {
+            "applicable": True,
+            "passed": (
+                KPI_GATES["dark_void_pct_range"][0] <= float(kpis["dark_void_pct"]) <= KPI_GATES["dark_void_pct_range"][1]
+                and KPI_GATES["mid_nebula_pct_range"][0] <= float(kpis["mid_nebula_pct"]) <= KPI_GATES["mid_nebula_pct_range"][1]
+                and KPI_GATES["radiant_rim_pct_range"][0] <= float(kpis["radiant_rim_pct"]) <= KPI_GATES["radiant_rim_pct_range"][1]
+            ),
+            "detail": (
+                f"void={kpis['dark_void_pct']}% [25-42], "
+                f"mid={kpis['mid_nebula_pct']}% [40-60], "
+                f"rim={kpis['radiant_rim_pct']}% [10-24]"
+            ),
+        },
+        "chroma_and_mud": {
+            "applicable": True,
+            "passed": (
+                float(kpis["mean_chroma"]) >= KPI_GATES["mean_chroma_ge"]
+                and float(kpis["mud_pct"]) < KPI_GATES["mud_pct_lt"]
+            ),
+            "detail": f"chroma={kpis['mean_chroma']} (>=0.55), mud={kpis['mud_pct']}% (<2.0)",
+        },
+        "seam_ratio": {
+            "applicable": seam_app,
+            "passed": (not seam_app) or float(kpis["seam_ratio"]) <= KPI_GATES["seam_ratio_le"],
+            "detail": (
+                f"seam_ratio={kpis['seam_ratio']} (<=1.35)"
+                if seam_app
+                else "n/a (single controller or zero close inter-controller pairs)"
+            ),
+        },
+        "temporal_fluidity": {
+            "applicable": True,
+            "passed": float(kpis["temporal_p99_255"]) <= temp_ceil,
+            "detail": f"temporal_p99={kpis['temporal_p99_255']} (<={temp_ceil:.1f}/255 @{kpis.get('target_fps', 38.0)}fps)",
+        },
+        "art_space_density": {
+            "applicable": dense_app,
+            "passed": (not dense_app) or (
+                float(kpis["art_space_mean_luma"]) <= KPI_GATES["art_space_mean_luma_le"]
+                and float(kpis["art_space_clip_pct"]) < KPI_GATES["art_space_clip_pct_lt"]
+            ),
+            "detail": (
+                f"luma={kpis['art_space_mean_luma']} (<=0.65), clip={kpis['art_space_clip_pct']}% (<5.0)"
+                if dense_app
+                else "n/a (no high-density cluster detected)"
+            ),
+        },
+        "timelessness": {
+            "applicable": True,
+            "passed": (
+                bool(kpis["timeless_ok"])
+                and float(kpis["cross_epoch_cosine_sim"]) < KPI_GATES["cross_epoch_cosine_sim_lt"]
+            ),
+            "detail": f"timeless_ok={kpis['timeless_ok']}, cross_epoch_cos={kpis['cross_epoch_cosine_sim']} (<0.82)",
+        },
+    }
+    for name, c in checks.items():
+        is_exempt = name in exempt
+        c["exempt"] = is_exempt
+        if is_exempt:
+            c["passed"] = True
+            c["detail"] = f"exempted by artistic preset ({c['detail']})"
+    passed_count = sum(1 for c in checks.values() if c["passed"])
+    return {
+        "all_passed": passed_count == len(checks),
+        "passed_count": passed_count,
+        "total": len(checks),
+        "exempt_gates": sorted(exempt),
+        "checks": checks,
+    }
+
 
 def load_scene(project_path: Path) -> dict[str, Any]:
-    """Load mapped 3D LEDs and build EffectContext fields matching EffectEngine.set_scene()."""
+    """Load mapped 3D LEDs and build EffectContext fields matching EffectEngine.set_scene().
+
+    Supports raw ``project.json`` files and unwrapped or wrapped ``GET /api/project?full=true``
+    API snapshots (``{"project": ...}``). Raises ``ValueError`` if zero mapped LEDs exist.
+    """
     with project_path.open("r", encoding="utf-8") as f:
-        proj = json.load(f)
+        raw = json.load(f)
+    proj = raw["project"] if ("controllers" not in raw and isinstance(raw.get("project"), dict)) else raw
 
     ctrls = proj.get("controllers", [])
     ctrl_by_id = {c["id"]: c for c in ctrls}
     active_ids = {c["id"] for c in ctrls if not c.get("bridge_only", False)}
+    desc_by_gid = {
+        int(d["global_id"]): d
+        for d in proj.get("led_table", [])
+        if int(d.get("global_id", -1)) >= 0
+    }
     m3d = proj.get("map_3d") or {}
 
-    leds = [
-        l
-        for l in m3d.get("leds", [])
-        if l.get("source") in ("measured", "interpolated")
-        and (not active_ids or l.get("controller_id") in active_ids)
-    ]
-    leds.sort(key=lambda l: int(l.get("global_id", 0)))
+    resolved_leds = []
+    for l in m3d.get("leds", []):
+        if l.get("source") not in ("measured", "interpolated"):
+            continue
+        gid = int(l.get("global_id", 0))
+        desc = desc_by_gid.get(gid, {})
+        cid = str(l.get("controller_id") or desc.get("controller_id") or "")
+        if active_ids and cid not in active_ids:
+            continue
+        cname = str(
+            ctrl_by_id.get(cid, {}).get("name")
+            or l.get("controller_name")
+            or desc.get("controller_name")
+            or cid
+        )
+        lidx_val = int(l.get("led_index") if l.get("led_index") is not None else desc.get("led_index", 0))
+        resolved_leds.append((gid, cid, cname, lidx_val, [l["x"], l["y"], l["z"]]))
 
-    xyz = np.array([[l["x"], l["y"], l["z"]] for l in leds], dtype=np.float32)
-    cids = [str(l["controller_id"]) for l in leds]
-    cnames = [str(ctrl_by_id.get(cid, {}).get("name", l.get("controller_name", cid))) for cid, l in zip(cids, leds)]
-    lidx = np.array([int(l["led_index"]) for l in leds], dtype=np.int32)
-    gids = np.array([int(l["global_id"]) for l in leds], dtype=np.int32)
+    if not resolved_leds:
+        scene_lbl = proj.get("name", project_path.parent.name)
+        raise ValueError(f"Scene {scene_lbl!r} has 0 mapped measured/interpolated LEDs in map_3d.")
+
+    resolved_leds.sort(key=lambda item: item[0])
+
+    xyz = (
+        np.array([item[4] for item in resolved_leds], dtype=np.float32)
+        if resolved_leds
+        else np.zeros((0, 3), dtype=np.float32)
+    )
+    cids = [item[1] for item in resolved_leds]
+    cnames = [item[2] for item in resolved_leds]
+    lidx = np.array([item[3] for item in resolved_leds], dtype=np.int32)
+    gids = np.array([item[0] for item in resolved_leds], dtype=np.int32)
 
     masks_by_name: dict[str, np.ndarray] = {}
     masks_by_id: dict[str, np.ndarray] = {}
@@ -154,7 +379,12 @@ def _accepts_ctx(fn: Any) -> bool:
     return pos >= 4
 
 
-def load_effect(spec_str: str) -> dict[str, Any]:
+def load_effect(
+    spec_str: str,
+    *,
+    project_path: Path | None = None,
+    scene_name: str | None = None,
+) -> dict[str, Any]:
     """Load an effect from file path, 'custom:<stem>', 'scene:<stem>', or 'builtin:<id>'."""
     p = Path(spec_str)
     if p.suffix == ".py" and p.exists():
@@ -165,6 +395,16 @@ def load_effect(spec_str: str) -> dict[str, Any]:
         mod_path = REPO_WORKTREE / "host" / "effects_custom" / f"{stem}.py"
         if not mod_path.exists():
             mod_path = MAIN_CHECKOUT / "host" / "effects_custom" / f"{stem}.py"
+        eid = spec_str
+    elif spec_str.startswith("scene:"):
+        stem = spec_str.split(":", 1)[1]
+        sname = scene_name or (project_path.parent.name if project_path is not None else DEFAULT_PROJECT.parent.name)
+        candidates: list[Path] = []
+        if project_path is not None:
+            candidates.append(project_path.parent / "effects" / f"{stem}.py")
+        candidates.append(REPO_WORKTREE / "projects" / sname / "effects" / f"{stem}.py")
+        candidates.append(MAIN_CHECKOUT / "projects" / sname / "effects" / f"{stem}.py")
+        mod_path = next((cand for cand in candidates if cand.exists()), candidates[0])
         eid = spec_str
     elif spec_str.startswith("builtin:"):
         bid = spec_str.split(":", 1)[1]
@@ -323,11 +563,13 @@ def _rgb_to_hsv_metrics(rgb_01: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
     return mx, sat, luma
 
 
-def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
-    """Compute all 7 beauty & engineering KPIs against tree-evening."""
+def compute_kpis(eff: dict[str, Any], scene: dict[str, Any], *, target_fps: float = 38.0) -> dict[str, Any]:
+    """Compute all 7 beauty & engineering KPIs cleanly for any mapped 3D venue."""
     xyz = scene["xyz"]
     n = len(xyz)
-    dt = 1.0 / 38.0
+    fps_safe = max(10.0, float(target_fps))
+    dt = 1.0 / fps_safe
+    temporal_gate = round(14.0 * (38.0 / fps_safe), 2)
 
     # 1. Warm render latency (200 frames via direct shader invocation matching EffectEngine hot loop)
     st_perf: dict[str, Any] = {}
@@ -350,24 +592,31 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     )
     fn = eff["fn"]
     wants_ctx = eff["wants_ctx"]
-    if wants_ctx:
-        fn(xyz, 5.0, perf_params, perf_ctx)  # warmup
-    else:
-        fn(xyz, 5.0, perf_params)
+    for tw in range(10):
+        if wants_ctx:
+            fn(xyz, 5.0 + tw * dt, perf_params, perf_ctx)  # warmup
+        else:
+            fn(xyz, 5.0 + tw * dt, perf_params)
     times_ms = []
     t_cur = 10.0
-    for _ in range(200):
-        t0 = time.perf_counter()
-        if wants_ctx:
-            fn(xyz, t_cur, perf_params, perf_ctx)
-        else:
-            fn(xyz, t_cur, perf_params)
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-        t_cur += dt
+    gc_was = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(200):
+            t0 = time.perf_counter()
+            if wants_ctx:
+                fn(xyz, t_cur, perf_params, perf_ctx)
+            else:
+                fn(xyz, t_cur, perf_params)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            t_cur += dt
+    finally:
+        if gc_was:
+            gc.enable()
     render_ms_med = float(np.median(times_ms))
     render_ms_p99 = float(np.percentile(times_ms, 99))
 
-    # 2 & 3 & 6. Street Chiaroscuro, Chroma Purity, Art Space Density over 40 epochs (0..900 s)
+    # 2 & 3 & 6. Chiaroscuro, Chroma Purity, Low-Dither Chatter & Dense-Cluster Safety over 40 samples
     canopy_mask = np.zeros(n, dtype=bool)
     art_mask = np.zeros(n, dtype=bool)
     for cname, m in scene["masks_by_name"].items():
@@ -377,16 +626,31 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
         if "art space" in cl or "tuirya" in cl:
             art_mask |= m
 
+    # Venue-agnostic geometric fallback if no explicit high-density ribbon controller name exists
+    if not np.any(art_mask) and n > 30:
+        span_xyz = max(0.35, 0.5 * float(np.max(np.ptp(xyz, axis=0))))
+        tree_d = cKDTree(xyz)
+        counts_d = np.array([len(nb) for nb in tree_d.query_ball_point(xyz, r=0.045 * span_xyz)], dtype=np.float32)
+        med_d = max(1.0, float(np.median(counts_d)))
+        dense_pts = counts_d > (2.5 * med_d)
+        if int(np.sum(dense_pts)) >= 12:
+            art_mask = dense_pts
+
+    dense_applicable = bool(np.any(art_mask))
+    seam_mask = canopy_mask if np.any(canopy_mask) else np.ones(n, dtype=bool)
+
     st_scan: dict[str, Any] = {}
     eval_effect(eff, scene, 0.0, dt, st_scan)
     sample_times = np.linspace(12.0, 888.0, 40)
     void_fracs, mid_fracs, rim_fracs = [], [], []
-    chromas, mud_fracs = [], []
+    chromas, mud_fracs, dither_fracs = [], [], []
     art_lumas, art_clips = [], []
     epoch_vecs = []
 
     for ts in sample_times:
-        rgb = eval_effect(eff, scene, float(ts), 0.5, st_scan) / 255.0
+        rgb_255 = eval_effect(eff, scene, float(ts), 0.5, st_scan)
+        dither_fracs.append(float(((rgb_255 > 0.01) & (rgb_255 < 6.0)).any(axis=1).mean()))
+        rgb = rgb_255 / 255.0
         mx, sat, luma = _rgb_to_hsv_metrics(rgb)
         void_fracs.append(float(np.mean(luma < 0.12)))
         mid_fracs.append(float(np.mean((luma >= 0.12) & (luma <= 0.65))))
@@ -395,34 +659,39 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
         if np.any(lit):
             chromas.append(float(np.mean(sat[lit])))
         mud_fracs.append(float(np.mean((luma > 0.15) & (luma < 0.65) & (sat < 0.25))))
-        if np.any(art_mask):
+        if dense_applicable:
             al = luma[art_mask]
             art_lumas.append(float(np.mean(al)))
             art_clips.append(float(np.mean(al > 0.95)))
         epoch_vecs.append(rgb.reshape(-1))
 
-    # 4. 3D Canopy Seam Ratio (inter-controller vs intra-controller nearest neighbors within 0.12 m)
+    # 4. 3D Seam Ratio across adjacent controllers
     seam_ratio = 1.0
-    if np.any(canopy_mask):
-        c_idx = np.flatnonzero(canopy_mask)
+    seam_applicable = False
+    if np.any(seam_mask):
+        c_idx = np.flatnonzero(seam_mask)
         c_pts = xyz[c_idx]
         c_cids = [scene["controller_ids"][i] for i in c_idx]
-        tree = cKDTree(c_pts)
-        pairs = tree.query_pairs(0.12)
-        intra_pairs = [(i, j) for i, j in pairs if c_cids[i] == c_cids[j]]
-        inter_pairs = [(i, j) for i, j in pairs if c_cids[i] != c_cids[j]]
-        if intra_pairs and inter_pairs:
-            ia = np.array(intra_pairs)
-            ea = np.array(inter_pairs)
-            intra_diffs, inter_diffs = [], []
-            for ts in (45.0, 250.0, 520.0, 760.0):
-                rgb = eval_effect(eff, scene, ts, dt, st_scan) / 255.0
-                crgb = rgb[c_idx]
-                intra_diffs.append(float(np.mean(np.linalg.norm(crgb[ia[:, 0]] - crgb[ia[:, 1]], axis=1))))
-                inter_diffs.append(float(np.mean(np.linalg.norm(crgb[ea[:, 0]] - crgb[ea[:, 1]], axis=1))))
-            seam_ratio = float(np.mean(inter_diffs) / max(1e-5, np.mean(intra_diffs)))
+        if len(set(c_cids)) >= 2:
+            span_s = max(0.35, float(np.max(np.ptp(c_pts, axis=0))))
+            rad_s = 0.12 if np.any(canopy_mask) else max(0.06, 0.045 * span_s)
+            tree = cKDTree(c_pts)
+            pairs = tree.query_pairs(rad_s)
+            intra_pairs = [(i, j) for i, j in pairs if c_cids[i] == c_cids[j]]
+            inter_pairs = [(i, j) for i, j in pairs if c_cids[i] != c_cids[j]]
+            if intra_pairs and inter_pairs:
+                seam_applicable = True
+                ia = np.array(intra_pairs)
+                ea = np.array(inter_pairs)
+                intra_diffs, inter_diffs = [], []
+                for ts in (45.0, 250.0, 520.0, 760.0):
+                    rgb = eval_effect(eff, scene, ts, dt, st_scan) / 255.0
+                    crgb = rgb[c_idx]
+                    intra_diffs.append(float(np.mean(np.linalg.norm(crgb[ia[:, 0]] - crgb[ia[:, 1]], axis=1))))
+                    inter_diffs.append(float(np.mean(np.linalg.norm(crgb[ea[:, 0]] - crgb[ea[:, 1]], axis=1))))
+                seam_ratio = float(np.mean(inter_diffs) / max(1e-5, np.mean(intra_diffs)))
 
-    # 5. Temporal Fluidity at 38 FPS (120 frames)
+    # 5. Temporal Fluidity at target FPS (120 frames)
     st_fluid: dict[str, Any] = {}
     prev = eval_effect(eff, scene, 120.0, dt, st_fluid)
     deltas = []
@@ -440,9 +709,8 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
         f2 = eval_effect(eff, scene, t_big + dt, dt, st_long)
         if not (np.all(np.isfinite(f1)) and np.all(np.isfinite(f2))):
             timeless_ok = False
-        if float(np.percentile(np.abs(f2 - f1), 99)) > 25.0:
+        if float(np.percentile(np.abs(f2 - f1), 99)) > max(25.0, temporal_gate * 1.8):
             timeless_ok = False
-    # Cross-epoch diversity (cosine similarity across widely spaced samples)
     sims = []
     for i in range(0, len(epoch_vecs), 5):
         for j in range(i + 5, len(epoch_vecs), 5):
@@ -455,6 +723,8 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     return {
         "effect_id": eff["id"],
         "effect_name": eff["name"],
+        "target_fps": round(fps_safe, 1),
+        "temporal_gate_255": temporal_gate,
         "render_ms_median": round(render_ms_med, 3),
         "render_ms_p99": round(render_ms_p99, 3),
         "dark_void_pct": round(100.0 * float(np.mean(void_fracs)), 2),
@@ -462,10 +732,13 @@ def compute_kpis(eff: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
         "radiant_rim_pct": round(100.0 * float(np.mean(rim_fracs)), 2),
         "mean_chroma": round(float(np.mean(chromas)) if chromas else 0.0, 3),
         "mud_pct": round(100.0 * float(np.mean(mud_fracs)), 2),
+        "low_dither_pct": round(100.0 * float(np.mean(dither_fracs)), 2),
         "seam_ratio": round(seam_ratio, 3),
+        "seam_applicable": seam_applicable,
         "temporal_p99_255": round(temporal_p99, 2),
         "art_space_mean_luma": round(float(np.mean(art_lumas)) if art_lumas else 0.0, 3),
         "art_space_clip_pct": round(100.0 * float(np.mean(art_clips)) if art_clips else 0.0, 2),
+        "dense_applicable": dense_applicable,
         "timeless_ok": bool(timeless_ok),
         "cross_epoch_cosine_sim": round(cross_epoch_cos, 3),
     }
@@ -494,9 +767,16 @@ def build_visual_suite(
     compare_specs: list[str] | None = None,
     mp4_seconds: int = 0,
     exposure: float = 1.45,
+    cameras: dict[str, dict[str, Any]] | None = None,
+    check_gates: bool = False,
+    exempt_gates: list[str] | set[str] | tuple[str, ...] | None = None,
+    project_path: Path | None = None,
+    target_fps: float = 38.0,
+    anonymize_compare: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     xyz = scene["xyz"]
+    cams = cameras or CAMERAS
 
     # 1. Multiview (top wide Street Hero + 2x2 secondary angles)
     st: dict[str, Any] = {}
@@ -507,22 +787,22 @@ def build_visual_suite(
     hero_img = render_bloom_frame(
         xyz,
         rgb_hero,
-        CAMERAS["street_hero"],
+        cams["street_hero"],
         1440,
         580,
         exposure=exposure,
-        label=f"{eff['name']}  |  {CAMERAS['street_hero']['label']}",
-        sublabel=f"t = {hero_t:.1f}s  |  3,944 mapped 3D LEDs",
+        label=f"{eff['name']}  |  {cams['street_hero']['label']}",
+        sublabel=f"t = {hero_t:.1f}s  |  {len(xyz):,} mapped 3D LEDs",
     )
     sub_panels = [
         render_bloom_frame(
             xyz,
             rgb_hero,
-            CAMERAS[key],
+            cams[key],
             716,
             400,
             exposure=exposure,
-            label=CAMERAS[key]["label"],
+            label=cams[key]["label"],
         )
         for key in ("oblique_left", "oblique_right", "courtyard", "top_down")
     ]
@@ -551,7 +831,7 @@ def build_visual_suite(
             render_bloom_frame(
                 xyz,
                 rgb,
-                CAMERAS["street_hero"],
+                cams["street_hero"],
                 720,
                 310,
                 exposure=exposure,
@@ -573,7 +853,7 @@ def build_visual_suite(
             render_bloom_frame(
                 xyz,
                 rgb_m,
-                CAMERAS["street_hero"],
+                cams["street_hero"],
                 720,
                 310,
                 exposure=exposure,
@@ -584,22 +864,30 @@ def build_visual_suite(
 
     # 4. Side-by-Side Comparison Sheet (identical exposure & Street Hero camera)
     if compare_specs:
-        cmp_specs = [eff] + [load_effect(s) for s in compare_specs]
+        cmp_specs = [eff] + [
+            load_effect(s, project_path=project_path, scene_name=scene.get("scene_name"))
+            for s in compare_specs
+        ]
         cmp_panels = []
-        for ce in cmp_specs:
+        for c_idx_lbl, ce in enumerate(cmp_specs):
             cst: dict[str, Any] = {}
             t_cmp = hero_t if ce["id"] == eff["id"] else 48.0
             for tw in np.linspace(max(0.0, t_cmp - 4.0), t_cmp, 16):
                 rgb_c = eval_effect(ce, scene, float(tw), 0.25, cst)
+            lbl = (
+                f"Candidate {chr(65 + c_idx_lbl)}"
+                if anonymize_compare
+                else f"{ce['name']}  ({ce['id']})"
+            )
             cmp_panels.append(
                 render_bloom_frame(
                     xyz,
                     rgb_c,
-                    CAMERAS["street_hero"],
+                    cams["street_hero"],
                     800,
                     360,
                     exposure=exposure,
-                    label=f"{ce['name']}  ({ce['id']})",
+                    label=lbl,
                     sublabel=f"Street Hero View @ t={t_cmp:.0f}s (identical optical exposure)",
                 )
             )
@@ -646,7 +934,7 @@ def build_visual_suite(
             frame_bgr = render_bloom_frame(
                 xyz,
                 rgb_v,
-                CAMERAS["street_hero"],
+                cams["street_hero"],
                 w_v,
                 h_v,
                 exposure=exposure,
@@ -661,7 +949,9 @@ def build_visual_suite(
         if rc != 0:
             raise RuntimeError(f"ffmpeg failed ({rc}): {stderr[-400:]}")
 
-    kpis = compute_kpis(eff, scene)
+    kpis = compute_kpis(eff, scene, target_fps=target_fps)
+    if check_gates:
+        kpis["gates"] = evaluate_gates(kpis, exempt_gates=exempt_gates)
     (out_dir / "metrics.json").write_text(json.dumps(kpis, indent=2), encoding="utf-8")
     return kpis
 
@@ -669,16 +959,40 @@ def build_visual_suite(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Nighttime 3D LED Optical Bloom Visualizer & KPI Critic")
     parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
-    parser.add_argument("--effect", required=True, help="Effect path, custom:<name>, or builtin:<name>")
+    parser.add_argument("--effect", required=True, help="Effect path, custom:<name>, scene:<name>, or builtin:<name>")
     parser.add_argument("--compare", nargs="*", default=[], help="Additional effects for side-by-side compare.png")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--hero-t", type=float, default=135.0)
     parser.add_argument("--exposure", type=float, default=1.45)
     parser.add_argument("--mp4", type=int, default=0, help="Render N-second 30 FPS Street Hero MP4")
+    parser.add_argument("--auto-cameras", action="store_true", help="Auto-frame 5 cameras from scene 3D bounding box")
+    parser.add_argument("--street-dir", type=str, default="", help="Viewer direction from scene center as 'x,y,z'")
+    parser.add_argument("--target-fps", type=float, default=38.0, help="Fleet target FPS for temporal fluidity check")
+    parser.add_argument("--anonymize-compare", action="store_true", help="Label compare.png candidates A/B/C/D for blind review")
+    parser.add_argument("--check-gates", action="store_true", help="Evaluate and include the 7 KPI gates in metrics.json")
+    parser.add_argument("--strict-gates", action="store_true", help="Exit with code 2 if any KPI gate fails (implies --check-gates)")
+    parser.add_argument(
+        "--exempt-gates",
+        nargs="*",
+        choices=sorted(AESTHETIC_EXEMPTABLE_GATES),
+        default=[],
+        help="Individually exempt aesthetic gates while strictly enforcing all other applicable gates",
+    )
     args = parser.parse_args()
 
     scene = load_scene(args.project)
-    eff = load_effect(args.effect)
+    eff = load_effect(args.effect, project_path=args.project, scene_name=scene.get("scene_name"))
+    street_vec: np.ndarray | None = None
+    if args.street_dir.strip():
+        parts = [float(v.strip()) for v in args.street_dir.split(",")]
+        if len(parts) != 3:
+            raise ValueError(f"--street-dir must be 'x,y,z', got {args.street_dir!r}")
+        street_vec = np.array(parts, dtype=np.float32)
+
+    use_auto = args.auto_cameras or street_vec is not None or scene["scene_name"] != "tree-evening"
+    cameras = build_auto_cameras(scene["xyz"], street_dir=street_vec) if use_auto else CAMERAS
+    check_gates = args.check_gates or args.strict_gates
+
     kpis = build_visual_suite(
         eff,
         scene,
@@ -687,8 +1001,16 @@ def main() -> None:
         compare_specs=args.compare,
         mp4_seconds=args.mp4,
         exposure=args.exposure,
+        cameras=cameras,
+        check_gates=check_gates,
+        exempt_gates=args.exempt_gates,
+        project_path=args.project,
+        target_fps=args.target_fps,
+        anonymize_compare=args.anonymize_compare,
     )
     print(json.dumps(kpis, indent=2))
+    if args.strict_gates and not kpis.get("gates", {}).get("all_passed", False):
+        sys.exit(2)
 
 
 if __name__ == "__main__":
