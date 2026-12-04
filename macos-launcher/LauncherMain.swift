@@ -1,6 +1,41 @@
 import AppKit
 import Foundation
 
+@main
+enum LEDMappingStudioApp {
+    static let defaultBundleID = "co.dotfun.led-mapping-studio"
+
+    static func main() {
+        let bundleID = Bundle.main.bundleIdentifier ?? defaultBundleID
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let reopenName = Notification.Name("\(bundleID).reopen")
+
+        // Single-instance process guard: if another instance is already running, raise its MRU window and exit.
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+        if let existing = others.first {
+            DistributedNotificationCenter.default().postNotificationName(
+                reopenName,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            if #available(macOS 14.0, *) {
+                existing.activate()
+            } else {
+                existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            return
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = LauncherAppDelegate(bundleID: bundleID)
+        app.delegate = delegate
+        app.run()
+    }
+}
+
 final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     private struct DiscoveredServer {
         let label: String
@@ -8,6 +43,12 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         let isLocal: Bool
         let bootId: String
         let via: String
+    }
+
+    private enum ServerChoiceMode {
+        case openOrFocus
+        case newWindow
+        case switchActiveWindow(UUID?)
     }
 
     private final class BonjourStudioFinder: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
@@ -64,6 +105,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private let bundleID: String
     private let repoRoot: String
     private let port: Int
     private let openMode: String
@@ -75,22 +117,30 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     private var managedProcess: Process?
     private var launchInFlight = false
 
+    private let windowHistory = WindowHistory()
+    private var windowControllers: [UUID: StudioWindowController] = [:]
+
     private let prefServerKey = "LEDMapPreferredServer"
     private let recentServersKey = "LEDMapRecentServers"
 
-    override init() {
+    init(bundleID: String) {
+        self.bundleID = bundleID
         let info = Bundle.main.infoDictionary ?? [:]
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         self.repoRoot = env["LEDMAP_REPO_ROOT"] ?? (info["LEDMapRepoRoot"] as? String) ?? ""
         self.port = Int(env["LEDMAP_PORT"] ?? "") ?? (info["LEDMapPort"] as? Int) ?? 8780
-        self.openMode = (env["LEDMAP_OPEN_MODE"] ?? (info["LEDMapOpenMode"] as? String) ?? "app").lowercased()
+        self.openMode = (env["LEDMAP_OPEN_MODE"] ?? (info["LEDMapOpenMode"] as? String) ?? "native").lowercased()
         let rawRemote = (env["LEDMAP_REMOTE_URL"] ?? (info["LEDMapRemoteURL"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.pinnedRemoteURL = rawRemote.hasSuffix("/") ? String(rawRemote.dropLast()) : rawRemote
         self.agentLabel = (info["LEDMapLaunchAgentLabel"] as? String) ?? "co.dotfun.led-mapping-studio"
         self.plistPath = "\(home)/Library/LaunchAgents/\(self.agentLabel).plist"
         self.logPath = "\(home)/Library/Logs/led-mapping-studio.log"
         super.init()
+    }
+
+    private var isNativeWindowMode: Bool {
+        openMode == "native" || openMode == "app"
     }
 
     private var localURLString: String {
@@ -122,6 +172,14 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         "gui/\(getuid())"
     }
 
+    private func activateApp() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     private func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -144,25 +202,259 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         return env
     }
 
+    // MARK: - Application Lifecycle
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        ensureServerAndOpenWebApp()
+        setupMainMenu()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleDistributedReopen),
+            name: Notification.Name("\(bundleID).reopen"),
+            object: nil
+        )
+        ensureServerAndOpenWebApp(mode: .openOrFocus)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        ensureServerAndOpenWebApp()
-        return true
+        handleReopenRequest()
+        return false
     }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        // Only terminate a direct child server spawned without launchd; leave Start-on-Boot launchd running on ⌘Q.
+        if let proc = managedProcess, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+        managedProcess = nil
+    }
+
+    @objc private func handleDistributedReopen(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleReopenRequest()
+        }
+    }
+
+    private func handleReopenRequest() {
+        if isNativeWindowMode {
+            if focusMostRecentWindowIfAny() {
+                return
+            }
+            if !pinnedRemoteURL.isEmpty {
+                openNativeWindow(targetURL: pinnedRemoteURL, isNewWindow: false)
+                return
+            }
+            if let lastURL = windowHistory.lastUsedServerURL, !lastURL.isEmpty {
+                if lastURL == localURLString {
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        self?.startOrOpenLocalSync(mode: .openOrFocus)
+                    }
+                    return
+                }
+                if launchInFlight { return }
+                launchInFlight = true
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    let healthy = self.probeStudioEndpoint(baseURL: lastURL, timeoutSec: 1.5) != nil
+                    DispatchQueue.main.async {
+                        self.launchInFlight = false
+                        if healthy {
+                            self.activeURLOverride = lastURL
+                            self.openNativeWindow(targetURL: lastURL, isNewWindow: false)
+                        } else {
+                            self.ensureServerAndOpenWebApp(mode: .openOrFocus)
+                        }
+                    }
+                }
+                return
+            }
+            ensureServerAndOpenWebApp(mode: .openOrFocus)
+            return
+        }
+
+        ensureServerAndOpenWebApp(mode: .openOrFocus)
+    }
+
+    // MARK: - Main Menu Bar
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "LED Mapping Studio"
+
+        // Application menu
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenuItem.submenu = appMenu
+
+        appMenu.addItem(withTitle: "About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+
+        if pinnedRemoteURL.isEmpty {
+            let prefItem = NSMenuItem(title: "Switch Server...", action: #selector(menuChooseServer), keyEquivalent: ",")
+            prefItem.target = self
+            appMenu.addItem(prefItem)
+            appMenu.addItem(NSMenuItem.separator())
+        }
+
+        appMenu.addItem(withTitle: "Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthersItem = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+
+        appMenu.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        if pinnedRemoteURL.isEmpty {
+            let stopQuitItem = NSMenuItem(title: "Stop Server & Quit", action: #selector(menuStopServerAndQuit), keyEquivalent: "q")
+            stopQuitItem.keyEquivalentModifierMask = [.command, .option]
+            stopQuitItem.target = self
+            appMenu.addItem(stopQuitItem)
+        }
+
+        // File menu
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenuItem.submenu = fileMenu
+
+        let newWinItem = NSMenuItem(title: "New Window", action: #selector(menuNewWindow), keyEquivalent: "n")
+        newWinItem.target = self
+        fileMenu.addItem(newWinItem)
+
+        if pinnedRemoteURL.isEmpty {
+            let newWinServerItem = NSMenuItem(title: "New Window on Server...", action: #selector(menuNewWindowOnServer), keyEquivalent: "N")
+            newWinServerItem.keyEquivalentModifierMask = [.command, .shift]
+            newWinServerItem.target = self
+            fileMenu.addItem(newWinServerItem)
+
+            let switchItem = NSMenuItem(title: "Switch Server...", action: #selector(menuChooseServer), keyEquivalent: "")
+            switchItem.target = self
+            fileMenu.addItem(switchItem)
+        }
+
+        let openBrowserItem = NSMenuItem(title: "Open in Default Browser", action: #selector(menuOpenActiveInBrowser), keyEquivalent: "b")
+        openBrowserItem.keyEquivalentModifierMask = [.command, .option]
+        openBrowserItem.target = self
+        fileMenu.addItem(openBrowserItem)
+
+        fileMenu.addItem(NSMenuItem.separator())
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+
+        // Edit menu (First Responder selectors keep copy/paste/undo working in inputs & Shader Editor)
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenuItem.submenu = editMenu
+
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "View")
+        viewMenuItem.submenu = viewMenu
+
+        let reloadItem = NSMenuItem(title: "Reload", action: #selector(menuReload), keyEquivalent: "r")
+        reloadItem.target = self
+        viewMenu.addItem(reloadItem)
+
+        let forceReloadItem = NSMenuItem(title: "Force Reload", action: #selector(menuForceReload), keyEquivalent: "R")
+        forceReloadItem.keyEquivalentModifierMask = [.command, .shift]
+        forceReloadItem.target = self
+        viewMenu.addItem(forceReloadItem)
+
+        viewMenu.addItem(NSMenuItem.separator())
+
+        let resetZoomItem = NSMenuItem(title: "Actual Size", action: #selector(menuResetZoom), keyEquivalent: "0")
+        resetZoomItem.target = self
+        viewMenu.addItem(resetZoomItem)
+
+        let zoomInItem = NSMenuItem(title: "Zoom In", action: #selector(menuZoomIn), keyEquivalent: "+")
+        zoomInItem.target = self
+        viewMenu.addItem(zoomInItem)
+
+        let zoomOutItem = NSMenuItem(title: "Zoom Out", action: #selector(menuZoomOut), keyEquivalent: "-")
+        zoomOutItem.target = self
+        viewMenu.addItem(zoomOutItem)
+
+        viewMenu.addItem(NSMenuItem.separator())
+        let fullScreenItem = NSMenuItem(title: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(fullScreenItem)
+
+        // Window menu
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowMenuItem.submenu = windowMenu
+
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(NSMenuItem.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    // MARK: - Dock Menu
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
 
+        if isNativeWindowMode {
+            let showItem = NSMenuItem(title: "Show Studio Window", action: #selector(menuShowStudioWindow), keyEquivalent: "")
+            showItem.target = self
+            menu.addItem(showItem)
+
+            let newItem = NSMenuItem(title: "New Window", action: #selector(menuNewWindow), keyEquivalent: "")
+            newItem.target = self
+            menu.addItem(newItem)
+
+            let browserItem = NSMenuItem(title: "Open in Default Browser", action: #selector(menuOpenActiveInBrowser), keyEquivalent: "")
+            browserItem.target = self
+            menu.addItem(browserItem)
+
+            if pinnedRemoteURL.isEmpty {
+                let switchItem = NSMenuItem(title: "Switch Server...", action: #selector(menuChooseServer), keyEquivalent: "")
+                switchItem.target = self
+                menu.addItem(switchItem)
+            }
+
+            if !isRemoteClient && pinnedRemoteURL.isEmpty {
+                menu.addItem(NSMenuItem.separator())
+                addLocalServerMenuItems(to: menu)
+            } else {
+                menu.addItem(NSMenuItem.separator())
+                let quitItem = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+                menu.addItem(quitItem)
+            }
+            return menu
+        }
+
         if let remote = currentRemoteURL {
             let hostLabel = URL(string: remote)?.host ?? remote
-            let openItem = NSMenuItem(title: "Open Remote Studio (\(hostLabel))", action: #selector(menuOpenStudio), keyEquivalent: "")
+            let openItem = NSMenuItem(title: "Open Remote Studio (\(hostLabel))", action: #selector(menuShowStudioWindow), keyEquivalent: "")
             openItem.target = self
             menu.addItem(openItem)
 
-            let browserItem = NSMenuItem(title: "Open in Default Browser", action: #selector(menuOpenRemoteInBrowser), keyEquivalent: "")
+            let browserItem = NSMenuItem(title: "Open in Default Browser", action: #selector(menuOpenActiveInBrowser), keyEquivalent: "")
             browserItem.target = self
             menu.addItem(browserItem)
 
@@ -173,13 +465,12 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             menu.addItem(NSMenuItem.separator())
-
             let quitItem = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
             menu.addItem(quitItem)
             return menu
         }
 
-        let openItem = NSMenuItem(title: "Open Studio Web App", action: #selector(menuOpenStudio), keyEquivalent: "")
+        let openItem = NSMenuItem(title: "Open Studio Web App", action: #selector(menuShowStudioWindow), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
 
@@ -187,13 +478,17 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         switchItem.target = self
         menu.addItem(switchItem)
 
+        menu.addItem(NSMenuItem.separator())
+        addLocalServerMenuItems(to: menu)
+        return menu
+    }
+
+    private func addLocalServerMenuItems(to menu: NSMenu) {
         if let tailnetURL = resolveTailnetURL() {
             let tsItem = NSMenuItem(title: "Open Tailnet URL (\(tailnetURL.host ?? "Tailnet"))", action: #selector(menuOpenTailnet), keyEquivalent: "")
             tsItem.target = self
             menu.addItem(tsItem)
         }
-
-        menu.addItem(NSMenuItem.separator())
 
         let restartItem = NSMenuItem(title: "Restart Server", action: #selector(menuRestartServer), keyEquivalent: "")
         restartItem.target = self
@@ -213,23 +508,72 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         let stopQuitItem = NSMenuItem(title: "Stop Server & Quit", action: #selector(menuStopServerAndQuit), keyEquivalent: "")
         stopQuitItem.target = self
         menu.addItem(stopQuitItem)
-
-        return menu
     }
 
-    // MARK: - Dock Menu Actions
+    // MARK: - Window / Menu Actions
 
-    @objc private func menuOpenStudio() {
-        ensureServerAndOpenWebApp()
-    }
-
-    @objc private func menuOpenRemoteInBrowser() {
-        if let url = URL(string: studioURLString) {
-            NSWorkspace.shared.open(url)
+    private func activeWindowController() -> StudioWindowController? {
+        if let keyWin = NSApp.keyWindow ?? NSApp.mainWindow,
+           let ctrl = windowControllers.values.first(where: { $0.window === keyWin }) {
+            return ctrl
         }
+        if let targetID = windowHistory.reopenTargetID() {
+            return windowControllers[targetID]
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func focusMostRecentWindowIfAny() -> Bool {
+        while let targetID = windowHistory.reopenTargetID() {
+            guard let controller = windowControllers[targetID], let win = controller.window else {
+                windowControllers.removeValue(forKey: targetID)
+                windowHistory.unregister(id: targetID)
+                continue
+            }
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            activateApp()
+            win.makeKeyAndOrderFront(nil)
+            return true
+        }
+        return false
+    }
+
+    @objc private func menuShowStudioWindow() {
+        handleReopenRequest()
+    }
+
+    @objc private func menuNewWindow() {
+        let preferredID = activeWindowController()?.id
+        if let targetURL = windowHistory.newWindowServerURL(preferredActiveID: preferredID) {
+            if targetURL == localURLString {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.startOrOpenLocalSync(mode: .newWindow)
+                }
+            } else {
+                openStudio(targetURL: targetURL, mode: .newWindow)
+            }
+            return
+        }
+        if !pinnedRemoteURL.isEmpty {
+            openStudio(targetURL: pinnedRemoteURL, mode: .newWindow)
+            return
+        }
+        ensureServerAndOpenWebApp(mode: .newWindow)
+    }
+
+    @objc private func menuNewWindowOnServer() {
+        chooseServerWithPicker(mode: .newWindow)
     }
 
     @objc private func menuChooseServer() {
+        let targetWinID = activeWindowController()?.id
+        chooseServerWithPicker(mode: .switchActiveWindow(targetWinID))
+    }
+
+    private func chooseServerWithPicker(mode: ServerChoiceMode) {
         if launchInFlight { return }
         launchInFlight = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -237,9 +581,36 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             let found = self.discoverServersSync()
             DispatchQueue.main.async {
                 self.launchInFlight = false
-                self.promptAndConnectServer(discovered: found)
+                self.promptAndConnectServer(discovered: found, mode: mode)
             }
         }
+    }
+
+    @objc private func menuOpenActiveInBrowser() {
+        let dest = activeWindowController()?.currentURLString ?? studioURLString
+        if let url = URL(string: dest) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func menuReload() {
+        activeWindowController()?.reload(fromOrigin: false)
+    }
+
+    @objc private func menuForceReload() {
+        activeWindowController()?.reload(fromOrigin: true)
+    }
+
+    @objc private func menuZoomIn() {
+        activeWindowController()?.zoomIn()
+    }
+
+    @objc private func menuZoomOut() {
+        activeWindowController()?.zoomOut()
+    }
+
+    @objc private func menuResetZoom() {
+        activeWindowController()?.resetZoom()
     }
 
     @objc private func menuOpenTailnet() {
@@ -253,7 +624,18 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.restartServerSync()
             if self.waitForServerReady(timeoutSec: 20.0) {
-                DispatchQueue.main.async { self.openWebApp() }
+                DispatchQueue.main.async {
+                    let localWindows = self.windowControllers.values.filter {
+                        WindowHistory.normalizeServerURL($0.serverURL) == self.localURLString
+                    }
+                    if localWindows.isEmpty {
+                        self.openStudio(targetURL: self.localURLString, mode: .openOrFocus)
+                    } else {
+                        for wc in localWindows {
+                            wc.reload(fromOrigin: false)
+                        }
+                    }
+                }
             } else {
                 DispatchQueue.main.async {
                     self.showStartupFailureAlert(message: "LED Mapping Studio did not respond on 127.0.0.1:\(self.port) after restart.")
@@ -264,11 +646,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuToggleStartOnBoot() {
         let currentlyEnabled = isStartOnBootEnabled()
-        if currentlyEnabled {
-            setStartOnBoot(enabled: false)
-        } else {
-            setStartOnBoot(enabled: true)
-        }
+        setStartOnBoot(enabled: !currentlyEnabled)
     }
 
     @objc private func menuOpenLog() {
@@ -286,9 +664,9 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Server Management
 
-    private func ensureServerAndOpenWebApp() {
+    private func ensureServerAndOpenWebApp(mode: ServerChoiceMode = .openOrFocus) {
         if !pinnedRemoteURL.isEmpty {
-            openWebApp(targetURL: pinnedRemoteURL)
+            openStudio(targetURL: pinnedRemoteURL, mode: mode)
             return
         }
         if launchInFlight { return }
@@ -302,32 +680,32 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             // 1. Honor remembered server choice if healthy
             if let saved = UserDefaults.standard.string(forKey: self.prefServerKey), !saved.isEmpty {
                 if saved == "local" {
-                    self.startOrOpenLocalSync()
+                    self.startOrOpenLocalSync(mode: mode)
                     return
                 }
                 if self.probeStudioEndpoint(baseURL: saved, timeoutSec: 1.5) != nil {
                     self.activeURLOverride = saved
-                    DispatchQueue.main.async { self.openWebApp(targetURL: saved) }
+                    DispatchQueue.main.async { self.openStudio(targetURL: saved, mode: mode) }
                     return
                 }
             }
 
-            // 2. Auto-discover local + Tailnet Studio servers in parallel
+            // 2. Auto-discover local + LAN Bonjour + Tailnet Studio servers in parallel
             let discovered = self.discoverServersSync()
             let remoteServers = discovered.filter { !$0.isLocal }
             if !remoteServers.isEmpty {
                 DispatchQueue.main.async {
-                    self.promptAndConnectServer(discovered: discovered)
+                    self.promptAndConnectServer(discovered: discovered, mode: mode)
                 }
                 return
             }
 
             // 3. No remote servers found -> start/open local server automatically
-            self.startOrOpenLocalSync()
+            self.startOrOpenLocalSync(mode: mode)
         }
     }
 
-    private func startOrOpenLocalSync() {
+    private func startOrOpenLocalSync(mode: ServerChoiceMode) {
         activeURLOverride = localURLString
         if !isServerHealthy() {
             startServerSync()
@@ -339,12 +717,12 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         DispatchQueue.main.async {
-            self.openWebApp(targetURL: self.localURLString)
+            self.openStudio(targetURL: self.localURLString, mode: mode)
         }
     }
 
     private func probeStudioEndpoint(baseURL: String, timeoutSec: Double = 1.2) -> String? {
-        let clean = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        let clean = WindowHistory.normalizeServerURL(baseURL)
         guard let url = URL(string: "\(clean)/api/status") else { return nil }
         let sem = DispatchSemaphore(value: 0)
         var bootId: String? = nil
@@ -370,17 +748,15 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         ]
         var seen = Set<String>([localURLString])
 
-        // Saved recent remote servers
         let recents = (UserDefaults.standard.stringArray(forKey: recentServersKey) ?? [])
         for raw in recents {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let clean = WindowHistory.normalizeServerURL(raw)
             if !clean.isEmpty, seen.insert(clean).inserted {
                 let host = URL(string: clean)?.host ?? clean
                 candidates.append((host, clean, false, "Saved"))
             }
         }
 
-        // Run Wi-Fi/LAN Bonjour (_ledmap._tcp.local.) + Tailnet peer discovery in parallel
         let discGroup = DispatchGroup()
         let discLock = NSLock()
 
@@ -465,11 +841,16 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         return deduped
     }
 
-    private func promptAndConnectServer(discovered: [DiscoveredServer]) {
-        NSApp.activate(ignoringOtherApps: true)
+    private func promptAndConnectServer(discovered: [DiscoveredServer], mode: ServerChoiceMode) {
+        activateApp()
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Choose LED Mapping Studio Server"
+        switch mode {
+        case .newWindow:
+            alert.messageText = "Open New Window on Studio Server"
+        case .switchActiveWindow, .openOrFocus:
+            alert.messageText = "Choose LED Mapping Studio Server"
+        }
         alert.informativeText = discovered.isEmpty
             ? "No running Studio servers were found on Wi-Fi or Tailnet. Start a local server on this Mac or enter a remote server URL."
             : "Found \(discovered.count) live Studio server\(discovered.count == 1 ? "" : "s") on your network. Pick one to connect to, or start a local server on this Mac."
@@ -488,7 +869,11 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         popup.addItem(withTitle: "Enter Custom Server URL...")
         optionValues.append("custom")
 
-        let rememberCheck = NSButton(checkboxWithTitle: "Remember this server (change anytime via Dock right-click → Switch Server)", target: nil, action: nil)
+        let rememberCheck = NSButton(
+            checkboxWithTitle: "Remember as default server (File → Switch Server to change)",
+            target: nil,
+            action: nil
+        )
         rememberCheck.frame = NSRect(x: 0, y: 0, width: 380, height: 20)
         rememberCheck.state = .off
 
@@ -507,16 +892,17 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         if choice == "custom" {
             let inputAlert = NSAlert()
             inputAlert.messageText = "Connect to Remote Studio Server"
-            inputAlert.informativeText = "Enter the server URL (e.g. https://host.tailnet.ts.net or http://192.168.0.10:8780):"
+            inputAlert.informativeText = "Enter the server URL (e.g. https://host.tailnet.ts.net or http://<host>:8780):"
             let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
             field.placeholderString = "https://..."
             inputAlert.accessoryView = field
             inputAlert.addButton(withTitle: "Connect")
             inputAlert.addButton(withTitle: "Cancel")
+            inputAlert.window.initialFirstResponder = field
             guard inputAlert.runModal() == .alertFirstButtonReturn else { return }
-            let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = WindowHistory.normalizeServerURL(field.stringValue)
             guard !raw.isEmpty else { return }
-            choice = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            choice = raw
             var recents = UserDefaults.standard.stringArray(forKey: recentServersKey) ?? []
             if !recents.contains(choice) {
                 recents.insert(choice, at: 0)
@@ -532,11 +918,11 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
         if choice == "local" {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.startOrOpenLocalSync()
+                self?.startOrOpenLocalSync(mode: mode)
             }
         } else {
             activeURLOverride = choice
-            openWebApp(targetURL: choice)
+            openStudio(targetURL: choice, mode: mode)
         }
     }
 
@@ -586,7 +972,6 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         } else if enabled {
             writeLaunchAgentPlist(runAtLoad: true)
         }
-        // Reload LaunchAgent so launchd picks up RunAtLoad/KeepAlive changes cleanly
         _ = runCommand("/bin/launchctl", ["bootout", "\(guiDomain)/\(agentLabel)"])
         if enabled {
             _ = runCommand("/bin/launchctl", ["bootstrap", guiDomain, plistPath])
@@ -612,7 +997,6 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     private func startServerSync() {
         if hasLaunchAgentPlist() {
-            // Ensure service is loaded and running under launchd
             let isLoaded = runCommand("/bin/launchctl", ["print", "\(guiDomain)/\(agentLabel)"]).status == 0
             if !isLoaded {
                 _ = runCommand("/bin/launchctl", ["bootstrap", guiDomain, plistPath])
@@ -621,7 +1005,6 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Fallback: start scripts/run-server.sh directly in a managed background process
         let runScript = "\(repoRoot)/scripts/run-server.sh"
         guard FileManager.default.isExecutableFile(atPath: runScript) else { return }
 
@@ -654,7 +1037,11 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             _ = runCommand("/bin/launchctl", ["kickstart", "-k", "\(guiDomain)/\(agentLabel)"])
             return
         }
-        stopServerSync()
+        if let proc = managedProcess, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+        managedProcess = nil
         Thread.sleep(forTimeInterval: 0.5)
         startServerSync()
     }
@@ -670,57 +1057,104 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         managedProcess = nil
     }
 
-    // MARK: - Web App Launch
+    // MARK: - Window Creation & Routing
 
-    private func openWebApp(targetURL: String? = nil) {
-        let dest = targetURL ?? studioURLString
-        let chromeApp = "/Applications/Google Chrome.app"
-        let chromeBin = "\(chromeApp)/Contents/MacOS/Google Chrome"
-        if openMode == "app", FileManager.default.isExecutableFile(atPath: chromeBin) {
-            // Focus existing Chrome app window for dest if already open
-            if focusExistingChromeAppWindow(targetURL: dest) {
-                return
+    private func openStudio(targetURL: String, mode: ServerChoiceMode) {
+        let dest = WindowHistory.normalizeServerURL(targetURL)
+        if isNativeWindowMode {
+            switch mode {
+            case .openOrFocus:
+                if focusMostRecentWindowIfAny() { return }
+                openNativeWindow(targetURL: dest, isNewWindow: false)
+            case .newWindow:
+                openNativeWindow(targetURL: dest, isNewWindow: true)
+            case .switchActiveWindow(let winID):
+                if let winID, let controller = windowControllers[winID] {
+                    controller.load(serverURL: dest)
+                    windowHistory.updateServerURL(id: winID, serverURL: dest)
+                    if let win = controller.window {
+                        if win.isMiniaturized { win.deminiaturize(nil) }
+                        activateApp()
+                        win.makeKeyAndOrderFront(nil)
+                    }
+                } else if let mruID = windowHistory.reopenTargetID(), let controller = windowControllers[mruID] {
+                    controller.load(serverURL: dest)
+                    windowHistory.updateServerURL(id: mruID, serverURL: dest)
+                    if let win = controller.window {
+                        if win.isMiniaturized { win.deminiaturize(nil) }
+                        activateApp()
+                        win.makeKeyAndOrderFront(nil)
+                    }
+                } else {
+                    openNativeWindow(targetURL: dest, isNewWindow: false)
+                }
             }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: chromeBin)
-            proc.arguments = ["--app=\(dest)"]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            do {
-                try proc.run()
-                return
-            } catch {
-                // Fall through to default browser
-            }
+            return
         }
-        if let url = URL(string: dest) {
-            NSWorkspace.shared.open(url)
-        }
+
+        // Legacy fallback modes (browser / chrome-app)
+        openExternalBrowserOrChromeApp(targetURL: dest)
     }
 
-    private func focusExistingChromeAppWindow(targetURL: String? = nil) -> Bool {
-        let dest = targetURL ?? studioURLString
-        let script = """
-        tell application "System Events"
-          if not (exists process "Google Chrome") then return "no"
-        end tell
-        tell application "Google Chrome"
-          repeat with w in windows
-            try
-              repeat with t in tabs of w
-                if (URL of t) starts with "\(dest)" then
-                  set index of w to 1
-                  activate
-                  return "yes"
-                end if
-              end repeat
-            end try
-          end repeat
-        end tell
-        return "no"
-        """
-        let res = runCommand("/usr/bin/osascript", ["-e", script])
-        return res.status == 0 && res.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "yes"
+    private func openNativeWindow(targetURL: String, isNewWindow: Bool) {
+        let isPrimary = windowControllers.isEmpty && !isNewWindow
+        let cascadeFrom = activeWindowController()?.window
+        let controller = StudioWindowController(
+            serverURL: targetURL,
+            isPrimary: isPrimary,
+            cascadeFrom: isPrimary ? nil : cascadeFrom
+        )
+        let cid = controller.id
+        controller.onDidActivate = { [weak self] id in
+            self?.windowHistory.markActive(id: id)
+        }
+        controller.onWillClose = { [weak self] id in
+            self?.windowControllers.removeValue(forKey: id)
+            self?.windowHistory.unregister(id: id)
+        }
+        controller.onOpenNewWindow = { [weak self] url in
+            self?.openNativeWindow(targetURL: url, isNewWindow: true)
+        }
+        controller.onRequestRetry = { [weak self] id in
+            guard let self, let ctrl = self.windowControllers[id] else { return }
+            if WindowHistory.normalizeServerURL(ctrl.serverURL) == self.localURLString {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if !self.isServerHealthy() {
+                        self.startServerSync()
+                        _ = self.waitForServerReady(timeoutSec: 20.0)
+                    }
+                    DispatchQueue.main.async {
+                        ctrl.load(serverURL: self.localURLString)
+                    }
+                }
+            } else {
+                ctrl.load(serverURL: ctrl.serverURL)
+            }
+        }
+        controller.onRequestSwitchServer = { [weak self] id in
+            self?.chooseServerWithPicker(mode: .switchActiveWindow(id))
+        }
+
+        windowControllers[cid] = controller
+        windowHistory.register(id: cid, serverURL: targetURL)
+        activateApp()
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openExternalBrowserOrChromeApp(targetURL: String) {
+        let chromeBin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if openMode == "chrome-app", FileManager.default.isExecutableFile(atPath: chromeBin) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: chromeBin)
+            proc.arguments = ["--app=\(targetURL)"]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            if (try? proc.run()) != nil { return }
+        }
+        if let url = URL(string: targetURL) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func resolveTailnetURL() -> URL? {
@@ -740,7 +1174,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showStartupFailureAlert(message: String) {
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "LED Mapping Studio"
@@ -771,9 +1205,3 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 }
-
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-let delegate = LauncherAppDelegate()
-app.delegate = delegate
-app.run()

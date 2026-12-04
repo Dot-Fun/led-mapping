@@ -8,7 +8,7 @@ APP_NAME="LED Mapping Studio"
 BUNDLE_ID="co.dotfun.led-mapping-studio"
 AGENT_LABEL="co.dotfun.led-mapping-studio"
 PORT="${LEDMAP_PORT:-8780}"
-OPEN_MODE="app"
+OPEN_MODE="native"
 REMOTE_URL=""
 PIN_DOCK=1
 INSTALL_BOOT_AGENT=1
@@ -17,19 +17,21 @@ for arg in "$@"; do
   case "$arg" in
     --no-dock) PIN_DOCK=0 ;;
     --no-boot) INSTALL_BOOT_AGENT=0 ;;
-    --open-mode=app) OPEN_MODE="app" ;;
+    --open-mode=native) OPEN_MODE="native" ;;
+    --open-mode=app) OPEN_MODE="native" ;;
     --open-mode=browser) OPEN_MODE="browser" ;;
+    --open-mode=chrome-app) OPEN_MODE="chrome-app" ;;
     --remote-url=*)
       REMOTE_URL="${arg#--remote-url=}"
       INSTALL_BOOT_AGENT=0
       ;;
     -h|--help)
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser] [--remote-url=https://<host>]"
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host>]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=app|browser] [--remote-url=https://<host>]" >&2
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host>]" >&2
       exit 2
       ;;
   esac
@@ -58,11 +60,15 @@ MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-echo "Compiling native macOS launcher..."
+echo "Compiling native macOS Studio app..."
 swiftc -O \
   -framework AppKit \
+  -framework WebKit \
+  "$ROOT_DIR/macos-launcher/WindowHistory.swift" \
+  "$ROOT_DIR/macos-launcher/StudioWindowController.swift" \
   "$ROOT_DIR/macos-launcher/LauncherMain.swift" \
-  -o "$MACOS_DIR/LEDMappingStudio"
+  -o "$MACOS_DIR/.LEDMappingStudio.tmp"
+mv -f "$MACOS_DIR/.LEDMappingStudio.tmp" "$MACOS_DIR/LEDMappingStudio"
 
 echo "Rendering AppIcon.icns..."
 TMP_DIR="$(mktemp -d)"
@@ -100,6 +106,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>LEDMapRepoRoot</key>
   <string>${ROOT_DIR}</string>
   <key>LEDMapPort</key>
