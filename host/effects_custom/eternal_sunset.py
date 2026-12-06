@@ -1,11 +1,13 @@
 """Eternal Sunset — a mackerel sky set on fire from below, looping through the whole evening.
 
 Physical model (all fields are continuous world-space 3D, no controller names):
-  - A rippled altocumulus deck: three anisotropic macro cloud modes plus two fine ripple
-    modes, domain-warped, stacked in height so the streaks run diagonally across the venue.
-  - Light from a sun at or under the horizon: clouds inside the lit height band burn
-    gold -> vermilion -> rose toward the terminator, clouds outside it fall to slate-indigo
-    shadow, and the gaps show the sky gradient (gold horizon -> blush -> mauve -> blue).
+  - A rippled cloud deck made of one drifting band system. A slow domain warp and a
+    scalloping rib term bend the bands so no two ripples match, and a macro field thins
+    the deck into finite streaks with clear sky between them.
+  - Every ripple is lit from below and carries its own small sunset: a gold lower edge,
+    a coral body, a rose shoulder and an indigo shadowed top, then a gap of blue sky.
+  - The light has a direction. The fire reaches higher on the sun side of the venue, so
+    the warm and cool halves split on a diagonal that changes as a viewer walks around.
   - Four evening epochs drift for ever: Golden Hour (sun orb, crepuscular rays, backlit
     clouds with gold linings), Fire (the full under-lit blaze against slate blue),
     Rose Afterglow (pink light climbs to the top while dusk rises from below) and
@@ -38,28 +40,30 @@ _EPOCH_SECONDS = 200.0
 _STATE_KEY = "eternal_sunset_topo"
 
 # Color stops per epoch: horizon, blush, mauve, sky_low, sky_high, shadow, lit_low, lit_mid,
-# lit_top, crest. Dim stops keep unused channels at exactly 0.0 so shadows do not dither.
+# lit_top, crest. Values are linear light: WLED shows realtime data without gamma correction
+# by default, so a green above about 0.3 already reads as yellow. Only the crests go that high.
+# Dim stops keep unused channels at exactly 0.0 so shadows do not dither.
 _EPOCH_COLORS = np.array(
     [
         [  # 0 Golden Hour
-            (1.00, 0.74, 0.20), (1.00, 0.40, 0.16), (0.62, 0.12, 0.52), (0.04, 0.36, 0.95),
-            (0.00, 0.12, 0.66), (0.10, 0.00, 0.26), (1.00, 0.62, 0.08), (1.00, 0.40, 0.03),
-            (1.00, 0.22, 0.06), (1.00, 0.74, 0.16),
+            (1.00, 0.40, 0.00), (1.00, 0.18, 0.00), (0.50, 0.00, 0.38), (0.00, 0.20, 0.90),
+            (0.00, 0.10, 0.52), (0.10, 0.00, 0.22), (1.00, 0.32, 0.00), (1.00, 0.18, 0.00),
+            (1.00, 0.10, 0.00), (1.00, 0.66, 0.12),
         ],
         [  # 1 Fire
-            (1.00, 0.68, 0.24), (1.00, 0.30, 0.14), (0.50, 0.08, 0.50), (0.10, 0.28, 0.92),
-            (0.00, 0.09, 0.58), (0.05, 0.00, 0.20), (1.00, 0.52, 0.10), (1.00, 0.30, 0.12),
-            (1.00, 0.14, 0.20), (1.00, 0.64, 0.28),
+            (1.00, 0.32, 0.00), (1.00, 0.13, 0.00), (0.44, 0.00, 0.42), (0.10, 0.16, 0.88),
+            (0.00, 0.10, 0.48), (0.11, 0.00, 0.30), (1.00, 0.24, 0.00), (1.00, 0.13, 0.10),
+            (1.00, 0.00, 0.14), (1.00, 0.50, 0.14),
         ],
         [  # 2 Rose Afterglow
-            (1.00, 0.50, 0.22), (1.00, 0.20, 0.24), (0.56, 0.06, 0.60), (0.22, 0.12, 0.80),
-            (0.08, 0.03, 0.52), (0.20, 0.00, 0.36), (1.00, 0.40, 0.14), (1.00, 0.10, 0.24),
-            (0.86, 0.05, 0.56), (1.00, 0.62, 0.45),
+            (1.00, 0.20, 0.00), (1.00, 0.00, 0.13), (0.48, 0.00, 0.50), (0.14, 0.00, 0.78),
+            (0.10, 0.00, 0.44), (0.13, 0.00, 0.28), (1.00, 0.14, 0.10), (1.00, 0.00, 0.18),
+            (0.78, 0.00, 0.42), (1.00, 0.45, 0.28),
         ],
         [  # 3 Blue Hour
-            (1.00, 0.60, 0.14), (0.90, 0.14, 0.12), (0.34, 0.00, 0.50), (0.00, 0.20, 0.85),
-            (0.00, 0.05, 0.42), (0.00, 0.00, 0.08), (1.00, 0.42, 0.04), (0.80, 0.05, 0.10),
-            (0.42, 0.00, 0.42), (1.00, 0.70, 0.34),
+            (1.00, 0.26, 0.00), (0.80, 0.00, 0.10), (0.26, 0.00, 0.42), (0.00, 0.12, 0.78),
+            (0.00, 0.00, 0.36), (0.00, 0.00, 0.14), (1.00, 0.22, 0.00), (0.75, 0.00, 0.10),
+            (0.40, 0.00, 0.34), (1.00, 0.50, 0.12),
         ],
     ],
     dtype=np.float32,
@@ -67,18 +71,18 @@ _EPOCH_COLORS = np.array(
 # Scalars per epoch: lit band low edge, lit band high edge, backlit lining, stars, rays.
 _EPOCH_SCALARS = np.array(
     [
-        [-0.50, 1.40, 0.90, 0.00, 1.00],
-        [-0.50, 0.72, 0.20, 0.00, 0.55],
-        [0.30, 1.10, 0.00, 0.25, 0.15],
-        [-0.50, 0.30, 0.00, 1.00, 0.00],
+        [-0.50, 1.40, 0.45, 0.00, 1.00],
+        [-0.50, 0.95, 0.15, 0.00, 0.55],
+        [0.28, 1.15, 0.00, 0.25, 0.15],
+        [-0.50, 0.28, 0.00, 1.00, 0.00],
     ],
     dtype=np.float32,
 )
 _SKY_STOPS = np.array([0.10, 0.24, 0.38, 0.52, 1.0], dtype=np.float32)
 _LIT_STOPS = np.array([0.0, 0.45, 1.0], dtype=np.float32)
-_C_SUN_CORE = np.array([1.00, 0.84, 0.42], dtype=np.float32)
-_C_STAR_WARM = np.array([1.00, 0.80, 0.46], dtype=np.float32)
-_C_STAR_ICE = np.array([0.56, 0.84, 1.00], dtype=np.float32)
+_C_SUN_CORE = np.array([1.00, 0.70, 0.20], dtype=np.float32)
+_C_STAR_WARM = np.array([1.00, 0.55, 0.18], dtype=np.float32)
+_C_STAR_ICE = np.array([0.30, 0.60, 1.00], dtype=np.float32)
 
 # Horizontal unit vector toward the sun, and its horizontal perpendicular.
 _SUN_H = np.array([0.92, 0.0, 0.39], dtype=np.float32)
@@ -95,25 +99,22 @@ _U_WARP = np.array(
 )
 _F_WARP = np.array([0.031, -0.043, 0.027, -0.049], dtype=np.float64)
 _O_WARP = np.array([0.4, 1.9, 3.3, 5.0], dtype=np.float64)
-# Cloud modes: 3 macro masses, 2 fine ripples, 1 light wave that runs along the streaks and
-# 1 slow cross mode that breaks the bands into finite streaks.
-# The height component dominates so the streaks stack in height, every mode tilts the same
-# way so they read as diagonal streaks, and depth varies slowly so the deck stays coherent
-# when a viewer sees every depth layer at once.
-_K_CLOUD = np.array(
+# Field modes: the ripple bands, the ribs that scallop their edges, two macro modes that thin
+# the deck into streaks, and a light wave that runs away from the sun.
+# The band vector gives about 3.5 ripples over the venue height, wide enough to read on a
+# sparse strand, and tilts them so they sink toward the sun side.
+_K_FIELD = np.array(
     [
-        (2.0, 13.0, 0.35),
-        (9.0, 16.0, -0.30),
-        (2.8, 8.0, 0.25),
-        (6.0, 30.0, 0.50),
-        (17.0, 34.0, -0.45),
-        (2.6, 1.0, 0.60),
-        (4.6, -3.0, 0.50),
+        (6.0, 21.0, 1.0),
+        (23.0, 4.0, 9.0),
+        (1.9, 2.4, 0.8),
+        (-2.7, 4.1, -0.6),
+        (3.2, 2.2, 1.3),
     ],
     dtype=np.float32,
 )
-_F_CLOUD = np.array([0.055, -0.071, 0.044, 0.17, -0.21, -0.55, 0.038], dtype=np.float64)
-_O_CLOUD = np.array([0.2, 1.4, 2.9, 4.1, 5.3, 0.9, 3.6], dtype=np.float64)
+_F_FIELD = np.array([-0.120, 0.045, 0.023, -0.031, 0.42], dtype=np.float64)
+_O_FIELD = np.array([0.2, 1.4, 2.9, 4.1, 0.9], dtype=np.float64)
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray | float:
@@ -230,42 +231,44 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     y01: np.ndarray = topo["y01"]
     pos, col, (b_lo, b_hi, lining, stars_w, rays_w) = _evening(t64, hour)
 
-    # ── 1. Rippled cloud deck ────────────────────────────────────────────────────────────────
+    # ── 1. Ripple bands: u runs 0 -> 1 from the lower edge of one ripple to the next ────────────
     pc: np.ndarray = topo["pc"]
     warp = np.cos(pc @ _K_WARP.T + _mod2pi(t64, _F_WARP, _O_WARP)[None, :]) @ _U_WARP
-    octs = np.cos((pc + warp) @ _K_CLOUD.T + _mod2pi(t64, _F_CLOUD, _O_CLOUD)[None, :])
-    macro = 0.45 * octs[:, 0] + 0.30 * octs[:, 1] + 0.25 * octs[:, 2] + 0.22 * octs[:, 6]
-    ripple = 0.60 * octs[:, 3] + 0.40 * octs[:, 4]
-    # Height above the horizon, tilted so the fire climbs higher on the sun side.
-    elev = y01 - np.float32(0.16) * np.clip(topo["sun_h"], -1.2, 1.2)
-    field = macro + 0.42 * ripple + np.float32((cover - 0.5) * 0.9)
-    cloud = _smoothstep(0.0, 0.18, field)
-    core = _smoothstep(0.12, 0.50, field)
-    crest = 0.5 + 0.5 * ripple
+    fld = (pc + warp) @ _K_FIELD.T + _mod2pi(t64, _F_FIELD, _O_FIELD)[None, :]
+    rib = np.cos(fld[:, 1])
+    macro = 0.55 * np.cos(fld[:, 2]) + 0.45 * np.cos(fld[:, 3])
+    deck = _smoothstep(-0.60, 0.20, macro + np.float32((cover - 0.5) * 1.2))
+    u = np.mod((fld[:, 0] + 0.55 * rib) * np.float32(1.0 / _TWO_PI), np.float32(1.0))
+    x = u / (0.26 + 0.46 * deck)
+    under = _smoothstep(0.0, 0.05, u) * _smoothstep(0.0, 0.25, deck)
+    cloud = under * (1.0 - _smoothstep(0.80, 1.0, x))
+    # Heat is 1 at the lower edge of a ripple, where the low sun strikes it, and 0 at its top.
+    heat = 1.0 - _smoothstep(0.04, 0.86, x)
 
-    # ── 2. Lit band: above the terminator only the densest streak cores still catch light ────
+    # ── 2. Light: a terminator in height, tilted so the fire climbs higher on the sun side ──────
+    elev = y01 - np.float32(0.26) * np.clip(topo["sun_h"], -1.2, 1.2)
     breath = 0.05 * math.sin(math.fmod(t64 * 0.047, _TWO_PI))
-    reach = np.float32(b_hi + breath) - elev + 0.30 * (0.7 * macro + 0.5 * ripple)
-    in_band = _smoothstep(b_lo - 0.12, b_lo + 0.12, elev + 0.10 * octs[:, 1]) * _smoothstep(-0.18, 0.18, reach)
-    lit = in_band * (1.0 - np.float32(0.92 * lining) * core)
+    reach = np.float32(b_hi + breath) - elev + 0.10 * rib
+    in_band = _smoothstep(b_lo - 0.12, b_lo + 0.12, elev) * _smoothstep(-0.16, 0.16, reach)
+    # A backlit deck (Golden Hour) keeps only a thin lining of light on each ripple.
+    glow = in_band * np.power(heat, np.float32(1.0 + 2.5 * lining))
 
-    # ── 3. Sky gaps, shadowed cloud and under-lit cloud, composed by occlusion ───────────────
+    # ── 3. Sky gaps, shadowed cloud and under-lit cloud, composed by occlusion ──────────────────
     sky = _ramp(np.clip(elev, 0.0, 1.0), _SKY_STOPS, col[0:5])
     sky *= (1.0 - np.float32(0.20) * _smoothstep(0.0, 0.5, elev))[:, None]
 
     lo_edge = max(float(b_lo), 0.0)
     u_lit = np.clip((elev - lo_edge) / max(0.2, min(float(b_hi), 1.0) - lo_edge), 0.0, 1.0)
-    wave = 0.86 + 0.14 * octs[:, 5]
-    lit_rgb = _ramp(u_lit, _LIT_STOPS, col[6:9]) * ((0.35 + 0.65 * crest) * wave)[:, None]
-    hot = (_smoothstep(0.38, 0.62, crest) * np.clip(0.60 + 0.60 * (1.0 - u_lit), 0.0, 1.0))[:, None]
+    lit_rgb = _ramp(u_lit, _LIT_STOPS, col[6:9]) * ((0.38 + 0.62 * glow) * (0.84 + 0.16 * np.cos(fld[:, 4])))[:, None]
+    hot = (_smoothstep(0.68, 0.94, glow) * np.clip(0.55 + 0.60 * (1.0 - u_lit), 0.0, 1.0))[:, None]
     lit_rgb = lit_rgb * (1.0 - hot) + col[9][None, :] * hot
     lit_rgb *= np.float32(0.75 + 0.65 * fire)
 
-    # A dark seam at each edge keeps warm and cool from averaging to grey.
-    shadow_rgb = col[5][None, :] * (1.0 - 0.55 * core)[:, None]
-    cloud_rgb = shadow_rgb * (1.0 - lit)[:, None] + lit_rgb * lit[:, None]
+    lit = _smoothstep(0.0, 0.26, glow)
+    cloud_rgb = col[5][None, :] * (1.0 - lit)[:, None] + lit_rgb * lit[:, None]
     rgb = sky * (1.0 - cloud)[:, None] + cloud_rgb * cloud[:, None]
-    rgb *= ((1.0 - 1.2 * lit * (1.0 - lit) * cloud) * (1.0 - 3.2 * cloud * (1.0 - cloud)))[:, None]
+    # A dark seam under each ripple keeps the gold edge and the blue gap from averaging to grey.
+    rgb *= (1.0 - 3.2 * under * (1.0 - under))[:, None]
 
     # ── 4. Sun orb and crepuscular rays fanning from it ──────────────────────────────────────
     alt = _sun_altitude(pos)
