@@ -2271,33 +2271,84 @@ def solve_anchored_patch_3d(
             continue
         K = _K_from_intrinsics(vo.intrinsics)
         dist = _dist_from_intrinsics(vo.intrinsics)
-        obj_p = np.array([existing_measured[g] for g in matches], dtype=np.float64)
-        img_p = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
+        all_obj = np.array([existing_measured[g] for g in matches], dtype=np.float64)
+        all_img = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
         thresh = 20.0 if vo.intrinsics.source == "estimated_fov" else 10.0
-        ok, rv, tv, inl = cv2.solvePnPRansac(
-            obj_p, img_p, K, dist, iterationsCount=400, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
-        )
-        if not ok or inl is None or len(inl) < 8:
-            continue
-        inl_idx = inl.ravel()
-        ok2, rv2, tv2 = cv2.solvePnP(
-            obj_p[inl_idx], img_p[inl_idx], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        rv_f = rv2.ravel() if ok2 else rv.ravel()
-        tv_f = tv2.ravel() if ok2 else tv.ravel()
-        proj_chk, _ = cv2.projectPoints(obj_p[inl_idx], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
-        errs = np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inl_idx], axis=1)
         max_med = 10.0 if vo.intrinsics.source == "estimated_fov" else 6.5
-        if float(np.median(errs)) > max_med:
+
+        # Two-stage quality-first PnP: clean multi-pixel anchors first, then re-evaluate all matches
+        raw_subsets = [
+            [i for i, g in enumerate(matches) if vo.detections[g][0].psf_sigma > 0.55],
+            [i for i, g in enumerate(matches) if vo.detections[g][0].psf_sigma > 0.55 and vo.detections[g][0].hamming_dist == 0],
+            list(range(len(matches))),
+        ]
+        seen_subsets: set[tuple[int, ...]] = set()
+        best: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+        for sub_pos, sub_idx in enumerate(raw_subsets):
+            if len(sub_idx) < 8:
+                continue
+            key = tuple(sub_idx)
+            if key in seen_subsets:
+                continue
+            seen_subsets.add(key)
+
+            sub_obj = all_obj[sub_idx]
+            sub_img = all_img[sub_idx]
+            ok, rv, tv, inl = cv2.solvePnPRansac(
+                sub_obj, sub_img, K, dist, iterationsCount=2000, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
+            )
+            if not ok or inl is None or len(inl) < 8:
+                continue
+            inl_sub = inl.ravel()
+            ok2, rv2, tv2 = cv2.solvePnP(
+                sub_obj[inl_sub], sub_img[inl_sub], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+            )
+            rv_f = rv2.ravel() if ok2 else rv.ravel()
+            tv_f = tv2.ravel() if ok2 else tv.ravel()
+
+            proj_all, _ = cv2.projectPoints(all_obj, rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+            errs_all = np.linalg.norm(proj_all.reshape(-1, 2) - all_img, axis=1)
+            full_inl = np.flatnonzero(errs_all <= thresh)
+            if len(full_inl) < 8:
+                continue
+
+            ok3, rv3, tv3 = cv2.solvePnP(
+                all_obj[full_inl],
+                all_img[full_inl],
+                K,
+                dist,
+                rv_f.reshape(3, 1),
+                tv_f.reshape(3, 1),
+                useExtrinsicGuess=True,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if ok3:
+                rv_f = rv3.ravel()
+                tv_f = tv3.ravel()
+            proj_chk, _ = cv2.projectPoints(all_obj[full_inl], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+            errs = np.linalg.norm(proj_chk.reshape(-1, 2) - all_img[full_inl], axis=1)
+            med_err = float(np.median(errs))
+            if med_err > max_med:
+                continue
+
+            R_f, _ = cv2.Rodrigues(rv_f)
+            if enforce_world_gravity and vo.gravity_cam and len(vo.gravity_cam) == 3:
+                gc = np.asarray(vo.gravity_cam, dtype=np.float64)
+                gcn = float(np.linalg.norm(gc))
+                if gcn > 0.1:
+                    cand_gw = (R_f.T @ (gc / gcn)).ravel()
+                    if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, expected_g), -1.0, 1.0)))) > 30.0:
+                        continue
+
+            if best is None or (len(full_inl), -med_err) > (len(best[2]), -best[4]):
+                best = (rv_f, tv_f, full_inl, errs, med_err)
+            if sub_pos == 0 and len(full_inl) >= 40:
+                break
+
+        if best is None:
             continue
+        rv_f, tv_f, full_inl, errs, _ = best
         R_f, _ = cv2.Rodrigues(rv_f)
-        if enforce_world_gravity and vo.gravity_cam and len(vo.gravity_cam) == 3:
-            gc = np.asarray(vo.gravity_cam, dtype=np.float64)
-            gcn = float(np.linalg.norm(gc))
-            if gcn > 0.1:
-                cand_gw = (R_f.T @ (gc / gcn)).ravel()
-                if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, expected_g), -1.0, 1.0)))) > 30.0:
-                    continue
         anchored.append(vi)
         poses[vi] = (rv_f, tv_f)
         Ks[vi] = K
@@ -2306,7 +2357,7 @@ def solve_anchored_patch_3d(
         # Keep only tight inliers (<= 6.5 px calibrated / <= 12 px estimated_fov) as frozen anchors
         inlier_cut = 12.0 if vo.intrinsics.source == "estimated_fov" else 6.5
         anchor_inliers_by_view[vi] = [
-            (matches[int(idx_i)], 0) for idx_i, err_i in zip(inl_idx, errs) if float(err_i) <= inlier_cut
+            (matches[int(idx_i)], 0) for idx_i, err_i in zip(full_inl, errs) if float(err_i) <= inlier_cut
         ]
 
     if len(anchored) < 2:

@@ -464,3 +464,86 @@ def test_anchored_patch_auto_detects_moved_strand_and_new_controller():
     est_full = np.array([[full_by_gid[g].x, full_by_gid[g].y, full_by_gid[g].z] for g in common])
     gt_full = np.array([xyz_after[g] for g in common])
     assert _procrustes_rmse(est_full, gt_full) < 0.025
+
+
+def test_anchored_patch_survives_single_pixel_noise_flood():
+    """Verify two-stage quality-first PnP in solve_anchored_patch_3d anchors cleanly even when
+    true multi-pixel anchor LEDs (<10% of matches) are drowned in 1-pixel false-decode specks.
+    """
+    from ledmap.mapping.reconstruct import solve_anchored_patch_3d
+
+    rng = np.random.default_rng(2026)
+    n_base = 380
+    t = np.linspace(0.0, 1.0, n_base)
+    xyz_base = np.column_stack([
+        -1.2 + 2.4 * t,
+        -0.7 * np.sin(5.0 * t) + 0.25 * (t - 0.5),
+        0.25 * np.cos(7.0 * t),
+    ])
+    table_base = [
+        LEDDescriptor(global_id=i, controller_id="c1", controller_name="Tree", led_index=i)
+        for i in range(n_base)
+    ]
+    center = np.array([0.0, 0.0, 0.0])
+    v1 = _make_camera_view("r1:cA", "round_001", "cA", np.array([-1.4, 0.1, 3.8]), center, xyz_base, list(range(n_base)), rng, noise_px=0.25)
+    v2 = _make_camera_view("r1:cB", "round_001", "cB", np.array([1.4, -0.1, 3.7]), center, xyz_base, list(range(n_base)), rng, noise_px=0.25)
+    r1 = ScanRound(round_id="round_001", label="R1", mode="ternary_ecc", created_at=1.0, views=[v1, v2])
+    base_map = solve_multi_round_3d([r1], table_base, interpolate_occluded=False)
+    assert base_map.measured_count >= 350
+
+    solved_base = {l.global_id: np.array([l.x, l.y, l.z]) for l in base_map.leds if l.source == "measured"}
+    base_gids = sorted(solved_base.keys())
+    true_anchor_gids = base_gids[::14][:25]  # 25 true anchors
+    noise_gids = [g for g in base_gids if g not in set(true_anchor_gids)][:350]
+
+    n_new = 12
+    t_new = np.linspace(0.0, 1.0, n_new)
+    s_new = np.column_stack([-0.5 + 1.0 * t_new, -0.3 + 0.7 * t_new, 0.25 + 0.12 * np.sin(3.0 * t_new)])
+    xyz_full = np.vstack([np.array([solved_base.get(i, xyz_base[i]) for i in range(n_base)]), s_new])
+    table_after = table_base + [
+        LEDDescriptor(global_id=n_base + i, controller_id="c2", controller_name="NewBox", led_index=i)
+        for i in range(n_new)
+    ]
+    new_gids = list(range(n_base, n_base + n_new))
+
+    def _noisy_patch_view(vid: str, cid: str, pos: np.ndarray) -> ViewObservations:
+        vo = _make_camera_view(vid, "round_002", cid, pos, center, xyz_full, true_anchor_gids + new_gids, rng, noise_px=0.25)
+        for cands in vo.detections.values():
+            cands[0].psf_sigma = 1.5
+        for ng in noise_gids:
+            vo.detections[ng] = [
+                Candidate2D(
+                    u=float(rng.uniform(0.0, 1920.0)),
+                    v=float(rng.uniform(0.0, 1080.0)),
+                    score=0.72,
+                    snr=40.0,
+                    hamming_dist=1,
+                    margin=0.11,
+                    psf_sigma=0.5,
+                    peak_intensity=140.0,
+                )
+            ]
+        return vo
+
+    vp1 = _noisy_patch_view("r2:cA", "cA", np.array([-1.4, 0.15, 3.5]))
+    vp2 = _noisy_patch_view("r2:cB", "cB", np.array([1.5, -0.05, 3.3]))
+    r2 = ScanRound(round_id="round_002", label="R2 Noisy Patch", mode="patch_update", created_at=2.0, views=[vp1, vp2])
+
+    res = solve_anchored_patch_3d(
+        base_map,
+        [(2, r2)],
+        table_after,
+        valid_from_round={},
+        enforce_world_gravity=False,
+    )
+    assert res is not None, "Two-stage PnP should anchor even when <7% of matches are true multi-pixel LEDs"
+    patched_map, info = res
+    assert info["anchored_views"] == 2
+    assert info["newly_mapped"] >= 10, f"Expected >=10 newly mapped LEDs, got {info}"
+    by_gid = {l.global_id: l for l in patched_map.leds}
+    new_errs = [
+        float(np.linalg.norm(np.array([by_gid[g].x, by_gid[g].y, by_gid[g].z]) - xyz_full[g]))
+        for g in new_gids
+        if by_gid[g].source == "measured"
+    ]
+    assert len(new_errs) >= 10 and max(new_errs) < 0.03
