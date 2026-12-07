@@ -1,22 +1,22 @@
-"""Sound Bath — the venue rings like a struck singing bowl and two gongs.
+"""Sound Bath — the venue rings like a struck singing bowl and two gongs, seen as a rainbow.
 
-Every constant below was measured from a guided meditation recording: a singing bowl that
+Every tone below was measured from a guided meditation recording: a singing bowl that
 rings under the voice, then a long gong bath.
 
 Physical model (all fields are continuous world-space 3D, no controller names):
-  - Three instruments sit in the venue: one bowl and two gongs. Each measured tone is a
-    standing wave of spherical shells around its instrument. A higher pitch has finer shells.
-  - The light is the power of the summed tones, |sum(A_i * exp(i * w_i * t))|^2. Shells never
-    travel. What moves is the beating between close tones, so the throb passes from one
-    region to the next while the nodes stay black and still.
-  - Each tone is one mode of its instrument, with lobes around a vertical axis. The bowl is a
-    split pair, cos(n*theta) and sin(n*theta), so its lobes throb in turn at the measured
-    beat. Every lobed mode has a node on its axis: a dark, still column inside the motion.
-  - Mallet strokes send one wide ring out from the gongs and lift the level, then decay.
-  - Four passages drift for ever: Bowl, Gong Rising (with a shimmer on the crests),
-    Deep Gong, and a Single Tone on black.
-  - Colour is a rainbow. The hue runs through the spectrum with distance from the instrument
-    and flows outward once a minute, so successive shells take successive colours.
+  - Colour is one ordered rainbow of nested bowls: the hue runs through the spectrum with
+    distance from the singing bowl at the foot of the venue and flows slowly outward.
+  - Brightness is the sound. Each measured tone is a wave of shells around its instrument,
+    and the light is the power of the summed tones, |sum(A_i * exp(i * w_i * t))|^2. Close
+    tones beat, so the glow passes from one region to the next.
+  - The high tones travel outward as luminous arcs with dim nodes between them. The low
+    tones stand still and swell the arcs brighter and dimmer.
+  - Each tone is one mode of its instrument, with lobes that turn slowly around a vertical
+    axis. Every lobed mode has a node on its axis: a still column inside the whirlpool.
+  - A mallet stroke sends one narrow ring out from the instrument. The ring pushes the colours
+    outward as it passes, so its crest is a bright band of the neighbouring colour.
+  - Four passages drift for ever: Bowl, Gong Rising (with glints on the crests), Deep Gong,
+    and a Single Tone as plain gliding arcs.
 """
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ import numpy as np
 
 NAME = "Sound Bath"
 DESCRIPTION = (
-    "Standing waves of a singing bowl and two gongs fill the venue: black nodes, rainbow "
-    "shells that throb at the beat between close tones, and slow mallet rings."
+    "A singing bowl and two gongs ring through the venue as nested bowls of rainbow light: "
+    "the glow beats between close tones, and each mallet stroke rolls a bright crest outward."
 )
 DEFAULTS = {
     "speed": 1.0,
@@ -66,8 +66,7 @@ _N_GROUPS = 4
 # (2.5 to 23 Hz) at one fortieth. Each instrument keeps the ratios between its beats.
 _GROUP_RATE = np.array([0.1, 0.1, 0.025, 0.025], dtype=np.float64)
 _POWER_GAIN = 2.0  # a lobed shell has a mean square of 1/4, so this centres the power on 1/2
-_AXIS_RADIUS = 0.45  # lobed modes fade to a node on their axis over this radius
-_GROUP_ORDER = (2, 0, 3, 1)  # paint low pitch first, finer shells occlude wider ones
+_AXIS_RADIUS = 0.30  # lobed modes fade to a node on their axis over this radius
 
 _GROUP = np.array([tone[0] for tone in _TONES])
 _HZ = np.array([tone[1] for tone in _TONES], dtype=np.float64)
@@ -76,9 +75,10 @@ _ONEHOT = (_GROUP[:, None] == np.arange(_N_GROUPS)[None, :]).astype(np.float32)
 _GROUP_LOW_HZ = np.array([_HZ[_GROUP == g].min() for g in range(_N_GROUPS)])
 # Phase rate of each tone against the lowest tone of its group, in rad/s.
 _BEAT_RAD = _TWO_PI * (_HZ - _GROUP_LOW_HZ[_GROUP]) * _GROUP_RATE[_GROUP]
-# Shell size follows pitch. Power bands repeat every half wavelength: one scale-free unit
-# for the 70.6 Hz tone and 0.2 for the 355 Hz tone, which still spans several LEDs.
-_K = (math.pi * _HZ / 70.6).astype(np.float32)
+# Shell size follows pitch, compressed so the finest shell still reads on a sparse strand.
+# Power bands repeat every half wavelength: one scale-free unit for the 70.6 Hz tone and
+# about 0.4 for the 355 Hz tone.
+_K = (math.pi * (_HZ / 70.6) ** 0.6).astype(np.float32)
 # How much each tone joins the beating. The two 212 Hz tones beat against the rest of the
 # cluster near 0.5 Hz even when slowed, so they mostly add steady power.
 _COHERENCE = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.3, 0.3], dtype=np.float32)
@@ -90,19 +90,19 @@ _SHELL_PHASE = np.array(
 # pairs are the cos and sin of one mode (n = 1 low, n = 2 high). Every gong partial has its
 # own lobe pattern, so a beat between two partials moves between sectors instead of
 # pulsing the whole venue. Lobe counts stay low so a sector spans several strands.
-_LOBES = np.array([1, 1, 2, 2, 0, 1, 1, 2, 1, 2, 1], dtype=np.float32)
+_LOBES = np.array([1, 1, 2, 2, 0, 1, 1, 2, 1, 2, 0], dtype=np.float32)
 _LOBE_PHASE = np.array(
     [0.0, math.pi / 2, 0.0, math.pi / 2, 0.0, 0.6, 0.0, 1.0, 2.2, 2.6, 4.0], dtype=np.float32
 )
-# Each instrument's lobe pattern turns once in 7, 10 and 13 minutes.
-_TURN_RAD = _TWO_PI / np.array([420.0, -600.0, 780.0], dtype=np.float64)
+# Each instrument's lobe pattern turns once in 100, 150 and 210 seconds.
+_TURN_RAD = _TWO_PI / np.array([100.0, -150.0, 210.0], dtype=np.float64)
 
-# Instrument centres in scale-free coordinates (y is up), each on a slow ellipse so the nodes
-# breathe. The bowl sits under the middle of the venue, gong A hangs above it and gong B
-# lies deep below, so the shells cross hanging strands as wide layers, not as thin stripes.
-_CENTER = np.array([(0.0, -0.90, 0.0), (-0.35, 1.25, -0.20), (0.40, -1.30, 0.30)], dtype=np.float32)
-_ORBIT_A = np.array([(0.10, 0.0, 0.0), (0.22, 0.10, 0.0), (0.0, 0.08, 0.22)], dtype=np.float32)
-_ORBIT_B = np.array([(0.0, 0.05, 0.10), (0.0, 0.0, 0.22), (0.22, 0.0, 0.0)], dtype=np.float32)
+# Instrument centres in scale-free coordinates (y is up), each on a slow ellipse so the shells
+# breathe. The bowl sits just under the middle of the venue, so its arcs curve around a
+# place the viewer can point at. Gong A hangs above it and gong B lies below.
+_CENTER = np.array([(0.0, -0.50, 0.0), (0.0, 0.85, 0.0), (0.0, -0.80, 0.0)], dtype=np.float32)
+_ORBIT_A = np.array([(0.08, 0.0, 0.0), (0.10, 0.06, 0.0), (0.0, 0.06, 0.10)], dtype=np.float32)
+_ORBIT_B = np.array([(0.0, 0.05, 0.08), (0.0, 0.0, 0.10), (0.10, 0.0, 0.0)], dtype=np.float32)
 _ORBIT_RAD = _TWO_PI / np.array([140.0, 190.0, -260.0], dtype=np.float64)
 _ORBIT_PHASE = np.array([0.0, 1.7, 3.9], dtype=np.float64)
 
@@ -111,23 +111,45 @@ _PASSAGE_AMPS = np.array(
     [
         [1.0, 1.0, 0.8, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # 0 Bowl
         [0.0, 0.0, 0.0, 0.0, 0.8, 1.0, 0.7, 0.6, 0.9, 1.0, 0.3],  # 1 Gong Rising
-        [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8],  # 2 Deep Gong
+        [0.0, 0.0, 0.0, 0.0, 1.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.8],  # 2 Deep Gong
         [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # 3 Single Tone
     ],
     dtype=np.float32,
 )
-# Scalars per passage: level, mallet strokes, shimmer.
+# Scalars per passage: level, mallet strokes, glints.
 _PASSAGE_SCALARS = np.array(
-    [[0.70, 0.0, 0.0], [1.00, 1.0, 1.0], [0.90, 1.0, 0.0], [0.80, 0.0, 0.0]], dtype=np.float32
+    [[0.85, 0.45, 0.35], [1.00, 1.0, 1.0], [0.95, 1.0, 0.25], [0.85, 0.0, 0.0]], dtype=np.float32
 )
-# Rainbow: each group's hue runs once through the spectrum per _HUE_SPAN units of distance
-# from its instrument and flows outward once per _HUE_SECONDS. The two groups of a passage
-# sit half a wheel apart, so fine shells contrast with the wide shells they cover.
-_HUE_SPAN = 0.7
-_HUE_SECONDS = 60.0
-_HUE_INSTRUMENT = np.array([0, 0, 2, 1])
-_GROUP_HUE = np.array([0.0, 0.5, 0.0, 0.5], dtype=np.float32)
-_HUE_CHANNEL = np.array([0.0, 2.0 / 3.0, 1.0 / 3.0], dtype=np.float32)
+# The high group of a passage (bowl high pair or gong cluster) draws the arcs: luminous shells
+# with thin dark nodes that travel outward at _RIPPLE_SPEED scale-free units per second. The
+# low group (bowl low pair or gong fundamentals) stands still and swells the arcs between
+# _SWELL_FLOOR and full brightness. The nodes keep a dim glow of _GLOW_FLOOR, so every
+# strand stays whole.
+_LOW_GROUPS = np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32)
+_SWELL_FLOOR = 0.35
+_GLOW_FLOOR = 0.22
+_RIPPLE_SPEED = 0.045
+_TRAVEL_RAD = -(math.pi * (_HZ / 70.6) ** 0.6) * _RIPPLE_SPEED * (1.0 - _LOW_GROUPS[_GROUP])
+_BODY_LO, _BODY_HI = 0.02, 0.50
+
+# Rainbow in linear light (controllers show realtime data without gamma correction), from
+# red through gold, emerald, aqua, blue and violet to magenta. The hue runs once through
+# it per _HUE_SPAN units of distance from the bowl and flows outward once per _HUE_SECONDS.
+_PALETTE = np.array(
+    [
+        (1.00, 0.00, 0.00), (1.00, 0.15, 0.00), (1.00, 0.45, 0.00), (1.00, 0.85, 0.00),
+        (0.50, 1.00, 0.00), (0.00, 1.00, 0.10), (0.00, 1.00, 0.55), (0.00, 0.55, 1.00),
+        (0.00, 0.12, 1.00), (0.25, 0.00, 1.00), (0.60, 0.00, 1.00), (1.00, 0.00, 0.60),
+    ],
+    dtype=np.float32,
+)
+_HUE_SPAN = 0.85
+_HUE_FLAT = np.array([0.6, 1.0, 0.6], dtype=np.float32)  # hue bands lie flatter than the arcs
+_HUE_SECONDS = 40.0
+_RING_PUSH = 0.25  # how far a stroke ring pushes the hue outward, in turns of the wheel
+_RING_SPEED = 0.18  # scale-free units per second: a crest takes about four seconds to cross a tree
+_RING_WIDTH = 0.10
+_TINT = 0.35  # how far a glint lightens its own hue toward white
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray | float:
@@ -141,9 +163,11 @@ def _mod2pi(t64: float, rates64: np.ndarray, offsets64: np.ndarray | float = 0.0
 
 
 def _rainbow(hue: np.ndarray) -> np.ndarray:
-    """Saturated hue wheel in linear light (controllers show realtime data without gamma)."""
-    k = np.mod(hue[..., None] + _HUE_CHANNEL, 1.0) * np.float32(6.0)
-    return np.clip(np.abs(k - 3.0) - 1.0, 0.0, 1.0) ** np.float32(2.2)
+    """Look the hue (in turns) up in the palette, blending between neighbour stops."""
+    x = np.mod(hue, 1.0) * np.float32(len(_PALETTE))
+    i = np.minimum(x.astype(np.intp), len(_PALETTE) - 1)
+    f = (x - i)[:, None]
+    return _PALETTE[i] * (1.0 - f) + _PALETTE[(i + 1) % len(_PALETTE)] * f
 
 
 def _hash01(m: float, salt: float) -> float:
@@ -168,8 +192,8 @@ def _build_topology(pts: np.ndarray, key: bytes) -> dict[str, Any]:
         for s0 in range(0, n, 512):
             blk = sq[s0 : s0 + 512, None] + sq[None, :] - 2.0 * (pts[s0 : s0 + 512] @ pts.T)
             counts[s0 : s0 + 512] = np.maximum(1.0, np.sum(blk < rad2, axis=1))
-        excess = np.maximum(1.0, counts / (2.5 * max(1.0, float(np.median(counts)))))
-        density_gain = np.clip(1.0 / np.sqrt(excess), 0.36, 1.0).astype(np.float32)
+        excess = np.maximum(1.0, counts / (1.5 * max(1.0, float(np.median(counts)))))
+        density_gain = np.clip(1.0 / np.sqrt(excess), 0.25, 1.0).astype(np.float32)
 
     rng = np.random.default_rng(20261206)
     idxs = np.flatnonzero(rng.random(n) < 0.14)
@@ -225,12 +249,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     amps, (level, strike_w, shimmer_w) = _passage(t64, pinned)
 
-    # ── 1. Standing shells: one amplitude field per tone, centred on its instrument ──────────
+    # ── 1. Shells: one amplitude field per tone, centred on its instrument ───────────────────
     orbit = _mod2pi(t64, _ORBIT_RAD, _ORBIT_PHASE)
     centers = _CENTER + _ORBIT_A * np.cos(orbit)[:, None] + _ORBIT_B * np.sin(orbit)[:, None]
     rel = p[:, None, :] - centers[None, :, :]
     dist = np.sqrt(np.sum(rel * rel, axis=2))
-    field = np.cos(dist[:, _INSTRUMENT] * _K[None, :] + _SHELL_PHASE[None, :])
+    field = np.cos(dist[:, _INSTRUMENT] * _K[None, :] + (_SHELL_PHASE + _mod2pi(t64, _TRAVEL_RAD))[None, :])
     theta = np.arctan2(rel[:, :, 2], rel[:, :, 0]) + _mod2pi(t64, _TURN_RAD)[None, :]
     axis = _smoothstep(0.0, _AXIS_RADIUS, np.hypot(rel[:, :, 0], rel[:, :, 2]))
     lobes = np.cos(theta[:, _INSTRUMENT] * _LOBES[None, :] + _LOBE_PHASE[None, :])
@@ -246,50 +270,52 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     loose = field2 @ (_ONEHOT * (amp2 * (1.0 - coh * coh))[:, None])
     total = amp2 @ _ONEHOT
     power = (re * re + im * im + loose) * (_POWER_GAIN / (total + 1e-6))
-    body = _smoothstep(0.30, 1.15, power)
+    body = _smoothstep(_BODY_LO, _BODY_HI, power)
     present = _smoothstep(0.0, 0.5, total)
-    flow = np.float32(math.fmod(t64 / _HUE_SECONDS, 1.0))
-    color = _rainbow(dist[:, _HUE_INSTRUMENT] / np.float32(_HUE_SPAN) + _GROUP_HUE[None, :] - flow)
+    w_low, w_high = present * _LOW_GROUPS, present * (1.0 - _LOW_GROUPS)
+    swell = body @ (w_low / (float(w_low.sum()) + 1e-6))
+    arcs = body @ (w_high / (float(w_high.sum()) + 1e-6))
+    p_low = float(w_low.max())
+    lum = (1.0 - np.float32(float(w_high.max())) * (1.0 - arcs)) * (1.0 - np.float32(p_low * (1.0 - _SWELL_FLOOR)) * (1.0 - swell))
+    lum = np.float32(_GLOW_FLOOR) + np.float32(1.0 - _GLOW_FLOOR) * lum
 
-    # ── 3. Compose by occlusion, low pitch first, so overlaps never add up to white ──────────
-    rgb = np.zeros((n, 3), dtype=np.float32)
-    for g in _GROUP_ORDER:
-        if present[g] < 1e-3:
-            continue
-        alpha = (present[g] * _smoothstep(0.08, 0.50, body[:, g]))[:, None]
-        rgb = rgb * (1.0 - alpha) + color[:, g, :] * (body[:, g, None] * alpha)
-
-    # ── 4. Mallet strokes: a level lift and one wide ring out from the gongs ─────────────────
+    # ── 3. Mallet strokes: a level lift and one narrow ring out from the sounding instruments ─
     lift = 0.0
     ring = np.zeros(n, dtype=np.float32)
+    wake = np.zeros(n, dtype=np.float32)
     stroke = strike_ctrl * float(strike_w)
     if stroke > 0.01:
-        gong_a, gong_b = float(amps[5]), float(amps[4])
-        share_a = np.float32(gong_a / (gong_a + gong_b + 1e-6))
+        energy = np.bincount(_INSTRUMENT, weights=amp2, minlength=3)
+        energy = (energy / (float(energy.max()) + 1e-6)).astype(np.float32)
         slot = math.floor(t64 / _STROKE_SECONDS)
         for m in (slot, slot - 1.0, slot - 2.0):
             age = t64 - (m + 0.35 * _hash01(m, 1.0)) * _STROKE_SECONDS
             if age <= 0.0:
                 continue
-            attack = float(_smoothstep(0.0, 0.6, age))
+            attack = float(_smoothstep(0.0, 0.8, age))
             lift += attack * math.exp(-age / 5.0)
-            reach = np.float32(0.45 * age)
-            wave = share_a * np.exp(-np.square((dist[:, 1] - reach) / 0.32)) + (1.0 - share_a) * np.exp(
-                -np.square((dist[:, 2] - reach) / 0.32)
-            )
-            ring += wave * np.float32(attack * math.exp(-age / 4.0))
-        rgb *= (np.float32(1.0 - 0.40 * stroke + 0.40 * stroke * lift) + np.float32(0.55 * stroke) * ring)[:, None]
+            gap = dist - np.float32(_RING_SPEED * age)
+            fade = np.float32(attack * math.exp(-age / 9.0))
+            ring += (np.exp(-np.square(gap / _RING_WIDTH)) @ energy) * fade
+            wake += (np.exp(-np.square((gap + 0.25) / 0.35)) @ energy) * fade  # just behind the crest
+        lum = lum * np.float32(1.0 - 0.32 * stroke + 0.20 * stroke * lift) + np.float32(stroke) * ring * (0.90 + 1.60 * lum)
+
+    # ── 4. Colour: one rainbow of nested bowls. A ring pushes the hue outward along its crest ──
+    flow = math.fmod(t64 / _HUE_SECONDS, 1.0)
+    hue_dist = np.sqrt(np.sum(np.square(rel[:, 0, :] * _HUE_FLAT), axis=1))
+    rgb = _rainbow(hue_dist / np.float32(_HUE_SPAN) - np.float32(flow) - np.float32(_RING_PUSH * stroke) * np.minimum(ring, 1.0))
+    rgb *= np.minimum(lum, np.float32(1.0))[:, None]
     rgb *= np.float32(level)
 
-    # ── 5. Shimmer: crests sparkle to full brightness in their own hue, most after a stroke ──
+    # ── 5. Glints: crests twinkle to full brightness and a lighter tint in a ring's wake ─────
     idxs: np.ndarray = topo["shimmer_idxs"]
     shimmer = shimmer_ctrl * float(shimmer_w)
     if shimmer > 0.01 and len(idxs) > 0:
         tw = 0.5 + 0.5 * np.sin(_mod2pi(t64, topo["shimmer_rad"], topo["shimmer_phase"]))
-        top = np.maximum(rgb[idxs].max(axis=1), np.float32(0.40))
-        crest = _smoothstep(0.40, 0.85, top)
-        s = tw * tw * crest * np.float32(min(1.0, 1.5 * shimmer)) * np.clip(0.35 + 0.65 * (lift + ring[idxs]), 0.0, 1.0)
-        rgb[idxs] *= (1.0 + s * (1.0 / top - 1.0))[:, None]
+        crest = _smoothstep(0.45, 0.90, lum[idxs])
+        s = tw * tw * crest * np.float32(min(1.0, 1.5 * shimmer)) * np.clip(0.30 + 0.40 * lift + 0.90 * wake[idxs], 0.0, 1.0)
+        rgb[idxs] *= (1.0 + s * (1.0 / np.maximum(lum[idxs], np.float32(0.45)) - 1.0))[:, None]
+        rgb[idxs] += (np.float32(level) - rgb[idxs]) * (np.float32(_TINT) * s)[:, None]
 
     # ── 6. Dense-cluster damping, hue-preserving contrast and a smooth dark floor ────────────
     rgb *= topo["density_gain"][:, None]

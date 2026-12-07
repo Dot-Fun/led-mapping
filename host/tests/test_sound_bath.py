@@ -128,15 +128,15 @@ def test_sound_bath_look_dither_timelessness_latency_and_sliders():
     # Every slowed beat stays far below the 3 Hz photosensitivity limit.
     assert float(np.max(np.abs(fn.__globals__["_BEAT_RAD"]))) / (2.0 * np.pi) < 1.0
 
-    # `passage` pins the four passages. Each one shows the whole rainbow in saturated hues, and
-    # the single tone keeps its black nodes.
+    # `passage` pins the four passages. The single tone is saturated arcs with dim nodes between
+    # them, and over one turn of the hue flow the whole rainbow passes through the venue.
     bowl, rising, deep, single = (fn(xyz, 300.0, {**params, "passage": v}, ctx) for v in (0.02, 0.34, 0.67, 1.0))
     for a, b in ((bowl, rising), (rising, deep), (deep, single)):
         assert not np.allclose(a, b, atol=8.0)
-    for frame in (bowl, rising, deep, single):
-        assert float(frame.max(axis=0).min()) >= 140.0  # red, green and blue all appear
-    assert float(single.min(axis=1).max()) == 0.0  # a pure hue always has one dark channel
-    assert float((single.max(axis=1) < 1.0).mean()) > 0.3  # nodes stay black
+    turn = np.stack([fn(xyz, ts, {**params, "passage": 1.0}, ctx) for ts in (300.0, 310.0, 320.0, 330.0)])
+    assert float(turn.max(axis=(0, 1)).min()) >= 140.0  # red, green and blue all appear
+    assert bool(np.all(single.min(axis=1) <= 0.25 * single.max(axis=1) + 1.0))  # saturated hues only
+    assert float((single.max(axis=1) < 40.0).mean()) > 0.15  # dim nodes between the arcs
     assert float(np.percentile(rising, 95)) >= 140.0
 
     # Dark-floor purity and frame-to-frame fluidity in every passage of the drifting cycle.
