@@ -128,13 +128,14 @@ def test_sound_bath_look_dither_timelessness_latency_and_sliders():
     # Every slowed beat stays far below the 3 Hz photosensitivity limit.
     assert float(np.max(np.abs(fn.__globals__["_BEAT_RAD"]))) / (2.0 * np.pi) < 1.0
 
-    # `passage` pins the four passages: bowl (amber and blue), gong rising, deep gong (red and
-    # violet, no green) and the single blue tone on black.
+    # `passage` pins the four passages. Each one shows the whole rainbow in saturated hues, and
+    # the single tone keeps its black nodes.
     bowl, rising, deep, single = (fn(xyz, 300.0, {**params, "passage": v}, ctx) for v in (0.02, 0.34, 0.67, 1.0))
     for a, b in ((bowl, rising), (rising, deep), (deep, single)):
         assert not np.allclose(a, b, atol=8.0)
-    assert float(single[:, 0].max()) == 0.0 and float(single[:, 2].max()) >= 140.0
-    assert float(deep[:, 1].max()) == 0.0 and float(deep[:, 0].max()) >= 140.0
+    for frame in (bowl, rising, deep, single):
+        assert float(frame.max(axis=0).min()) >= 140.0  # red, green and blue all appear
+    assert float(single.min(axis=1).max()) == 0.0  # a pure hue always has one dark channel
     assert float((single.max(axis=1) < 1.0).mean()) > 0.3  # nodes stay black
     assert float(np.percentile(rising, 95)) >= 140.0
 

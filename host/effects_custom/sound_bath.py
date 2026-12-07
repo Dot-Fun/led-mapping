@@ -13,8 +13,10 @@ Physical model (all fields are continuous world-space 3D, no controller names):
     split pair, cos(n*theta) and sin(n*theta), so its lobes throb in turn at the measured
     beat. Every lobed mode has a node on its axis: a dark, still column inside the motion.
   - Mallet strokes send one wide ring out from the gongs and lift the level, then decay.
-  - Four passages drift for ever: Bowl, Gong Rising (with a gold shimmer on the crests),
+  - Four passages drift for ever: Bowl, Gong Rising (with a shimmer on the crests),
     Deep Gong, and a Single Tone on black.
+  - Colour is a rainbow. The hue runs through the spectrum with distance from the instrument
+    and flows outward once a minute, so successive shells take successive colours.
 """
 from __future__ import annotations
 
@@ -26,8 +28,8 @@ import numpy as np
 
 NAME = "Sound Bath"
 DESCRIPTION = (
-    "Standing waves of a singing bowl and two gongs fill the venue: black nodes, copper, "
-    "magenta and blue shells that throb at the beat between close tones, and slow mallet rings."
+    "Standing waves of a singing bowl and two gongs fill the venue: black nodes, rainbow "
+    "shells that throb at the beat between close tones, and slow mallet rings."
 )
 DEFAULTS = {
     "speed": 1.0,
@@ -42,22 +44,21 @@ _PASSAGE_SECONDS = 150.0
 _STROKE_SECONDS = 10.6  # median gap between mallet strokes in the recording
 _STATE_KEY = "sound_bath_topo"
 
-# Measured tones: (group, pitch in Hz, instrument, color). Groups beat inside themselves:
+# Measured tones: (group, pitch in Hz, instrument). Groups beat inside themselves:
 # 0 bowl low pair, 1 bowl high pair, 2 gong fundamentals, 3 gong upper cluster.
-# Instruments: 0 bowl, 1 gong A, 2 gong B. Colors are linear light (controllers show
-# realtime data without gamma correction): low tones warm, high tones cool, no green.
+# Instruments: 0 bowl, 1 gong A, 2 gong B.
 _TONES = (
-    (0, 121.00, 0, (1.00, 0.32, 0.00)),
-    (0, 123.00, 0, (1.00, 0.32, 0.00)),
-    (1, 354.00, 0, (0.00, 0.20, 0.90)),
-    (1, 355.75, 0, (0.00, 0.20, 0.90)),
-    (2, 70.60, 2, (1.00, 0.00, 0.00)),
-    (2, 76.25, 1, (1.00, 0.13, 0.00)),
-    (3, 189.10, 1, (1.00, 0.00, 0.25)),
-    (3, 191.60, 1, (0.85, 0.00, 0.32)),
-    (3, 196.10, 1, (0.66, 0.00, 0.42)),
-    (3, 212.20, 1, (0.48, 0.00, 0.50)),
-    (3, 212.50, 2, (0.48, 0.00, 0.50)),  # third harmonic of gong B
+    (0, 121.00, 0),
+    (0, 123.00, 0),
+    (1, 354.00, 0),
+    (1, 355.75, 0),
+    (2, 70.60, 2),
+    (2, 76.25, 1),
+    (3, 189.10, 1),
+    (3, 191.60, 1),
+    (3, 196.10, 1),
+    (3, 212.20, 1),
+    (3, 212.50, 2),  # third harmonic of gong B
 )
 _N_GROUPS = 4
 # An LED may cross its full range in about half a second, so a full-depth throb must stay
@@ -71,7 +72,6 @@ _GROUP_ORDER = (2, 0, 3, 1)  # paint low pitch first, finer shells occlude wider
 _GROUP = np.array([tone[0] for tone in _TONES])
 _HZ = np.array([tone[1] for tone in _TONES], dtype=np.float64)
 _INSTRUMENT = np.array([tone[2] for tone in _TONES])
-_COLOR = np.array([tone[3] for tone in _TONES], dtype=np.float32)
 _ONEHOT = (_GROUP[:, None] == np.arange(_N_GROUPS)[None, :]).astype(np.float32)
 _GROUP_LOW_HZ = np.array([_HZ[_GROUP == g].min() for g in range(_N_GROUPS)])
 # Phase rate of each tone against the lowest tone of its group, in rad/s.
@@ -120,7 +120,14 @@ _PASSAGE_AMPS = np.array(
 _PASSAGE_SCALARS = np.array(
     [[0.70, 0.0, 0.0], [1.00, 1.0, 1.0], [0.90, 1.0, 0.0], [0.80, 0.0, 0.0]], dtype=np.float32
 )
-_C_SHIMMER = np.array([1.00, 0.66, 0.12], dtype=np.float32)
+# Rainbow: each group's hue runs once through the spectrum per _HUE_SPAN units of distance
+# from its instrument and flows outward once per _HUE_SECONDS. The two groups of a passage
+# sit half a wheel apart, so fine shells contrast with the wide shells they cover.
+_HUE_SPAN = 0.7
+_HUE_SECONDS = 60.0
+_HUE_INSTRUMENT = np.array([0, 0, 2, 1])
+_GROUP_HUE = np.array([0.0, 0.5, 0.0, 0.5], dtype=np.float32)
+_HUE_CHANNEL = np.array([0.0, 2.0 / 3.0, 1.0 / 3.0], dtype=np.float32)
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray | float:
@@ -131,6 +138,12 @@ def _smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray
 def _mod2pi(t64: float, rates64: np.ndarray, offsets64: np.ndarray | float = 0.0) -> np.ndarray:
     """Reduce phases modulo 2*pi in float64 so months of uptime lose no precision."""
     return np.mod(t64 * rates64 + offsets64, _TWO_PI).astype(np.float32)
+
+
+def _rainbow(hue: np.ndarray) -> np.ndarray:
+    """Saturated hue wheel in linear light (controllers show realtime data without gamma)."""
+    k = np.mod(hue[..., None] + _HUE_CHANNEL, 1.0) * np.float32(6.0)
+    return np.clip(np.abs(k - 3.0) - 1.0, 0.0, 1.0) ** np.float32(2.2)
 
 
 def _hash01(m: float, salt: float) -> float:
@@ -230,15 +243,13 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     im = field @ (_ONEHOT * (coh * amps * np.sin(phase))[:, None])
     amp2 = amps * amps
     field2 = field * field
-    steady = field2 @ (_ONEHOT * amp2[:, None])
     loose = field2 @ (_ONEHOT * (amp2 * (1.0 - coh * coh))[:, None])
     total = amp2 @ _ONEHOT
     power = (re * re + im * im + loose) * (_POWER_GAIN / (total + 1e-6))
     body = _smoothstep(0.30, 1.15, power)
     present = _smoothstep(0.0, 0.5, total)
-    color = (field2 @ (_ONEHOT[:, :, None] * (amp2[:, None] * _COLOR)[:, None, :]).reshape(len(_TONES), -1)).reshape(
-        n, _N_GROUPS, 3
-    ) / (steady[:, :, None] + 1e-6)
+    flow = np.float32(math.fmod(t64 / _HUE_SECONDS, 1.0))
+    color = _rainbow(dist[:, _HUE_INSTRUMENT] / np.float32(_HUE_SPAN) + _GROUP_HUE[None, :] - flow)
 
     # ── 3. Compose by occlusion, low pitch first, so overlaps never add up to white ──────────
     rgb = np.zeros((n, 3), dtype=np.float32)
@@ -270,14 +281,15 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         rgb *= (np.float32(1.0 - 0.40 * stroke + 0.40 * stroke * lift) + np.float32(0.55 * stroke) * ring)[:, None]
     rgb *= np.float32(level)
 
-    # ── 5. Shimmer: pale-gold sparkle on the brightest crests, strongest after a stroke ──────
+    # ── 5. Shimmer: crests sparkle to full brightness in their own hue, most after a stroke ──
     idxs: np.ndarray = topo["shimmer_idxs"]
     shimmer = shimmer_ctrl * float(shimmer_w)
     if shimmer > 0.01 and len(idxs) > 0:
         tw = 0.5 + 0.5 * np.sin(_mod2pi(t64, topo["shimmer_rad"], topo["shimmer_phase"]))
-        crest = _smoothstep(0.40, 0.85, rgb[idxs].max(axis=1))
-        s = (tw * tw * crest * np.float32(min(1.0, 1.5 * shimmer)) * np.clip(0.35 + 0.65 * (lift + ring[idxs]), 0.0, 1.0))[:, None]
-        rgb[idxs] = rgb[idxs] * (1.0 - s) + _C_SHIMMER[None, :] * s
+        top = np.maximum(rgb[idxs].max(axis=1), np.float32(0.40))
+        crest = _smoothstep(0.40, 0.85, top)
+        s = tw * tw * crest * np.float32(min(1.0, 1.5 * shimmer)) * np.clip(0.35 + 0.65 * (lift + ring[idxs]), 0.0, 1.0)
+        rgb[idxs] *= (1.0 + s * (1.0 / top - 1.0))[:, None]
 
     # ── 6. Dense-cluster damping, hue-preserving contrast and a smooth dark floor ────────────
     rgb *= topo["density_gain"][:, None]
