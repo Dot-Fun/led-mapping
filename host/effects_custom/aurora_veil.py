@@ -1,22 +1,27 @@
-"""Aurora Veil: the venue under one aurora curtain that never repeats.
+"""Aurora Veil: the venue under one aurora that never repeats.
 
 One scalar field drives the whole picture: the height of the curtain's lower hem, a nearly flat
-surface that tilts, folds and drifts upward. Colour is a function of height above the hem only: a
-white-hot crest on a full-drive band with a sharp lower edge, a glow above it in the body hue, then a
-deep body that darkens until the next hem. Every LED stays lit, so the strands never break.
+surface that tilts, folds and drifts upward. Brightness and hue depend on height above the hem only,
+and nothing has a hard edge: a soft lower border in an accent hue, a pale bright core, then a long
+tail that fades upward and turns through a third hue into the night colour. Every LED stays lit.
+
+Colour comes from a small colour engine, not a list of palettes. Hues are angles in OKLab, so equal
+steps look equal and tints keep their hue. The core hue turns round the whole wheel, and every 53 s a
+new harmony scheme (analogous, split-complementary, complementary, triadic) sets where the border
+and the tail sit against it. Dark tones take cool hues and the night is always deep blue to magenta. Hues only ever rotate, so no change passes through grey, and
+bright hues are driven lower so that every hue looks about equally light.
 
 Over that field:
-  * Folds and rays: the hem rolls from strand to strand, and the reach of the band above it varies
-    across the curtain as travelling waves.
-  * Glitter: single LEDs inside the bright band flare toward white.
-  * Tracing: one comet for each controller runs its wire end to end, a white head with a long bright tail.
-  * Breakup: a hush, then light climbs every strand behind a front that crosses the venue. It holds
-    as three zones with white rims that keep rolling: band colour at the foot and the crown, body between.
-  * A new sky enters from the ground with the next hem and climbs, so two skies never cross-fade.
+  * Breathing arcs and rays: each arc swells and fades on its own phase, and travelling rays make
+    neighbouring strands flare and dim.
+  * Glitter: single LEDs inside the bright core flare toward white.
+  * Shooting stars: a comet runs one controller's wire end to end. Now and then every wire gets one.
+  * Breakup: a hush, then light climbs every strand behind a front that crosses the venue and holds
+    as three zones in the three hues of the scheme, with pale rims that keep rolling.
 
-Nothing cycles. Folds use irrational frequency ratios, events and skies come from a hash of an
+Nothing cycles. Folds use irrational frequency ratios, events and schemes come from a hash of an
 unbounded slot counter, and the clock starts from wall time so a restart does not replay the opening.
-Palette values are linear light (the controllers run with gamma correction off).
+Output values are linear light (the controllers run with gamma correction off).
 """
 from __future__ import annotations
 
@@ -30,9 +35,9 @@ import numpy as np
 
 NAME = "Aurora Veil"
 DESCRIPTION = (
-    "One aurora curtain over the whole venue: a bright band with a sharp hem climbs through every strand "
-    "over a deep glowing body, comets of light run the wires, and now and then the sky breaks open and "
-    "light races to the crown. Six skies, hashed events and irrational rhythms, so no evening ever repeats."
+    "A living aurora over the whole venue: soft curtains of light climb through every strand, breathe and "
+    "fade, and their colours keep turning through harmony schemes built in a perceptual colour space. "
+    "Shooting stars run the wires, and now and then the sky breaks open. No evening ever repeats."
 )
 DEFAULTS = {
     "speed": 1.0,
@@ -45,12 +50,14 @@ _TWO_PI = 2.0 * math.pi
 _PHI = (1.0 + math.sqrt(5.0)) / 2.0
 _STATE_KEY = "aurora_veil_topo"
 _CLOCK_KEY = "aurora_veil_clock"
+_PAL_KEY = "aurora_veil_palette"
 _T0_ENV = "AURORA_VEIL_T0"  # pins the clock start so previews and tests are repeatable
 
 # Slot lengths in seconds. Their ratios are irrational, so the three schedules never line up twice.
-_SKY_S = 173.0
+_SCHEME_S = 53.0  # one harmony scheme
+_HUE_S = 419.0  # one turn of the core hue round the wheel
 _BREAK_S = 257.0
-_TRACE_S = 257.0 * _PHI
+_TRACE_S = 97.0 * _PHI
 _RISE_S = 20.0  # one arc spacing of upward drift
 
 # The folds give the hem a slow rolling surface: the band sits up to a fifth of an arc higher or
@@ -64,37 +71,97 @@ _A_FOLD = np.array([0.14, 0.10], dtype=np.float32)
 _K_RAY = np.array([[4.4, 1.3], [-2.9, 3.4]], dtype=np.float32)
 _W_RAY = np.array([0.8, 0.8 / math.sqrt(3.0)], dtype=np.float64)
 
-# Position inside one arc, 0 at the hem: trough, white-hot crest, band, band, glow, body, trough.
-# The band is the only thing at full drive in its own colour. Above it the body glows at full drive
-# in the body hue and fades, so the tail never mixes two hues into grey. Every LED stays lit.
-_STOPS = np.array([0.0, 0.05, 0.12, 0.30, 0.37, 0.68, 0.90, 1.0], dtype=np.float64)
+# Position inside one arc, 0 at the hem: soft lower border, pale bright core, long fading tail. The
+# level is height above the night level and is zero at both ends, so one arc melts into the next.
+_ARC_X = np.array([0.0, 0.07, 0.10, 0.13, 0.22, 0.45, 0.75, 1.0], dtype=np.float64)
+_ARC_LEVEL = np.array([0.0, 0.85, 1.0, 1.0, 1.0, 0.50, 0.14, 0.0], dtype=np.float64)
+_ARC_PALE = np.array([0.0, 0.3, 1.0, 0.25, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+_ARC_WHITE = np.array([0.0, 0.0, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)  # hides the hue step at 0.10
+_ARC_TAIL = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0], dtype=np.float64)  # share of the tail hue offset
+_NIGHT = 0.17
 _LUT_X = np.linspace(0.0, 1.0, 2048)
-_ROW_LO, _ROW_CREST, _ROW_RIM, _ROW_GLOW = 0, 1, 2, 4
-_X_GLOW = 0.37
-# Breakup rays over full scene height: a short foot in the band colour, a long body that brightens
-# upward, the band colour again at the crown, with a white rim on each of the two boundaries.
+_LVL = (np.interp(_LUT_X, _ARC_X, _ARC_LEVEL) * (1.0 - _NIGHT)).astype(np.float32)
+_DARK = 1.0 - np.interp(_LUT_X, _ARC_X, _ARC_LEVEL)
+_PAL = np.interp(_LUT_X, _ARC_X, _ARC_PALE)[:, None]
+_WHT = np.interp(_LUT_X, _ARC_X, _ARC_WHITE)[:, None]
+_TAIL = np.interp(_LUT_X, _ARC_X, _ARC_TAIL)
+_BORDER = _LUT_X < 0.10
+_TO_NIGHT = np.maximum(np.clip((_LUT_X - 0.75) / 0.25, 0.0, 1.0), 1.0 - np.clip(_LUT_X / 0.035, 0.0, 1.0))[:, None]
+# Dark tones take cool hues: a dim yellow or orange reads as olive or brown. Where the light is dim,
+# hues cross the yellow sector quickly and settle on orange-red or green.
+_DIM_SHIFT = np.interp(np.arange(720) * 0.5, [0.0, 30.0, 92.0, 108.0, 170.0, 360.0], [0.0, 0.0, -27.0, 27.0, 0.0, 0.0])
+# Breakup rays over full scene height: a short foot, a long body that brightens upward, a crown, with
+# a pale rim on each of the two boundaries.
 _RAY_STOPS = np.array([0.0, 0.12, 0.16, 0.20, 0.66, 0.70, 0.74, 1.0], dtype=np.float64)
 
-
-def _sky(rim, body_hi, body_lo) -> np.ndarray:
-    crest = tuple(0.45 * c + 0.55 for c in rim)
-    glow = tuple(c / max(body_hi) for c in body_hi)
-    return np.array([body_lo, crest, rim, rim, glow, body_hi, body_lo, body_lo], dtype=np.float32)
-
-
-# Each sky is one bright band colour over a body in one deep hue family. The six bodies are six
-# different families and the six bands six different colours. Sky slots alternate between the even
-# and the odd rows, so the same sky never comes twice in a row.
-_SKIES = np.stack(
+# Harmony schemes: where the lower border and the tail sit against the core hue, in degrees of
+# OKLab hue. The border is the small accent, the core and tail carry the picture.
+_SCHEMES = np.array(
     [
-        _sky((0.10, 1.00, 0.45), (0.00, 0.30, 0.38), (0.00, 0.16, 0.24)),  # Emerald: spring green on deep teal
-        _sky((1.00, 0.28, 0.42), (0.45, 0.00, 0.06), (0.26, 0.00, 0.07)),  # Rose: pink on wine red
-        _sky((0.35, 0.90, 1.00), (0.00, 0.08, 0.60), (0.00, 0.05, 0.36)),  # Sapphire: ice on deep blue
-        _sky((1.00, 0.50, 0.02), (0.22, 0.00, 0.53), (0.12, 0.00, 0.32)),  # Imperial: gold on violet
-        _sky((0.45, 0.50, 1.00), (0.48, 0.00, 0.42), (0.26, 0.00, 0.28)),  # Orchid: periwinkle on magenta
-        _sky((0.70, 1.00, 0.05), (0.00, 0.34, 0.08), (0.00, 0.20, 0.06)),  # Verdant: chartreuse on forest green
+        [-40.0, 40.0],  # analogous
+        [150.0, -150.0],  # split-complementary: how a real aurora sets pink and violet on green
+        [175.0, 35.0],  # complementary accent on an analogous tail
+        [120.0, -120.0],  # triadic
+        [-65.0, 65.0],  # wide analogous
     ]
 )
+_RGB_LMS = np.array([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566], [0.0883024619, 0.2817188376, 0.6299787005]])
+_LMS_LAB = np.array([[0.2104542553, 0.7936177850, -0.0040720468], [1.9779984951, -2.4285922050, 0.4505937099], [0.0259040371, 0.7827717662, -0.8086757660]])
+
+
+def _wheel(white: float, lightness: float) -> np.ndarray:
+    """720 colours at even steps of OKLab hue, as linear RGB.
+
+    Each is the most saturated light the LEDs can make at that hue, mixed with `white` parts of white.
+    Hues lighter than `lightness` are driven lower, so yellow and green do not outshine blue and red.
+    """
+    t = np.linspace(0.0, 6.0, 4320, endpoint=False)
+    rgb = np.clip(np.abs((t[:, None] + np.array([0.0, 4.0, 2.0])) % 6.0 - 3.0) - 1.0, 0.0, 1.0) * (1.0 - white) + white
+    lab = np.cbrt(rgb @ _RGB_LMS.T) @ _LMS_LAB.T
+    hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) % 360.0
+    rgb = rgb * np.minimum(1.0, (lightness / lab[:, 0]) ** 3)[:, None]  # OKLab lightness is the cube root of light
+    grid = np.arange(720) * 0.5
+    return np.stack([np.interp(grid, hue, rgb[:, c], period=360.0) for c in range(3)], axis=1)
+
+
+_VIVID = _wheel(0.0, 0.84)
+_PALE = _wheel(0.45, 0.93)
+
+
+def _at_hue(table: np.ndarray, deg: Any) -> np.ndarray:
+    """Colour of a hue angle (scalar or array), interpolated between table entries."""
+    u = np.asarray(deg, dtype=np.float64) % 360.0 * 2.0
+    i = np.floor(u).astype(np.intp)
+    f = (u - i)[..., None]
+    return table[i % 720] * (1.0 - f) + table[(i + 1) % 720] * f
+
+
+def _palette(tt: float, pin_hue: float | None) -> dict[str, np.ndarray]:
+    """This frame's colours: the arc table by position, and the role colours for the events."""
+    k = math.floor(tt / _SCHEME_S)
+    w = float(_ss(0.0, 14.0, tt - k * _SCHEME_S))
+    prev, cur = (_SCHEMES[int(_h01("scheme", j) * len(_SCHEMES))] for j in (k - 1, k))
+    fringe, tail = prev * (1.0 - w) + cur * w  # offsets rotate from one scheme to the next
+    core = pin_hue if pin_hue is not None else 360.0 * math.fmod(tt / _HUE_S, 1.0) + 25.0 * _wob(tt, 173.0)
+    hue = core + np.where(_BORDER, fringe, tail * _TAIL)
+    hue += _DIM_SHIFT[(hue % 360.0 * 2.0).astype(np.intp) % 720] * _DARK
+    # The night is always a deep blue, violet or magenta, the one nearest the end of the tail.
+    d = (hue[-1] - 270.0 + 180.0) % 360.0 - 180.0
+    night_hue = hue[-1] - d + 60.0 * math.sin(math.radians(d))
+    deep = _at_hue(_VIVID, night_hue)
+    night = deep * _NIGHT
+    col = _at_hue(_VIVID, hue) * (1.0 - _PAL) + _at_hue(_PALE, hue) * _PAL
+    col = col * (1.0 - _WHT) + _WHT
+    # Both ends of the arc melt into the night colour. Both are dim there, so a plain mix is safe.
+    col = col * (1.0 - _TO_NIGHT) + deep * _TO_NIGHT
+    return {
+        "col": col.astype(np.float32),
+        "night": night.astype(np.float32),
+        "core": _at_hue(_VIVID, core).astype(np.float32),
+        "fringe": _at_hue(_VIVID, core + fringe).astype(np.float32),
+        "tail": _at_hue(_VIVID, core + tail).astype(np.float32),
+        "pale": _at_hue(_PALE, core).astype(np.float32),
+    }
 
 
 def _ss(a: float, b: float, x: Any) -> Any:
@@ -217,9 +284,9 @@ def _build_topology(pts: np.ndarray, cids: tuple[str, ...] | None, lidx: np.ndar
         "crown": crown,
         "wire01": wire01,
         "wire_delay": wire_delay,
-        # Near its own strand's top the band turns into body glow, so it leaves each strand as one soft
-        # edge and never scatters into bright tips on the ragged tops.
-        "top_x": (np.float32(_X_GLOW) * (1.0 - _ss(0.04, 0.20, below_top))).astype(np.float32),
+        # Near its own strand's top the curtain is half as bright, so it never scatters into hot tips.
+        "top_gain": (0.5 + 0.5 * _ss(0.04, 0.20, below_top)).astype(np.float32),
+        "wire_id": cnum.astype(np.int64),
         "flat_idx": np.flatnonzero(flat > 0.01),
         "flat_w": flat[flat > 0.01],
         "jw_idx": jw_idx,
@@ -234,13 +301,6 @@ def _breakup(k: int, drama: float) -> tuple[float, float]:
     """Start time and strength (0 when skipped) of the breakup in slot k."""
     on = drama > 0.01 and _h01("break-on", k) < 0.35 + 0.65 * drama
     return (k + 0.20 + 0.45 * _h01("break", k)) * _BREAK_S, min(1.0, 0.35 + 0.9 * drama) if on else 0.0
-
-
-def _sky_ramp(k: int, pin: int) -> np.ndarray:
-    """Colours of sky slot k: a hashed pick from the even rows for even slots and the odd rows for odd ones."""
-    if pin >= 0:
-        return _SKIES[pin]
-    return _SKIES[2 * int(_h01("sky", k) * (len(_SKIES) // 2)) + k % 2]
 
 
 def _ramp(x: np.ndarray, stops: np.ndarray, colors: np.ndarray) -> np.ndarray:
@@ -259,7 +319,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     drama = float(np.clip(params.get("drama", DEFAULTS["drama"]), 0.0, 1.5))
     jewels = float(np.clip(params.get("jewels", DEFAULTS["jewels"]), 0.0, 1.5))
     palette = float(np.clip(params.get("palette", DEFAULTS["palette"]), 0.0, 1.0))
-    pin = min(len(_SKIES) - 1, int((palette - 0.015) / 0.985 * len(_SKIES))) if palette > 0.015 else -1
+    pin_hue = 360.0 * palette if palette > 0.015 else None
 
     state = getattr(ctx, "state", None) if ctx is not None else None
     t_local = float(t) * max(0.0, float(params.get("speed", 1.0)))
@@ -327,26 +387,35 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     x -= arc_i
     ray_phase = np.mod(tt * _W_RAY, _TWO_PI).astype(np.float32)
     r0, r1 = topo["ray_p"]
-    reach = np.float32(0.84) + np.float32(0.10) * (np.sin(r0 - ray_phase[0]) + np.sin(r1 - ray_phase[1]))
+    rays = np.sin(r0 - ray_phase[0]) + np.sin(r1 - ray_phase[1])
+    reach = np.float32(0.84) + np.float32(0.10) * rays
     if hush is not None:
-        # The hush collapses the band down onto its hem, so band and body never cross-fade to grey.
+        # The hush collapses each curtain down onto its hem.
         reach = reach * (1.0 - np.float32(0.95) * hush)
     x = np.minimum(x / reach, 1.0)
-    x = np.maximum(x, topo["top_x"])
 
-    # ── 2. Colour from the sky. A new sky enters from the ground with the next hem and climbs: each
-    # arc keeps the sky it was born under, so two skies meet only at the sharp hem and never cross-fade.
-    ks = math.floor(tt / _SKY_S)
-    sky = _sky_ramp(ks, pin)
-    rgb = _ramp(x, _STOPS, sky)
-    # Arcs born less than two rises into this slot still wear the last sky.
-    old = arc_i > (math.floor(tt / _RISE_S) - math.ceil(ks * _SKY_S / _RISE_S) - 2)
-    sky_old = _sky_ramp(ks - 1, pin) if pin < 0 and old.any() else None
-    if sky_old is not None:
-        rgb[old] = _ramp(x[old], _STOPS, sky_old)
+    # ── 2. Light and colour. Each arc breathes on its own phase and the rays make strands flare and
+    # dim. Both only scale the light above the night level, so they never shift a hue. Both stay
+    # shallow, because a warm core that fades far turns brown.
+    # The colour table moves slowly, so it is built 13 times a second and blended in between.
+    slot = math.floor(tt * 13.0)
+    cached = state.get(_PAL_KEY)
+    if cached is None or cached[0] != (slot, pin_hue):
+        nxt = _palette((slot + 1) / 13.0, pin_hue)
+        was = cached[2] if cached is not None and cached[0] == (slot - 1, pin_hue) else _palette(slot / 13.0, pin_hue)
+        cached = ((slot, pin_hue), was, nxt)
+        state[_PAL_KEY] = cached
+    mix = np.float32(tt * 13.0 - slot)
+    pal = {name: cached[1][name] * (1.0 - mix) + cached[2][name] * mix for name in cached[1]}
+    night = pal["night"]
+    ix = (x * np.float32(2047.0)).astype(np.intp)
+    breath = math.fmod(_TWO_PI * tt / 43.0 + 2.4 * math.floor(tt / _RISE_S), _TWO_PI)
+    gain = (np.float32(0.78) + np.float32(0.22) * np.sin(np.float32(breath) - np.float32(2.4) * arc_i)) * topo["top_gain"]
+    level = np.float32(_NIGHT) + _LVL[ix] * gain * (np.float32(0.85) + np.float32(0.075) * rays)
+    rgb = pal["col"][ix] * level[:, None]
     if hush is not None:
-        gone = np.reshape(hush * hush * hush, (-1, 1))  # the last sliver of band fades once it is under one LED
-        rgb = rgb * (1.0 - gone) + sky[_ROW_LO][None, :] * gone
+        gone = np.reshape(hush * hush * hush, (-1, 1))  # the last sliver of curtain fades once it is under one LED
+        rgb = rgb * (1.0 - gone) + night[None, :] * gone
     # Flat runs (ground lines, tent edges) never drop under 50% drive, so the base of the shape reads.
     fi = topo["flat_idx"]
     if len(fi) > 0:
@@ -354,26 +423,29 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         peak = np.maximum(np.maximum(base[:, 0], base[:, 1]), np.maximum(base[:, 2], np.float32(1e-3)))
         rgb[fi] = base * (1.0 + topo["flat_w"] * (np.maximum(1.0, 0.5 / peak) - 1.0))[:, None]
 
-    # ── 3. Tracing: one comet for each controller runs its wire end to end over the living sky ───
+    # ── 3. Shooting stars: a comet runs a controller's wire end to end over the living sky. Most
+    # passages pick one or two wires. One in four is a shower on every wire.
     calm = 1.0
     if trace_on:
+        shower = _h01("shower", kt) < 0.25
+        picked = _vhash01(topo["wire_id"] * 7919 + kt % 1_000_003) < (1.0 if shower else 0.25)
         ahead = topo["wire01"] - ((np.float32(tau_t) - topo["wire_delay"]) * np.float32(1.0 / 14.0) - np.float32(0.12))
-        env = np.float32(1.0 - _ss(28.0, 31.5, tau_t))
+        env = picked * np.float32(1.0 - _ss(28.0, 31.5, tau_t))
         tail = np.exp(np.minimum(ahead, 0.0) * np.float32(1.0 / 0.07)) * _ss(0.08, 0.0, ahead) * (np.float32(0.85) * env)
         # The tail lifts each LED toward full drive in its own hue, so it never mixes two colours.
         peak = np.maximum(rgb.max(axis=1), np.float32(1e-3))
         rgb *= (1.0 + tail * (1.0 / peak - 1.0))[:, None]
         rgb = np.maximum(rgb, (np.exp(-np.square(ahead * np.float32(1.0 / 0.035))) * env)[:, None])
-        calm = 1.0 - float(_ss(0.0, 3.0, tau_t)) * (1.0 - float(_ss(27.0, 31.0, tau_t)))
+        if shower:
+            calm = 1.0 - float(_ss(0.0, 3.0, tau_t)) * (1.0 - float(_ss(27.0, 31.0, tau_t)))
 
     # ── 4. Breakup: a hush, then light climbs every strand behind a front that crosses the venue ─
     if brk_near:
-        # Behind the climbing front each strand is one tall ray in the sky the breakup began under: band
-        # colour at the foot and the crown, a body that brightens upward between them, a white rim on
-        # both boundaries. The boundaries keep rolling sideways.
-        sky_b = _sky_ramp(math.floor(t_break / _SKY_S), pin)
-        rim, glow, crest = sky_b[_ROW_RIM], sky_b[_ROW_GLOW], sky_b[_ROW_CREST]
-        full = np.stack([rim, rim, crest, 0.45 * glow, glow, crest, rim, rim])
+        # Behind the climbing front each strand is one tall ray in the three hues of the scheme: the
+        # border hue at the foot, the core hue brightening upward, the tail hue at the crown, a pale
+        # rim on both boundaries. The boundaries keep rolling sideways.
+        rim, glow, crest = pal["core"], pal["core"], pal["pale"]
+        full = np.stack([pal["fringe"], pal["fringe"], crest, 0.45 * glow, glow, crest, pal["tail"], pal["tail"]])
         roll = np.float32(0.06) * np.sin(r0 - np.float32(math.fmod(0.8 * tau_b, _TWO_PI)))
         roll += np.float32(0.05) * np.sin(r1 + np.float32(math.fmod(0.5 * tau_b, _TWO_PI)))
         ray = _ramp(np.clip(h + roll, 0.0, 1.0), _RAY_STOPS, full)
@@ -395,12 +467,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         k64 = np.floor(u64)
         on = _vhash01(k64.astype(np.int64) * 7919 + topo["jw_seed"]) < 0.45
         xj = x[jw]
-        in_band = _ss(0.03, 0.07, xj) * (1.0 - _ss(0.24, 0.31, xj))
+        in_band = _ss(0.06, 0.11, xj) * (1.0 - _ss(0.24, 0.31, xj))
         twinkle = np.power(np.sin(np.pi * (u64 - k64)), 3.0).astype(np.float32) * on * in_band * np.float32(glitter)
-        tint = 0.3 * sky[_ROW_RIM] + 0.7
-        if sky_old is not None:
-            tint = np.where(old[jw, None], 0.3 * sky_old[_ROW_RIM] + 0.7, tint)
-        rgb[jw] = np.maximum(rgb[jw], tint * twinkle[:, None])
+        rgb[jw] = np.maximum(rgb[jw], (0.4 * pal["pale"] + 0.6)[None, :] * (twinkle * gain[jw])[:, None])
 
     # ── 6. Dense-cluster damping and a clean dark floor ─────────────────────────────────────────
     out = np.minimum(rgb * topo["gain255"], np.float32(255.0))

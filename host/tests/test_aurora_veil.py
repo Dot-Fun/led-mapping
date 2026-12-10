@@ -138,11 +138,11 @@ def test_look_dither_timelessness_latency_and_sliders(monkeypatch):
     xyz = ctx.xyz
     params = {**meta["defaults"], "_float32": True}
 
-    # Every LED stays lit (the silhouette never breaks), with a full-drive rim and no dither-band values.
+    # Every LED stays lit (the silhouette never breaks), with a bright core and no dither-band values.
     for ts in (20.0, 60.0, T_BREAKUP, 200.0, 355.0, 600.0, 735.0):
         rgb = fn(xyz, ts, params, ctx)
         assert float(rgb.max(axis=1).min()) >= 6.0
-        assert float(np.percentile(rgb.max(axis=1), 95)) >= 200.0 or ts in (T_BREAKUP - 6.0, 200.0)
+        assert float(np.percentile(rgb.max(axis=1), 95)) >= 100.0
         assert not ((rgb > 0.01) & (rgb < 6.0)).any()
         step = np.abs(fn(xyz, ts + DT, params, ctx) - rgb)
         assert float(np.percentile(step, 99)) <= TEMPORAL_LIMIT
