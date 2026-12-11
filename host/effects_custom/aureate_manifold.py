@@ -5,7 +5,7 @@ within a few LED pitches, bridges the gaps between islands, and measures everyth
 distance through that graph. Height counts more than plan distance, so fronts of light lie nearly
 level, the one direction that reads from outside on hanging strands.
 
-  * Indigo night lies over everything and never goes dark.
+  * Indigo night lies over everything. Nothing ever switches off or dims for an event.
   * Currents travel outward from a few wells: a pale rim, a body in teal to cyan, and a tail whose hue
     slides through blue into the night. Where the currents of two wells meet they fold into each
     other. The wells open and close over minutes, so the flow keeps reorganising.
@@ -15,8 +15,8 @@ level, the one direction that reads from outside on hanging strands.
     and a wake that runs through coral and rose to violet. Which currents are aureate follows the
     golden-ratio sequence, so they come neither evenly nor in clumps.
   * Gold sites are placed by greedy minimisation of a Riesz energy over graph distance, with a bonus
-    for bends and tips, so they never clump. A revelation hushes the light round one site, then a
-    gold ring with a white-gold edge spreads from it. Now and then every site answers in turn.
+    for bends and tips, so they never clump. In a revelation a gold ring with a white-gold edge
+    spreads from one site over the living scene. Now and then every site answers in turn.
 
 Nothing loops. Periods stand in golden-ratio ratios, events come from a hash of an unbounded slot
 counter and visit the sites in golden-ratio order, and the clock is wall time, so no evening and no
@@ -65,8 +65,11 @@ _T0_ENV = "AUREATE_MANIFOLD_T0"  # pins the clock start so previews and tests ar
 
 _LINK = 12.0  # graph link radius in LED pitches: wide enough that light crosses between near strands
 _LEVEL = 4.0  # height counts this much more than plan distance
-_WAVE_LEDS = 88.0  # one current, crest to crest, in pitches of path length: 22 LEDs up a strand
-_WAVE_S = 9.0  # seconds for a current to travel its own length
+# One current, crest to crest, in pitches of path length: 13 LEDs up a strand. A strand must hold about
+# three currents at once, or the whole venue brightens and dims together as they pass.
+_WAVE_LEDS = 52.0
+_WAVE_S = 10.0  # seconds for a current to travel its own length
+_BREATH = 0.07  # depth of the breathing, kept shallow so the venue never seems to dim
 _WELLS = 5
 _POOLS = 4
 _SITES = 13
@@ -77,15 +80,17 @@ _GRAND_S = 233.0  # slot length of the revelations that every site answers
 
 # Position inside one current, 0 at its leading edge: pale rim, bright body, a long tail, then night.
 # The tail does not only dim: its hue slides toward the indigo of the night.
-_U_X = np.array([0.0, 0.05, 0.10, 0.17, 0.32, 0.58, 0.90, 1.0])
+# Both ends meet at the same low level and the same hue, so a current never switches on or off: it swells
+# out of the night over a second and sinks back into it over several.
+_U_X = np.array([0.0, 0.10, 0.16, 0.24, 0.40, 0.65, 0.92, 1.0])
 _LUT_X = np.linspace(0.0, 1.0, 1024)
-_LVL = np.interp(_LUT_X, _U_X, [0.0, 0.85, 1.0, 0.97, 0.70, 0.46, 0.0, 0.0]).astype(np.float32)
+_LVL = np.interp(_LUT_X, _U_X, [0.10, 0.80, 1.0, 0.97, 0.70, 0.46, 0.14, 0.10]).astype(np.float32)
 _RIM = np.interp(_LUT_X, _U_X, [0.0, 0.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0]).astype(np.float32)
-_TAIL = np.interp(_LUT_X, _U_X, [0.0, 0.0, 0.0, 0.0, 0.45, 0.85, 1.0, 1.0]).astype(np.float32)
-# An aureate current: a gold crown on its rim, then a wake whose hue runs from gold through coral and
-# rose to violet and into the night. The wake leaves gold early, because dim gold is brown.
-_CROWN = np.interp(_LUT_X, [0.0, 0.03, 0.10, 0.15, 0.23, 1.0], [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]).astype(np.float32)
-_WAKE = (256.0 + 255.0 * np.interp(_LUT_X, [0.0, 0.12, 0.20, 0.30, 0.45, 0.70, 1.0], [0.0, 0.0, 0.25, 0.55, 0.85, 1.0, 1.0])).astype(np.float32)
+_TAIL = np.interp(_LUT_X, _U_X, [1.0, 0.0, 0.0, 0.0, 0.45, 0.85, 1.0, 1.0]).astype(np.float32)
+# An aureate current: its hue climbs out of the night through violet, rose and coral to a gold crown, then
+# runs back the same way in a long wake. It holds gold only at the bright crown, because dim gold is brown.
+_CROWN = np.interp(_LUT_X, [0.0, 0.05, 0.12, 0.26, 0.34, 1.0], [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]).astype(np.float32)
+_WAKE = (256.0 + 255.0 * np.interp(_LUT_X, [0.0, 0.04, 0.08, 0.12, 0.26, 0.33, 0.43, 0.60, 0.82, 1.0], [1.0, 0.55, 0.25, 0.0, 0.0, 0.25, 0.55, 0.85, 1.0, 1.0])).astype(np.float32)
 _RAMP = np.linspace(0.0, 1.0, 256)
 
 _GOLD = np.array([1.0, 0.56, 0.03], dtype=np.float32)
@@ -147,15 +152,15 @@ def _drift(tt: float, period_s: float, offset: float = 0.0) -> float:
     return 0.5 + 0.25 * (math.sin(_turn(tt, period_s, offset)) + math.sin(_turn(tt, period_s * _PHI, 2.4 * offset)))
 
 
-def _clock_start(state: dict[str, Any], t: float) -> tuple[float, float]:
-    """Wall-clock time of engine time zero, and the engine time at which this run started."""
+def _clock_start(state: dict[str, Any], t: float) -> float:
+    """Wall-clock time of engine time zero. A reload or restart picks the picture up where wall time now puts it."""
     clock = state.get(_CLOCK_KEY)
     if clock is None or t < clock[1] - 1.0:  # first frame, or the engine clock restarted from zero
         pin = os.environ.get(_T0_ENV)
-        clock = [float(pin) if pin is not None else time.time() - t, t, 0.0 if pin is not None else t]
+        clock = [float(pin) if pin is not None else time.time() - t, t]
         state[_CLOCK_KEY] = clock
     clock[1] = t
-    return clock[0], clock[2]
+    return clock[0]
 
 
 def _build_topology(pts: np.ndarray, key: bytes) -> dict[str, Any]:
@@ -218,21 +223,18 @@ def _build_topology(pts: np.ndarray, key: bytes) -> dict[str, Any]:
 
     counts = np.asarray(tree.query_ball_point(pts, 0.5 * rad, return_length=True), dtype=np.float32)
     excess = np.maximum(1.0, counts / (2.5 * max(1.0, float(np.median(counts)))))
-    near_site = [np.flatnonzero(d < _RING_LEDS * 1.3) for d in site_d]
+    near_site = [np.flatnonzero(d < _RING_LEDS + 8.0) for d in site_d]
 
     return {
         "key": key,
         "ref": None,
-        "first": wells[0].astype(np.float32),
-        "reach": float(wells[0].max()),
         # exp(-6 d) per well, so the soft minimum over wells is one product and one log a frame.
         # shortcut: distance saturates 100 currents from every well, raise the clip for venues that long.
         "well_exp": np.exp(-_SOFT * np.minimum(wells, 100.0)),
         "pool_exp": np.exp(-_SOFT * np.minimum(pools, 100.0)),
         "site_idx": near_site,
         "site_d": [d[i].astype(np.float32) for d, i in zip(site_d, near_site)],
-        "site_hush": [_ss(_RING_LEDS * 1.3, _RING_LEDS * 0.5, d[i]).astype(np.float32) for d, i in zip(site_d, near_site)],
-        "gain255": (np.clip(excess**-0.75, 0.22, 1.0) * np.float32(255.0))[:, None],
+        "gain255": (np.clip(1.0 / excess, 0.15, 1.0) * np.float32(255.0))[:, None],
     }
 
 
@@ -242,23 +244,23 @@ def _grand(k: int, revelation: float) -> tuple[float, bool]:
 
 
 def _events(tt: float, revelation: float, sites: int) -> tuple[list[tuple[int, float]], float]:
-    """Gold blooms alive at tt as (site, age in seconds), and how strongly a grand revelation holds the venue."""
+    """Gold rings alive at tt as (site, age in seconds), and how far a grand revelation draws the venue's breathing together."""
     out: list[tuple[int, float]] = []
-    hold = 0.0
+    together = 0.0
     k = math.floor(tt / _GRAND_S)
     for kg in (k - 1, k):
         t0, on = _grand(kg, revelation)
         if on and -8.0 < tt - t0 < 0.62 * sites + 19.5:
             # Every site answers, a golden-ratio step apart in the list, so each bloom lands far from the one before.
-            hold = float(_ss(-8.0, -1.0, tt - t0) * (1.0 - _ss(0.62 * sites + 5.5, 0.62 * sites + 19.5, tt - t0)))
+            together = float(_ss(-8.0, -1.0, tt - t0) * (1.0 - _ss(0.62 * sites + 5.5, 0.62 * sites + 19.5, tt - t0)))
             start = int(_h01("grand-site", kg) * sites)
             out += [((start + int(j * sites / _PHI + 0.5)) % sites, tt - t0 - 0.62 * j) for j in range(sites)]
-    if hold == 0.0:
+    if together == 0.0:
         kb = math.floor(tt / _BLOOM_S)
         for j in (kb - 1, kb):
             if revelation > 0.01 and _h01("bloom-on", j) < 0.25 + 0.6 * revelation:
                 out.append((int(math.fmod(j / _PHI, 1.0) * sites), tt - (j + 0.2 + 0.6 * _h01("bloom", j)) * _BLOOM_S))
-    return [(s, age) for s, age in out if -4.5 < age < 12.5], hold
+    return [(s, age) for s, age in out if 0.0 < age < 8.5], together
 
 
 def _soft_min(tt: float, table: np.ndarray, period_s: float, depth: float) -> np.ndarray:
@@ -281,9 +283,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     if state is None:
         state = {}
     t_local = float(t) * max(0.0, float(params.get("speed", 1.0)))
-    t_zero, t_first = _clock_start(state, t_local)
-    tt = t_local + t_zero
-    awake = t_local - t_first  # seconds since this run started
+    tt = t_local + _clock_start(state, t_local)
 
     topo = state.get(_STATE_KEY)
     if topo is None or topo["ref"] is not xyz:  # the engine passes one array per scene, so hashing every frame is waste
@@ -295,10 +295,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         topo["ref"] = xyz
 
     # ── Slow scalars: how full the currents are, how much violet, how closely regions breathe together ──
-    events, hold = _events(tt, revelation, len(topo["site_idx"]))
+    events, drawn = _events(tt, revelation, len(topo["site_idx"]))
     full = 0.65 + 0.35 * _drift(tt, 233.0, 0.1)
     violet = min(0.9, counterfield * (0.3 + 0.5 * _drift(tt, 181.0, 0.4)))
-    together = max(float(_ss(0.55, 0.95, _drift(tt, 127.0, 0.7))), hold)
+    together = max(float(_ss(0.55, 0.95, _drift(tt, 127.0, 0.7))), drawn)
 
     # ── Currents: distance to the nearest open well, and the position of each LED inside its current ──
     pool = _soft_min(tt, topo["pool_exp"], 163.0, 2.4)
@@ -311,12 +311,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     aureate = np.mod(np.float32(math.fmod(born / _PHI, 1.0)) + crest * np.float32(1.0 / _PHI), np.float32(1.0)) < 0.5 * revelation
     level = _LVL[ix]
     level = level * (np.float32(full) + np.float32(1.0 - full) * level)
-    if awake < 60.0:
-        # Waking: the night comes up first, then the currents reveal the venue outward from its heart.
-        level = level * _ss(0.0, 1.5, np.float32(awake / 40.0 * (topo["reach"] + 1.5)) - topo["first"])
     # Breathing spreads outward from the pools. When the venue breathes together, the lag closes.
     breath = np.cos(np.float32(_turn(tt, 13.0)) - np.float32(2.6 * (1.0 - together)) * pool)
-    level = level * (np.float32(0.84) + np.float32(0.16) * breath) * np.float32(1.0 - 0.45 * hold)
+    level = level * (np.float32(1.0 - _BREATH) + np.float32(_BREATH) * breath)
 
     # ── Colour: one ordered hue axis from the body hue through blue and indigo to the counterfield hue ──
     body_hue = 196.0 + 20.0 * math.sin(_turn(tt, 89.0))
@@ -331,34 +328,29 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     rgb = (vivid.take(hi, axis=0) * (1.0 - rim) + rim) * level[:, None]
     # The night under a pool takes the counterfield hue and glows a little more, so a pool reads as a place.
     night = (_NIGHT + (vivid[255] * np.float32(1.5 * _NIGHT_LEVEL) - _NIGHT) * _RAMP[:, None]).astype(np.float32)
-    rgb += night.take((side * np.float32(255.0)).astype(np.intp), axis=0) * (np.float32(min(1.0, 0.4 + awake / 20.0)) * (1.0 - np.float32(0.7) * level))[:, None]
+    rgb += night.take((side * np.float32(255.0)).astype(np.intp), axis=0) * (1.0 - np.float32(0.7) * level)[:, None]
 
     # ── Gold ────────────────────────────────────────────────────────────────────────────────────
     # The rim of an aureate current is gold at full drive with a white-gold core. Gold driven lower turns ochre.
     gold = aureate * _CROWN[ix] * np.minimum(np.float32(1.0), np.float32(2.0) * level)
     white = np.float32(0.6) * _RIM[ix] * gold
-    # Revelations: a hush round a site, then a gold ring with a white-gold edge spreads from it. The hush
-    # holds until the ring is gone, because a thinning ring over returning cyan reads as beige.
+    # Revelations: a gold ring with a white-gold edge spreads from a site, over the living scene. Nothing dims for it.
     if events:
-        hush = np.zeros(n, dtype=np.float32)
         soft = np.float32(0.07 * _RING_LEDS)
         for site, age in events:
             idx, d = topo["site_idx"][site], topo["site_d"][site]
-            hush[idx] = np.maximum(hush[idx], topo["site_hush"][site] * np.float32(_ss(-4.5, -0.5, age) * (1.0 - _ss(9.0, 12.5, age))))
-            if age > 0.0:
-                grow = min(1.0, age / 8.5)
-                front = np.float32(_RING_LEDS * (1.0 - (1.0 - grow) ** 1.5))  # quicker at first, then it settles
-                thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins to nothing, it never dims
-                # Edges stay soft while the ring is fast and sharpen as it slows, so its last sliver is brief:
-                # gold at part strength is ochre.
-                edge = np.float32(max(1.2, soft * (1.0 - grow) ** 0.25))
-                ring = _ss(front + edge, front - edge, d) * _ss(front - thick - 2.0 * edge, front - thick, d)
-                core = np.exp(-np.square((d - front + edge) / edge)) * np.float32(0.7 * (1.0 - _ss(0.5, 0.85, grow)))
-                if age < 3.0:
-                    core = np.maximum(core, _ss(2.0 * soft, 0.5 * soft, d) * np.float32(_ss(0.0, 0.7, age) * (1.0 - _ss(1.6, 3.0, age))))
-                white[idx] = np.maximum(white[idx], core)
-                gold[idx] = np.maximum(gold[idx], np.maximum(ring, core))
-        rgb = _NIGHT + (rgb - _NIGHT) * (1.0 - np.float32(0.85) * hush)[:, None]
+            grow = age / 8.5
+            front = np.float32(_RING_LEDS * (1.0 - (1.0 - grow) ** 1.5))  # quicker at first, then it settles
+            thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins to nothing, it never dims
+            # Edges stay soft while the ring is fast and sharpen as it slows, so its last sliver is brief:
+            # gold at part strength is ochre.
+            edge = np.float32(max(1.2, soft * (1.0 - grow) ** 0.25))
+            ring = _ss(front + edge, front - edge, d) * _ss(front - thick - 2.0 * edge, front - thick, d)
+            core = np.exp(-np.square((d - front + edge) / edge)) * np.float32(0.7 * (1.0 - _ss(0.5, 0.85, grow)))
+            if age < 3.0:
+                core = np.maximum(core, _ss(2.0 * soft, 0.5 * soft, d) * np.float32(_ss(0.0, 0.7, age) * (1.0 - _ss(1.6, 3.0, age))))
+            white[idx] = np.maximum(white[idx], core)
+            gold[idx] = np.maximum(gold[idx], np.maximum(ring, core))
     white, gold = white[:, None], gold[:, None]
     rgb = np.maximum(rgb * (1.0 - gold), (_GOLD * (1.0 - white) + _WHITE_GOLD * white) * gold)
 

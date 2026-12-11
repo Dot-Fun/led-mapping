@@ -24,7 +24,7 @@ DT = 1.0 / FPS
 TEMPORAL_LIMIT = KPI_GATES["temporal_p99_255_le"] * 38.0 / FPS
 T_BLOOM = 122.0  # with the clock pinned to 0 a single revelation starts at 119.8 s
 T_GRAND = 384.0  # and every site answers from 376.2 s
-T_AUREATE = 172.0  # the current born at 162 s is aureate, and no ring is alive
+T_AUREATE = 142.0  # an aureate current is crossing, and no ring is alive
 
 
 @pytest.fixture(autouse=True)
