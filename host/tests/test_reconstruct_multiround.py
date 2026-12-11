@@ -379,27 +379,28 @@ def test_fill_strip_gaps_drops_out_of_reach_lights_and_never_fills_between_them(
     from ledmap.mapping.reconstruct import _fill_strip_gaps
 
     table = (
-        [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Tree", led_index=i) for i in range(30)]
-        + [LEDDescriptor(global_id=30 + i, controller_id="c2", controller_name="OffCam", led_index=i) for i in range(30)]
+        [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Tree", led_index=i) for i in range(40)]
+        + [LEDDescriptor(global_id=40 + i, controller_id="c2", controller_name="OffCam", led_index=i) for i in range(60)]
     )
     # Real strip along X at a 0.03 step, with LEDs 12 and 13 hidden from every camera
     pts = {
-        i: (np.array([i * 0.03, 0.0, 0.0], dtype=np.float64), 4, 1.0, 0, 0.9) for i in range(30) if i not in (12, 13)
+        i: (np.array([i * 0.03, 0.0, 0.0], dtype=np.float64), 4, 1.0, 0, 0.9) for i in range(40) if i not in (12, 13)
     }
-    # Off-camera pin: 2-view false decodes a few positions apart but far apart in space
-    scattered = {2: (0.5, 0.4, 0.7), 5: (-0.4, -0.3, 1.1), 9: (0.9, 0.1, -0.6), 14: (0.1, 0.8, 0.3), 17: (-0.7, 0.5, -0.2)}
+    # Off-camera pin: 2-view false decodes far apart in space, in four clumps along the pin. The
+    # eight close steps agree with each other by luck (0.33 per position), which must prove nothing.
+    scattered = {i: (0.9 * k, 0.4 * (k % 2), 0.7) for k, i in enumerate([0, 3, 6, 11, 14, 17, 22, 25, 28, 33, 36, 39])}
     for idx, xyz in scattered.items():
-        pts[30 + idx] = (np.array(xyz, dtype=np.float64), 2, 3.0, 0, 0.5)
+        pts[40 + idx] = (np.array(xyz, dtype=np.float64), 2, 3.0, 0, 0.5)
     # A lone light with 3 views is corroborated and stays
-    pts[30 + 25] = (np.array([0.3, -0.6, 0.9], dtype=np.float64), 3, 1.0, 0, 0.8)
+    pts[40 + 50] = (np.array([0.3, -0.6, 0.9], dtype=np.float64), 3, 1.0, 0, 0.8)
 
     interpolated = _fill_strip_gaps(table, pts, {}, max_interp_gap=8)
 
     assert set(interpolated) == {12, 13}
     assert np.allclose(interpolated[12][0], [0.36, 0.0, 0.0]) and np.allclose(interpolated[13][0], [0.39, 0.0, 0.0])
-    assert all(30 + idx not in pts for idx in scattered)
-    assert 30 + 25 in pts
-    assert all(i in pts for i in range(30) if i not in (12, 13))
+    assert all(40 + idx not in pts for idx in scattered)
+    assert 40 + 50 in pts
+    assert all(i in pts for i in range(40) if i not in (12, 13))
 
 
 def test_anchored_patch_auto_detects_moved_strand_and_new_controller():
