@@ -248,9 +248,9 @@ def _events(tt: float, revelation: float, sites: int) -> tuple[list[tuple[int, f
     k = math.floor(tt / _GRAND_S)
     for kg in (k - 1, k):
         t0, on = _grand(kg, revelation)
-        if on and -8.0 < tt - t0 < 0.62 * sites + 16.0:
+        if on and -8.0 < tt - t0 < 0.62 * sites + 19.5:
             # Every site answers, a golden-ratio step apart in the list, so each bloom lands far from the one before.
-            hold = float(_ss(-8.0, -1.0, tt - t0) * (1.0 - _ss(0.62 * sites + 4.0, 0.62 * sites + 16.0, tt - t0)))
+            hold = float(_ss(-8.0, -1.0, tt - t0) * (1.0 - _ss(0.62 * sites + 5.5, 0.62 * sites + 19.5, tt - t0)))
             start = int(_h01("grand-site", kg) * sites)
             out += [((start + int(j * sites / _PHI + 0.5)) % sites, tt - t0 - 0.62 * j) for j in range(sites)]
     if hold == 0.0:
@@ -258,7 +258,7 @@ def _events(tt: float, revelation: float, sites: int) -> tuple[list[tuple[int, f
         for j in (kb - 1, kb):
             if revelation > 0.01 and _h01("bloom-on", j) < 0.25 + 0.6 * revelation:
                 out.append((int(math.fmod(j / _PHI, 1.0) * sites), tt - (j + 0.2 + 0.6 * _h01("bloom", j)) * _BLOOM_S))
-    return [(s, age) for s, age in out if -4.5 < age < 9.0], hold
+    return [(s, age) for s, age in out if -4.5 < age < 12.5], hold
 
 
 def _soft_min(tt: float, table: np.ndarray, period_s: float, depth: float) -> np.ndarray:
@@ -337,19 +337,23 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # The rim of an aureate current is gold at full drive with a white-gold core. Gold driven lower turns ochre.
     gold = aureate * _CROWN[ix] * np.minimum(np.float32(1.0), np.float32(2.0) * level)
     white = np.float32(0.6) * _RIM[ix] * gold
-    # Revelations: a hush round a site, then a gold ring with a white-gold edge spreads from it.
+    # Revelations: a hush round a site, then a gold ring with a white-gold edge spreads from it. The hush
+    # holds until the ring is gone, because a thinning ring over returning cyan reads as beige.
     if events:
         hush = np.zeros(n, dtype=np.float32)
         soft = np.float32(0.07 * _RING_LEDS)
         for site, age in events:
             idx, d = topo["site_idx"][site], topo["site_d"][site]
-            hush[idx] = np.maximum(hush[idx], topo["site_hush"][site] * np.float32(_ss(-4.5, -0.5, age) * (1.0 - _ss(4.5, 9.0, age))))
+            hush[idx] = np.maximum(hush[idx], topo["site_hush"][site] * np.float32(_ss(-4.5, -0.5, age) * (1.0 - _ss(9.0, 12.5, age))))
             if age > 0.0:
-                grow = min(1.0, age / 7.0)
+                grow = min(1.0, age / 8.5)
                 front = np.float32(_RING_LEDS * (1.0 - (1.0 - grow) ** 1.5))  # quicker at first, then it settles
                 thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins to nothing, it never dims
-                ring = _ss(front + soft, front - soft, d) * _ss(front - thick - 2.0 * soft, front - thick, d)
-                core = np.exp(-np.square((d - front + soft) / soft)) * np.float32(1.0 - _ss(0.5, 0.85, grow))
+                # Edges stay soft while the ring is fast and sharpen as it slows, so its last sliver is brief:
+                # gold at part strength is ochre.
+                edge = np.float32(max(1.2, soft * (1.0 - grow) ** 0.25))
+                ring = _ss(front + edge, front - edge, d) * _ss(front - thick - 2.0 * edge, front - thick, d)
+                core = np.exp(-np.square((d - front + edge) / edge)) * np.float32(0.7 * (1.0 - _ss(0.5, 0.85, grow)))
                 if age < 3.0:
                     core = np.maximum(core, _ss(2.0 * soft, 0.5 * soft, d) * np.float32(_ss(0.0, 0.7, age) * (1.0 - _ss(1.6, 3.0, age))))
                 white[idx] = np.maximum(white[idx], core)
