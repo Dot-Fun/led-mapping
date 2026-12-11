@@ -390,9 +390,25 @@ async def run_scan_round(
     if not led_table:
         raise RuntimeError("No WLED controllers selected.")
 
-    target_ids = active_global_ids if active_global_ids is not None else [d.global_id for d in led_table]
+    if active_global_ids is not None:
+        target_ids = active_global_ids
+    else:
+        active_cids = {c.id for c in controllers if c.online and c.selected and c.led_count > 0}
+        target_ids = [d.global_id for d in led_table if d.controller_id in active_cids] if active_cids else []
+        if not target_ids:
+            target_ids = [d.global_id for d in led_table]
     total_leds = led_table_capacity(led_table)
     settle_sec = max(0.03, settle_ms / 1000.0)
+
+    async def send_and_settle(frame_rgb: np.ndarray) -> None:
+        ddp.send_global_frame(controllers, led_table, frame_rgb)
+        if settle_sec >= 0.08:
+            first_wait = min(0.055, settle_sec * 0.35)
+            await asyncio.sleep(first_wait)
+            ddp.send_global_frame(controllers, led_table, frame_rgb)
+            await asyncio.sleep(max(0.01, settle_sec - first_wait))
+        else:
+            await asyncio.sleep(settle_sec)
 
     async def emit(stage: str, step: int, total: int, message: str) -> None:
         if on_progress:
@@ -407,9 +423,11 @@ async def run_scan_round(
                 }
             )
 
-    # 1. Dark baseline frame
+    # 1. Dark baseline frame (double-send blackout for Wi-Fi UDP drop immunity)
     ddp.blackout(controllers)
-    await asyncio.sleep(settle_sec + 0.08)
+    await asyncio.sleep(0.04)
+    ddp.blackout(controllers)
+    await asyncio.sleep(settle_sec + 0.04)
     dark_frames = await fleet.capture_all_enabled()
     if not dark_frames:
         raise RuntimeError("Failed to capture dark baseline frame from any camera.")
@@ -494,8 +512,7 @@ async def run_scan_round(
         for idx, (cname, col) in enumerate(cal_colors):
             frame_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
             frame_rgb[target_ids] = col
-            ddp.send_global_frame(controllers, led_table, frame_rgb)
-            await asyncio.sleep(settle_sec)
+            await send_and_settle(frame_rgb)
             cal_captures.append(await fleet.capture_all_enabled())
             await emit("preamble", 2 + idx, total_steps, f"Color calibration ({cname})")
 
@@ -505,8 +522,7 @@ async def run_scan_round(
             frame_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
             pat = codebook.frame_rgb_pattern(f_idx, brightness=brightness)
             frame_rgb[target_ids] = pat
-            ddp.send_global_frame(controllers, led_table, frame_rgb)
-            await asyncio.sleep(settle_sec)
+            await send_and_settle(frame_rgb)
             code_captures.append(await fleet.capture_all_enabled())
             await emit(
                 "coding",
@@ -604,8 +620,7 @@ async def run_scan_round(
                     frame_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
                     pat = phase_cb.frame_rgb_pattern(f_idx, brightness=phase_bri)
                     frame_rgb[phase_ids] = pat
-                    ddp.send_global_frame(controllers, led_table, frame_rgb)
-                    await asyncio.sleep(settle_sec)
+                    await send_and_settle(frame_rgb)
                     phase_caps.append(await fleet.capture_all_enabled())
                     rec_step += 1
                     await emit(

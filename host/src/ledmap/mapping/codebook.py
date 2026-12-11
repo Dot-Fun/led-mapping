@@ -59,12 +59,23 @@ class TernaryECCCodebook:
         self.r_parity = 3
         while ((3**self.r_parity - 1) // 2) < (self.k_data + self.r_parity):
             self.r_parity += 1
+        # Large-scene sphere-packing guard: keep Hamming-1 decoding balls <= 20% of 3^n_frames
+        # so background bokeh/halo overlap never floods false positive IDs on 2k+ LED setups.
+        if self.k_data >= 7:
+            while True:
+                n_tot = self.k_data + self.r_parity
+                fill_ratio = (n_leds * (1 + 2 * n_tot)) / float(3**n_tot)
+                if fill_ratio <= 0.20 or self.r_parity >= 6:
+                    break
+                self.r_parity += 1
         self.n_frames = self.k_data + self.r_parity
 
         # Build systematic parity-check matrix H = [A | I_r] where all columns are distinct in PG(r-1, 3)
         all_cols = _gf3_independent_columns(self.r_parity)
         identity_cols = [[1 if i == j else 0 for i in range(self.r_parity)] for j in range(self.r_parity)]
         a_cols = [c for c in all_cols if c not in identity_cols]
+        # Prefer high-weight columns first so every parity row mixes multiple data trits (never all-zero)
+        a_cols.sort(key=lambda c: (-sum(1 for x in c if x != 0), c))
         assert len(a_cols) >= self.k_data, "Insufficient parity columns"
         # A has shape (r_parity, k_data); for systematic codeword [d | p], H*[d; p] = 0 => p = (-A * d) mod 3
         A = np.array(a_cols[: self.k_data], dtype=np.int32).T  # (r_parity, k_data)
