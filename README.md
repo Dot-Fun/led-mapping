@@ -143,7 +143,7 @@ You shouldn't have to sprint back to a laptop between camera angles.
 - **Instant iPhone / Any-Phone Web Cam (zero install):** Click **Add Phone** in Studio's bottom dock and scan the **Instant Web Cam (HTTPS)** QR code (`https://<machine>.<tailnet>.ts.net/cam` over Tailscale Serve, or `https://<host-ip>:8443/cam` in opt-in LAN mode). Tap Start Camera and your phone joins the fleet immediately with live preview, gravity sensing, and field scan buttons.
 - **Android APK over Wi-Fi or USB:** Scan the `/install` QR code to download and install the native Camera2 APK, or plug in phones with USB debugging and run `./scripts/install-android.sh`. Rebuilding the APK lights up an amber **Update** button on connected Android phones for 1-tap Wi-Fi self-updates.
 - **Native iOS App (`ios-cam/`):** For manual exposure/ISO/focus lock on iPhones, open `ios-cam/LEDMapCam.xcodeproj` in Xcode (or run `./scripts/install-ios.sh --team <TEAM_ID>`).
-- **Trigger scans from the field:** Every phone (Safari Web Cam, Android, and iOS) exposes **SCAN ROUND**, **MAP** (holds unmapped LEDs RED, interpolated BLUE, measured OFF), **Undo**, and **FX** toggle—automatically locking controls across all phones while Studio is busy and playing start/complete voice cues.
+- **Trigger scans from the field:** Every phone (Safari Web Cam, Android, and iOS) exposes **SCAN ROUND**, **MAP** (holds unmapped LEDs RED, interpolated BLUE, measured OFF), **Undo**, and **FX** toggle—automatically locking controls across all phones while Studio is busy and playing start/complete voice cues. A scan waits until every camera is held steady before it flashes the first frame, and while a scan runs the scan button on every phone and in desktop Studio becomes **Cancel Scan**.
 
 ---
 

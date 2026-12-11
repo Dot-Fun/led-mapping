@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private var studioHostUrl: String? = null
     @Volatile
     private var studioBusy: Boolean = false
+    private var studioScanning: Boolean = false
     @Volatile
     private var localBusy: Boolean = false
     @Volatile
@@ -241,6 +242,12 @@ class MainActivity : AppCompatActivity() {
                 b.isEnabled = !locked
                 b.alpha = if (locked) 0.35f else 1.0f
             }
+            // While a scan runs, the scan button stays live and cancels it.
+            if (studioScanning) {
+                btnScan.isEnabled = true
+                btnScan.alpha = 1.0f
+            }
+            btnScan.text = if (studioScanning) "✕ CANCEL SCAN" else "⚡ SCAN ROUND"
         }
     }
 
@@ -334,6 +341,7 @@ class MainActivity : AppCompatActivity() {
                         val doneMsg = obj.optString("last_completion_message", "")
 
                         studioBusy = busy
+                        studioScanning = scanning
                         updateUiBusyState()
 
                         val prevWork = lastWorkSeq
@@ -382,6 +390,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerRemoteScan() {
+        if (studioScanning) {
+            val cancelHost = studioHostUrl ?: return
+            uiScope.launch { try { postJson("$cancelHost/api/scan/cancel", "{}") } catch (_: Throwable) {} }
+            return
+        }
         if (studioBusy || localBusy) return
         val host = studioHostUrl
         if (host == null) {

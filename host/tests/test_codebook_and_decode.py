@@ -1,11 +1,20 @@
 """Tests for DC-Balanced Ternary ECC Codebook and Decode-First multi-PSF optical decoding."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
+import pytest
 
 from ledmap.mapping.codebook import TernaryECCCodebook
-from ledmap.mapping.scanner import decode_camera_stack, detect_unexplained_diffused_pixels
+from ledmap.mapping.scanner import (
+    STEADY_MAX_SHIFT_FRAC,
+    camera_shift_fraction,
+    decode_camera_stack,
+    detect_unexplained_diffused_pixels,
+    wait_for_steady_cameras,
+)
 from ledmap.models import Candidate2D
 
 
@@ -146,3 +155,45 @@ def test_large_scene_codebook_avoids_hamming1_saturation_and_balances_parity():
     for i in range(len(sample)):
         dists = np.sum(cb.codes[i + 1 :] != sample[i], axis=1)
         assert int(np.min(dists)) >= 3
+
+
+def _textured_frame() -> np.ndarray:
+    rng = np.random.default_rng(0)
+    return cv2.GaussianBlur(rng.integers(0, 255, (480, 640, 3), dtype=np.uint8), (0, 0), 3)
+
+
+def test_camera_shift_fraction_separates_steady_from_moved():
+    frame = _textured_frame()
+    noisy = np.clip(frame + np.random.default_rng(1).normal(0, 4, frame.shape), 0, 255).astype(np.uint8)
+    assert camera_shift_fraction(frame, noisy) < STEADY_MAX_SHIFT_FRAC
+    assert camera_shift_fraction(frame, np.roll(frame, 12, axis=1)) == pytest.approx(12 / 640, abs=0.002)
+    assert camera_shift_fraction(frame, np.rot90(frame)) == float("inf")  # phone rotated between frames
+    assert camera_shift_fraction(np.zeros_like(frame), np.zeros_like(frame)) == 0.0  # nothing to measure
+
+
+async def test_wait_for_steady_cameras_waits_for_still_frames_then_times_out():
+    frame = _textured_frame()
+
+    class Fleet:
+        def __init__(self, shifts):
+            self.shifts = iter(shifts)
+
+        def get_enabled_cameras(self):
+            return [SimpleNamespace(id="cam", name="Pixel 6a")]
+
+        async def capture_all_enabled(self):
+            return {"cam": (np.roll(frame, next(self.shifts), axis=1), 0)}
+
+    waiting: list[str] = []
+    holds: list[int] = []
+
+    async def on_waiting(message: str) -> None:
+        waiting.append(message)
+
+    # Moving for two frame pairs, then still: the gate opens only on the still pair.
+    await wait_for_steady_cameras(Fleet([0, 20, 40, 40]), lambda: holds.append(1), on_waiting)
+    assert waiting == ["Waiting for Pixel 6a to hold steady..."] * 2
+    assert len(holds) == 4  # LEDs re-lit before every capture
+
+    with pytest.raises(RuntimeError, match="Pixel 6a still moving"):
+        await wait_for_steady_cameras(Fleet(range(0, 2000, 20)), lambda: None, on_waiting, timeout_sec=0.0)

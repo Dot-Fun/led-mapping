@@ -27,6 +27,7 @@ final class MainViewController: UIViewController {
     private var activeHttpPort: UInt16 = 8788
     private var studioHostUrl: String?
     private var studioBusy = false
+    private var studioScanning = false
     private var localBusy = false
     private var lastWorkSeq: Int?
     private var lastCompletionSeq: Int?
@@ -357,6 +358,12 @@ final class MainViewController: UIViewController {
             b.isEnabled = !locked
             b.alpha = locked ? 0.35 : 1.0
         }
+        // While a scan runs, the scan button stays live and cancels it.
+        if studioScanning {
+            btnScan.isEnabled = true
+            btnScan.alpha = 1.0
+        }
+        btnScan.setTitle(studioScanning ? "✕ CANCEL SCAN" : "⚡ SCAN ROUND", for: .normal)
     }
 
     @MainActor
@@ -425,6 +432,7 @@ final class MainViewController: UIViewController {
         let doneMsg = (obj["last_completion_message"] as? String) ?? ""
 
         studioBusy = busy
+        studioScanning = scanning
         updateUiBusyState()
 
         if let prevWork = lastWorkSeq {
@@ -468,6 +476,11 @@ final class MainViewController: UIViewController {
     // MARK: - Button Actions
 
     @objc private func onTapScan() {
+        if studioScanning {
+            guard let host = studioHostUrl else { return }
+            Task { _ = try? await postJson("\(host)/api/scan/cancel", body: [:]) }
+            return
+        }
         guard !studioBusy && !localBusy else { return }
         haptic.impactOccurred()
         guard let host = studioHostUrl else {

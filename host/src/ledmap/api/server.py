@@ -96,6 +96,7 @@ class AppState:
         self.studio_settings.active_project = self.project.name
         self.ws_clients: set[WebSocket] = set()
         self.scan_lock = asyncio.Lock()
+        self.scan_task: asyncio.Task | None = None
         self.scanning = False
         self.scan_progress: dict[str, Any] | None = None
         self.busy: bool = False
@@ -1947,12 +1948,33 @@ async def get_active_project(full: bool = False):
 
 @app.post("/api/scan/start")
 async def start_scan_round(req: ScanStartRequest):
+    # The scan runs as its own task so /api/scan/cancel can stop it without cancelling this request.
+    job = asyncio.create_task(_scan_round_job(req))
+    try:
+        return await job
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():  # this request itself is being torn down
+            raise
+        raise HTTPException(status_code=409, detail="Scan cancelled")
+
+
+@app.post("/api/scan/cancel")
+async def cancel_scan():
+    task = state.scan_task
+    if task is None:
+        raise HTTPException(status_code=409, detail="No scan is running")
+    task.cancel()
+    return {"ok": True, "summary_text": "Scan cancelled"}
+
+
+async def _scan_round_job(req: ScanStartRequest):
     state.require_live_hardware("run camera/WLED scans")
     state.require_not_busy()
     state.require_unlocked("run new scans")
 
     async with state.scan_lock:
         state.scanning = True
+        state.scan_task = asyncio.current_task()
         state.begin_work("scan", "Starting scan round...", stage="starting", pct=2)
         try:
             round_num = len(state.project.rounds) + 1
@@ -2149,6 +2171,15 @@ async def start_scan_round(req: ScanStartRequest):
             state.finish_work("error", str(he.detail))
             await state.broadcast({"type": "scan_failed", "message": str(he.detail)})
             raise
+        except asyncio.CancelledError:
+            # Cancelled mid-solve: the captured round is already appended, so take it back out.
+            if state.scanning and state.project.rounds and state.project.rounds[-1].round_id == round_id:
+                state.project.rounds.pop()
+            state.scanning = False
+            state.scan_progress = None
+            state.finish_work("error", "Scan cancelled")
+            await state.broadcast({"type": "scan_failed", "message": "Scan cancelled"})
+            raise
         except Exception as e:
             state.scanning = False
             state.scan_progress = None
@@ -2156,6 +2187,7 @@ async def start_scan_round(req: ScanStartRequest):
             await state.broadcast({"type": "scan_failed", "message": str(e)})
             raise HTTPException(status_code=500, detail=str(e))
         finally:
+            state.scan_task = None
             state.scanning = False
             state.scan_progress = None
             if state.busy:

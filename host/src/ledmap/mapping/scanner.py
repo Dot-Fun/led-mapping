@@ -362,6 +362,54 @@ def detect_unexplained_diffused_pixels(
     return unexplained, total_lit
 
 
+# A steady phone measures under 0.0005 of image width between frames; a hand-held one many times this.
+STEADY_MAX_SHIFT_FRAC = 0.003
+STEADY_TIMEOUT_SEC = 20.0
+
+
+def camera_shift_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    """Whole-image shift between two frames as a fraction of image width (phase correlation)."""
+    if a.shape != b.shape:  # phone rotated between the two frames
+        return float("inf")
+    scale = 320.0 / a.shape[1]
+    ga, gb = (
+        cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.float32)
+        for f in (a, b)
+    )
+    (dx, dy), response = cv2.phaseCorrelate(ga, gb, cv2.createHanningWindow(ga.shape[::-1], cv2.CV_32F))
+    if response < 0.1:  # featureless frames (lens covered, pitch dark): no shift can be measured
+        return 0.0
+    return float(np.hypot(dx, dy)) / ga.shape[1]
+
+
+async def wait_for_steady_cameras(
+    fleet: CameraFleetManager,
+    hold_leds: Callable[[], None],
+    on_waiting: Callable[[str], Awaitable[None]],
+    timeout_sec: float = STEADY_TIMEOUT_SEC,
+) -> None:
+    """Block until two consecutive frames from every enabled camera line up, so no scan starts on a moving phone."""
+    names = {c.id: c.name for c in fleet.get_enabled_cameras()}
+    deadline = time.monotonic() + timeout_sec
+    hold_leds()
+    prev = await fleet.capture_all_enabled()
+    while True:
+        await asyncio.sleep(0.3)
+        hold_leds()  # re-send inside WLED's 2.5 s live timeout so the lights stay a fixed reference
+        cur = await fleet.capture_all_enabled()
+        moving = sorted(
+            names.get(cid, cid)
+            for cid in cur
+            if cid in prev and camera_shift_fraction(prev[cid][0], cur[cid][0]) > STEADY_MAX_SHIFT_FRAC
+        )
+        if not moving:
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{', '.join(moving)} still moving — hold the cameras steady and scan again.")
+        await on_waiting(f"Waiting for {', '.join(moving)} to hold steady...")
+        prev = cur
+
+
 async def run_scan_round(
     round_id: str,
     label: str,
@@ -422,6 +470,15 @@ async def run_scan_round(
                     "message": message,
                 }
             )
+
+    # 0. Steady gate: light the scan LEDs as a fixed reference and wait until no camera is moving
+    steady_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
+    steady_rgb[target_ids] = (0, brightness // 2, 0)  # half power: this frame can be held for the whole wait
+    await wait_for_steady_cameras(
+        fleet,
+        lambda: ddp.send_global_frame(controllers, led_table, steady_rgb),
+        lambda message: emit("starting", 1, 100, message),
+    )
 
     # 1. Dark baseline frame (double-send blackout for Wi-Fi UDP drop immunity)
     ddp.blackout(controllers)
