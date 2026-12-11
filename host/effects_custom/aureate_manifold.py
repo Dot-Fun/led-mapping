@@ -59,8 +59,10 @@ DEFAULTS = {
 
 _TWO_PI = 2.0 * math.pi
 _PHI = (1.0 + math.sqrt(5.0)) / 2.0
-_STATE_KEY = "aureate_manifold_topo"
-_CLOCK_KEY = "aureate_manifold_clock"
+# The clock and the venue's graph live here, not in ctx.state. Studio clears ctx.state each time a controller
+# drops or returns, and a clock or a graph rebuilt at that moment shows on the lights as a jump or a freeze.
+# shortcut: one clock for the process, so two engines in one process share it. Key it by engine if that changes.
+_LIVE: dict[str, Any] = {}
 _T0_ENV = "AUREATE_MANIFOLD_T0"  # pins the clock start so previews and tests are repeatable
 
 _LINK = 12.0  # graph link radius in LED pitches: wide enough that light crosses between near strands
@@ -152,13 +154,12 @@ def _drift(tt: float, period_s: float, offset: float = 0.0) -> float:
     return 0.5 + 0.25 * (math.sin(_turn(tt, period_s, offset)) + math.sin(_turn(tt, period_s * _PHI, 2.4 * offset)))
 
 
-def _clock_start(state: dict[str, Any], t: float) -> float:
-    """Wall-clock time of engine time zero. A reload or restart picks the picture up where wall time now puts it."""
-    clock = state.get(_CLOCK_KEY)
-    if clock is None or t < clock[1] - 1.0:  # first frame, or the engine clock restarted from zero
-        pin = os.environ.get(_T0_ENV)
-        clock = [float(pin) if pin is not None else time.time() - t, t]
-        state[_CLOCK_KEY] = clock
+def _clock_start(t: float) -> float:
+    """Wall-clock time of engine time zero. It is set once, so the picture runs on unbroken while engine time does."""
+    pin = os.environ.get(_T0_ENV)
+    clock = _LIVE.get("clock")
+    if clock is None or clock[2] != pin or t < clock[1] - 1.0:  # first frame, or the engine clock restarted
+        clock = _LIVE["clock"] = [float(pin) if pin is not None else time.time() - t, t, pin]
     clock[1] = t
     return clock[0]
 
@@ -255,11 +256,10 @@ def _events(tt: float, revelation: float, sites: int) -> tuple[list[tuple[int, f
             together = float(_ss(-8.0, -1.0, tt - t0) * (1.0 - _ss(0.62 * sites + 5.5, 0.62 * sites + 19.5, tt - t0)))
             start = int(_h01("grand-site", kg) * sites)
             out += [((start + int(j * sites / _PHI + 0.5)) % sites, tt - t0 - 0.62 * j) for j in range(sites)]
-    if together == 0.0:
-        kb = math.floor(tt / _BLOOM_S)
-        for j in (kb - 1, kb):
-            if revelation > 0.01 and _h01("bloom-on", j) < 0.25 + 0.6 * revelation:
-                out.append((int(math.fmod(j / _PHI, 1.0) * sites), tt - (j + 0.2 + 0.6 * _h01("bloom", j)) * _BLOOM_S))
+    kb = math.floor(tt / _BLOOM_S)
+    for j in (kb - 1, kb):
+        if revelation > 0.01 and _h01("bloom-on", j) < 0.25 + 0.6 * revelation:
+            out.append((int(math.fmod(j / _PHI, 1.0) * sites), tt - (j + 0.2 + 0.6 * _h01("bloom", j)) * _BLOOM_S))
     return [(s, age) for s, age in out if 0.0 < age < 8.5], together
 
 
@@ -279,19 +279,16 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     revelation = float(np.clip(params.get("revelation", DEFAULTS["revelation"]), 0.0, 1.5))
     counterfield = float(np.clip(params.get("counterfield", DEFAULTS["counterfield"]), 0.0, 1.5))
 
-    state = getattr(ctx, "state", None) if ctx is not None else None
-    if state is None:
-        state = {}
     t_local = float(t) * max(0.0, float(params.get("speed", 1.0)))
-    tt = t_local + _clock_start(state, t_local)
+    tt = t_local + _clock_start(t_local)
 
-    topo = state.get(_STATE_KEY)
+    topo = _LIVE.get("topo")
     if topo is None or topo["ref"] is not xyz:  # the engine passes one array per scene, so hashing every frame is waste
         pts = np.ascontiguousarray(xyz, dtype=np.float32)
         key = hashlib.blake2b(pts.tobytes(), digest_size=8).digest()
         if topo is None or topo["key"] != key:
             topo = _build_topology(pts, key)
-            state[_STATE_KEY] = topo
+            _LIVE["topo"] = topo
         topo["ref"] = xyz
 
     # ── Slow scalars: how full the currents are, how much violet, how closely regions breathe together ──
@@ -341,14 +338,16 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             idx, d = topo["site_idx"][site], topo["site_d"][site]
             grow = age / 8.5
             front = np.float32(_RING_LEDS * (1.0 - (1.0 - grow) ** 1.5))  # quicker at first, then it settles
-            thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins to nothing, it never dims
-            # Edges stay soft while the ring is fast and sharpen as it slows, so its last sliver is brief:
-            # gold at part strength is ochre.
+            thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins as it slows
+            # Edges stay soft while the ring is fast and sharpen as it slows. Gold at part strength is ochre,
+            # so the ring fades only in its first and last second, when it is a small seed or a thin sliver.
+            fade = np.float32(_ss(0.0, 0.7, age) * (1.0 - _ss(7.5, 8.5, age)))
             edge = np.float32(max(1.2, soft * (1.0 - grow) ** 0.25))
-            ring = _ss(front + edge, front - edge, d) * _ss(front - thick - 2.0 * edge, front - thick, d)
+            ring = _ss(front + edge, front - edge, d) * _ss(front - thick - 2.0 * edge, front - thick, d) * fade
             core = np.exp(-np.square((d - front + edge) / edge)) * np.float32(0.7 * (1.0 - _ss(0.5, 0.85, grow)))
             if age < 3.0:
-                core = np.maximum(core, _ss(2.0 * soft, 0.5 * soft, d) * np.float32(_ss(0.0, 0.7, age) * (1.0 - _ss(1.6, 3.0, age))))
+                core = np.maximum(core, _ss(2.0 * soft, 0.5 * soft, d) * np.float32(1.0 - _ss(1.6, 3.0, age)))
+            core *= fade
             white[idx] = np.maximum(white[idx], core)
             gold[idx] = np.maximum(gold[idx], np.maximum(ring, core))
     white, gold = white[:, None], gold[:, None]

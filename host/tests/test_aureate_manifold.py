@@ -187,7 +187,9 @@ def test_look_dither_timelessness_latency_and_sliders(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1.9e9)
     fn(xyz, 0.0, params, live)
     first = fn(xyz, 90.0, params, live)
-    assert np.allclose(fn(xyz, 90.0, params, live), first)
+    # Studio clears effect state when a controller drops or returns. The picture must not jump or rebuild then.
+    monkeypatch.setattr(time, "time", lambda: 1.9e9 + 5.0)
+    assert np.array_equal(fn(xyz, 90.0, params, _ctx(_engine())), first)
     monkeypatch.setattr(time, "time", lambda: 1.9e9 + 7777.0)
     fn(xyz, 0.0, params, live)
     assert not np.allclose(fn(xyz, 90.0, params, live), first, atol=10.0)
