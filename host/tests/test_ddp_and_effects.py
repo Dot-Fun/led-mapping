@@ -1009,3 +1009,43 @@ def test_temporal_dithering_preserves_fractional_brightness_and_zero_black() -> 
     u8 = BUILTIN_EFFECTS["plasma_3d"]["fn"](xyz, 0.5, {"speed": 0.4, "scale": 2.4})
     assert f32.dtype == np.float32 and u8.dtype == np.uint8
     ddp.close()
+
+
+@pytest.mark.asyncio
+async def test_effect_engine_fades_from_the_last_frame_into_a_new_mode(tmp_path, monkeypatch):
+    from ledmap.engine import runner
+
+    monkeypatch.setattr(runner, "MODE_FADE_S", 1.0)
+    for name, rgb in (("red", (200, 0, 0)), ("blue", (0, 0, 200))):
+        (tmp_path / f"{name}.py").write_text(
+            "import numpy as np\n"
+            f"NAME = '{name}'\nDEFAULTS = {{'speed': 1.0}}\n"
+            f"def render(xyz, t, params):\n    return np.full((len(xyz), 3), {rgb}, dtype=np.float32)\n"
+        )
+    ctrls = [WLEDController(id="c1", name="Test", ip="127.0.0.1", led_count=8, online=True)]
+    table = [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Test", led_index=i) for i in range(8)]
+    engine = EffectEngine(DDPStreamer(), custom_dir=tmp_path)
+    engine.set_scene(ctrls, table, None, simulation_mode=True)
+
+    def frame() -> tuple[int, int, int]:
+        return tuple(np.frombuffer(engine._latest_rgb, dtype=np.uint8).reshape(-1, 3)[0])
+
+    assert engine.state_dict()["mode_fade"] is True  # on by default
+    await engine.start(effect_id="custom:red", fps=50.0, brightness=1.0)
+    await asyncio.sleep(0.4)
+    r, g, b = frame()
+    assert 0 < r < 200 and b == 0  # the first start fades in from black
+    await asyncio.sleep(1.0)
+    assert frame() == (200, 0, 0)
+
+    engine.update_live(effect_id="custom:blue")
+    await asyncio.sleep(0.4)
+    r, g, b = frame()
+    assert 0 < r < 200 and 0 < b < 200 and abs(int(r) + int(b) - 200) <= 1  # part way from red to blue
+    await asyncio.sleep(1.0)
+    assert frame() == (0, 0, 200)
+
+    engine.update_live(effect_id="custom:red", mode_fade=False)
+    await asyncio.sleep(0.2)
+    assert frame() == (200, 0, 0)  # switched off: the mode changes at once
+    await engine.stop(blackout=False)

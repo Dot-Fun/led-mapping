@@ -20,6 +20,8 @@ from ledmap.wled.ddp import (
     estimate_controller_sync_fps,
 )
 
+MODE_FADE_S = 2.0  # length of the dissolve into a newly started or hot-reloaded mode
+
 
 class EffectEngine:
     def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None, scene_effects_dir: Path | None = None) -> None:
@@ -32,8 +34,10 @@ class EffectEngine:
         self.fps = 60.0
         self.sync_fps = True  # Auto-cap stream FPS to slowest active controller's safe bus/Wi-Fi ceiling
         self.sync_latch = True  # Phase-align DDP_PUSH so short & long WS2812B strips visually latch together
+        self.mode_fade = True  # Dissolve from the last frame sent into a new mode over MODE_FADE_S
         self.brightness = 0.75
         self.params: dict[str, Any] = dict(BUILTIN_EFFECTS["sweep_plane"]["defaults"])
+        self._last_rgb: np.ndarray | None = None  # last frame sent, kept across stop and start
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -316,6 +320,7 @@ class EffectEngine:
                 "recommended_fps": round(self._recommended_fps, 1),
                 "sync_fps": self.sync_fps,
                 "sync_latch": self.sync_latch,
+                "mode_fade": self.mode_fade,
                 "bottleneck_controller": self._bottleneck_controller,
                 "max_bus_latch_ms": self._max_bus_latch_ms,
                 "brightness": self.brightness,
@@ -338,6 +343,7 @@ class EffectEngine:
         params: dict[str, Any] | None = None,
         sync_fps: bool | None = None,
         sync_latch: bool | None = None,
+        mode_fade: bool | None = None,
     ) -> None:
         with self._lock:
             if effect_id is not None:
@@ -352,6 +358,8 @@ class EffectEngine:
                 self.sync_fps = bool(sync_fps)
             if sync_latch is not None:
                 self.sync_latch = bool(sync_latch)
+            if mode_fade is not None:
+                self.mode_fade = bool(mode_fade)
 
     async def start(
         self,
@@ -364,6 +372,7 @@ class EffectEngine:
         has_ws_clients: Callable[[], bool] | None = None,
         sync_fps: bool | None = None,
         sync_latch: bool | None = None,
+        mode_fade: bool | None = None,
     ) -> None:
         effs = self._all_effects(force_custom=True) if effect_id is not None else None
         with self._lock:
@@ -381,6 +390,8 @@ class EffectEngine:
                 self.sync_fps = bool(sync_fps)
             if sync_latch is not None:
                 self.sync_latch = bool(sync_latch)
+            if mode_fade is not None:
+                self.mode_fade = bool(mode_fade)
             if on_frame is not None:
                 self._on_frame = on_frame
             if on_frame_bytes is not None:
@@ -416,6 +427,8 @@ class EffectEngine:
             self._render_ms = 0.0
             self._jitter_ms = 0.0
             ctrls = list(self._controllers)
+        if blackout:
+            self._last_rgb = None  # the next start fades in from black
         if blackout and ctrls and not self.simulation_mode:
             self.ddp.blackout(ctrls)
 
@@ -482,6 +495,9 @@ class EffectEngine:
         render_times: deque[float] = deque(maxlen=60)
         last_stat_t = t0
         rgb_buf: np.ndarray | None = None
+        prev_fn: Any = None
+        fade_from: np.ndarray | None = None
+        fade_t0: float | None = None
 
         while not self._stop_evt.is_set():
             frame_start = time.perf_counter()
@@ -500,6 +516,7 @@ class EffectEngine:
                 target_fps = self._effective_fps_locked()
                 sync_fps = self.sync_fps
                 sync_latch = self.sync_latch
+                mode_fade = self.mode_fade
                 sim_mode = self.simulation_mode
                 paused = self._paused
                 step_dt = self._pending_step_dt
@@ -530,6 +547,13 @@ class EffectEngine:
             if n > 0:
                 effs = self._all_effects(force_custom=False)
                 eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
+                if eff["fn"] is not prev_fn:  # a new mode, or a hot reload of this one
+                    prev_fn = eff["fn"]
+                    last = self._last_rgb
+                    if mode_fade:
+                        from_last = last is not None and last.shape == (n, 3)
+                        fade_from = last.copy() if from_last else np.zeros((n, 3), dtype=np.float32)
+                        fade_t0 = None
                 if rgb_buf is None or rgb_buf.shape[0] != n:
                     rgb_buf = np.zeros((n, 3), dtype=np.float32)
                 else:
@@ -551,6 +575,18 @@ class EffectEngine:
                     tb = traceback.format_exc(limit=4).strip()[-1200:]
                     with self._lock:
                         self._runtime_errors[eid] = tb
+
+                if fade_from is not None:
+                    # shortcut: the old mode is held as a still frame, so a fade costs one blend and no second
+                    # render. Render both modes during the fade if the still start ever shows.
+                    if fade_t0 is None:
+                        fade_t0 = time.perf_counter()  # after the new mode's first frame, which may be slow
+                    a = max(0.0, (frame_start - fade_t0) / MODE_FADE_S)
+                    if a >= 1.0 or not mode_fade or fade_from.shape != rgb.shape:
+                        fade_from = None
+                    else:
+                        rgb += (fade_from - rgb) * np.float32(1.0 - a * a * (3.0 - 2.0 * a))
+                self._last_rgb = rgb
 
                 render_s = time.perf_counter() - frame_start
                 work_ms = render_s * 1000.0
