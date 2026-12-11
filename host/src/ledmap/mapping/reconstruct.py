@@ -1003,6 +1003,116 @@ def _filter_strip_jump_spikes(
     return dropped
 
 
+_REACH_SLACK = 1.5  # wire cannot stretch: lights g positions apart are at most g steps apart, plus noise
+_MIN_RUN = 3
+
+
+def _fill_strip_gaps(
+    real_led_table: list[LEDDescriptor],
+    all_solved_points: dict[int, tuple[np.ndarray, int, float, int, float]],
+    bus_bounds_by_ctrl: dict[str, list[int]],
+    max_interp_gap: int,
+) -> dict[int, tuple[np.ndarray, int, float]]:
+    """Drop measured lights no strip could reach, then linearly fill occluded gaps.
+
+    Two lights `g` positions apart on one pin sit at most `_REACH_SLACK * step * g` apart. Lights
+    within that reach link into runs. A light with <= 2 views in a run shorter than `_MIN_RUN` is a
+    false decode and is removed from `all_solved_points` (mutated in place). Gaps are filled only
+    between lights that are within reach of each other.
+    """
+    by_bus: dict[tuple[str, int], list[LEDDescriptor]] = defaultdict(list)
+    for d in real_led_table:
+        by_bus[(d.controller_id, _bus_index(bus_bounds_by_ctrl, d.controller_id, d.led_index))].append(d)
+
+    def dist(a: LEDDescriptor, b: LEDDescriptor) -> float:
+        return float(np.linalg.norm(all_solved_points[b.global_id][0] - all_solved_points[a.global_id][0]))
+
+    def same_comp(a: LEDDescriptor, b: LEDDescriptor) -> bool:
+        return all_solved_points[a.global_id][3] == all_solved_points[b.global_id][3]
+
+    def trusted(steps: list[float]) -> bool:
+        # A real strip has many close steps that agree; a pin of false decodes does not.
+        if len(steps) < 8:
+            return False
+        p25, p75 = np.percentile(steps, [25, 75])
+        return bool(p75 <= 2.0 * p25)
+
+    measured: dict[tuple[str, int], list[LEDDescriptor]] = {}
+    steps_by_bus: dict[tuple[str, int], list[float]] = {}
+    for key, descs in by_bus.items():
+        descs.sort(key=lambda d: d.led_index)
+        meas = [d for d in descs if d.global_id in all_solved_points]
+        measured[key] = meas
+        steps_by_bus[key] = [
+            dist(a, b) / (b.led_index - a.led_index)
+            for a, b in zip(meas, meas[1:])
+            if 0 < b.led_index - a.led_index <= 4 and same_comp(a, b)
+        ]
+    # A pin's own median step cannot judge that pin when its points are false decodes, so pins
+    # that cannot prove their own step are judged by the step of the pins that can.
+    pooled = [s for steps in steps_by_bus.values() if trusted(steps) for s in steps]
+    scene_step = float(np.median(pooled)) if pooled else None
+
+    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
+    for key, descs in by_bus.items():
+        meas, steps = measured[key], steps_by_bus[key]
+        own = trusted(steps) or (scene_step is None and bool(steps))
+        step = float(np.median(steps)) if own else scene_step
+        # shortcut: an unproven pin with a larger pitch than the scene loses real lights, give it a per-pin pitch setting if that ever happens
+        reach = _REACH_SLACK * step if step is not None else float("inf")
+
+        parent = list(range(len(meas)))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i, a in enumerate(meas):
+            for j in range(i + 1, len(meas)):
+                gap = meas[j].led_index - a.led_index
+                if gap > max_interp_gap:
+                    break
+                if same_comp(a, meas[j]) and dist(a, meas[j]) <= reach * gap:
+                    parent[find(i)] = find(j)
+
+        kept = meas
+        # Same floor as the singleton guard: a pin under 10 LEDs cannot be asked for a run
+        if scene_step is not None and len(descs) >= 10:
+            run_size: dict[int, int] = defaultdict(int)
+            for i in range(len(meas)):
+                run_size[find(i)] += 1
+            kept = []
+            for i, d in enumerate(meas):
+                if run_size[find(i)] < _MIN_RUN and all_solved_points[d.global_id][1] <= 2:
+                    del all_solved_points[d.global_id]
+                else:
+                    kept.append(d)
+
+        at = {d.led_index: d for d in descs}
+        for a, b in zip(kept, kept[1:]):
+            gap = b.led_index - a.led_index
+            if not (1 < gap <= max_interp_gap) or not same_comp(a, b):
+                continue
+            seg_len = dist(a, b)
+            if seg_len > reach * gap:
+                continue
+            Xa, Xb = all_solved_points[a.global_id][0], all_solved_points[b.global_id][0]
+            for k in range(1, gap):
+                dk = at.get(a.led_index + k)
+                if dk is None:
+                    continue
+                t = k / float(gap)
+                # Uncertainty peaks in the middle of the gap
+                interpolated[dk.global_id] = (
+                    (1.0 - t) * Xa + t * Xb,
+                    all_solved_points[a.global_id][3],
+                    seg_len * min(t, 1.0 - t) * 0.5,
+                )
+    return interpolated
+
+
 def solve_multi_round_3d(
     rounds: list[ScanRound],
     led_table: list[LEDDescriptor],
@@ -1978,46 +2088,15 @@ def solve_multi_round_3d(
         for gid in v.detections:
             seen_view_counts[gid] += 1
 
-    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
-    if interpolate_occluded and all_solved_points:
-        by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in real_led_table:
-            by_ctrl[d.controller_id].append(d)
-        for cid, descs in by_ctrl.items():
-            descs.sort(key=lambda d: d.led_index)
-            measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
-            # Estimate typical per-LED physical step for this strip so stray outlier points
-            # can never draw multi-meter interpolated dotted lines across empty rooms!
-            local_steps = []
-            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                g = pb - pa
-                if 1 <= g <= 4:
-                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
-                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
-                    if ca == cb:
-                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
-            med_step = float(np.median(local_steps)) if local_steps else 0.08
-            for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                gap = pos_b - pos_a
-                if 1 < gap <= max_interp_gap:
-                    Xa, _, _, comp_a, _ = all_solved_points[da.global_id]
-                    Xb, _, _, comp_b, _ = all_solved_points[db.global_id]
-                    if comp_a != comp_b:
-                        continue
-                    seg_len = float(np.linalg.norm(Xb - Xa))
-                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * scale_meters_per_unit):
-                        continue
-                    for k in range(1, gap):
-                        t = k / float(gap)
-                        dk = descs[pos_a + k]
-                        Xk = (1.0 - t) * Xa + t * Xb
-                        # Uncertainty peaks in the middle of the gap
-                        unc = seg_len * min(t, 1.0 - t) * 0.5
-                        interpolated[dk.global_id] = (Xk, comp_a, unc)
+    interpolated = (
+        _fill_strip_gaps(real_led_table, all_solved_points, bus_bounds_by_ctrl, max_interp_gap)
+        if interpolate_occluded and all_solved_points
+        else {}
+    )
+    for cs in comp_summaries:
+        cs.led_count = sum(
+            1 for g, val in all_solved_points.items() if val[3] == cs.component_id and g not in virtual_bridge_gids
+        )
 
     # Assemble final MappedLED3D list (strictly excluding temporary bridge_only controllers!)
     mapped_leds: list[MappedLED3D] = []
@@ -2677,44 +2756,12 @@ def solve_anchored_patch_3d(
         conf = float(np.clip(1.0 - me / 12.0, 0.1, 1.0)) * min(1.0, len(obs_map) / 3.0)
         all_solved_points[gid] = (X, len(obs_map), me, primary_cid, conf)
 
-    # Re-run Stage 6 bus-aware interpolation cleanly across all real controllers
-    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
-    if interpolate_occluded and all_solved_points:
-        by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in real_led_table:
-            by_ctrl[d.controller_id].append(d)
-        for cid, descs in by_ctrl.items():
-            descs.sort(key=lambda d: d.led_index)
-            measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
-            local_steps = []
-            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                g = pb - pa
-                if 1 <= g <= 4:
-                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
-                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
-                    if ca == cb:
-                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
-            med_step = float(np.median(local_steps)) if local_steps else 0.08
-            for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                gap = pos_b - pos_a
-                if 1 < gap <= max_interp_gap:
-                    Xa, _, _, comp_a, _ = all_solved_points[da.global_id]
-                    Xb, _, _, comp_b, _ = all_solved_points[db.global_id]
-                    if comp_a != comp_b:
-                        continue
-                    seg_len = float(np.linalg.norm(Xb - Xa))
-                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * existing_map.scale_meters_per_unit):
-                        continue
-                    for k in range(1, gap):
-                        t = k / float(gap)
-                        dk = descs[pos_a + k]
-                        Xk = (1.0 - t) * Xa + t * Xb
-                        unc = seg_len * min(t, 1.0 - t) * 0.5
-                        interpolated[dk.global_id] = (Xk, comp_a, unc)
+    # Re-check every light (frozen ones too) against strip reach, then re-fill occluded gaps
+    interpolated = (
+        _fill_strip_gaps(real_led_table, all_solved_points, bus_bounds_by_ctrl, max_interp_gap)
+        if interpolate_occluded and all_solved_points
+        else {}
+    )
 
     # Assemble updated MappedLED3D list & camera poses
     seen_in_patch: dict[int, int] = defaultdict(int)

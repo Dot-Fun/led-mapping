@@ -372,6 +372,36 @@ def test_strip_jump_spike_filter_bus_aware_endpoints_and_isolated_singletons():
     assert 0 in pts_3d and 18 in pts_3d
 
 
+def test_fill_strip_gaps_drops_out_of_reach_lights_and_never_fills_between_them():
+    """A pin of scattered false decodes must not be judged by its own step: its 2-view lights are
+    dropped and no gap is filled between them, while a real strip still gets its hidden gap filled.
+    """
+    from ledmap.mapping.reconstruct import _fill_strip_gaps
+
+    table = (
+        [LEDDescriptor(global_id=i, controller_id="c1", controller_name="Tree", led_index=i) for i in range(30)]
+        + [LEDDescriptor(global_id=30 + i, controller_id="c2", controller_name="OffCam", led_index=i) for i in range(30)]
+    )
+    # Real strip along X at a 0.03 step, with LEDs 12 and 13 hidden from every camera
+    pts = {
+        i: (np.array([i * 0.03, 0.0, 0.0], dtype=np.float64), 4, 1.0, 0, 0.9) for i in range(30) if i not in (12, 13)
+    }
+    # Off-camera pin: 2-view false decodes a few positions apart but far apart in space
+    scattered = {2: (0.5, 0.4, 0.7), 5: (-0.4, -0.3, 1.1), 9: (0.9, 0.1, -0.6), 14: (0.1, 0.8, 0.3), 17: (-0.7, 0.5, -0.2)}
+    for idx, xyz in scattered.items():
+        pts[30 + idx] = (np.array(xyz, dtype=np.float64), 2, 3.0, 0, 0.5)
+    # A lone light with 3 views is corroborated and stays
+    pts[30 + 25] = (np.array([0.3, -0.6, 0.9], dtype=np.float64), 3, 1.0, 0, 0.8)
+
+    interpolated = _fill_strip_gaps(table, pts, {}, max_interp_gap=8)
+
+    assert set(interpolated) == {12, 13}
+    assert np.allclose(interpolated[12][0], [0.36, 0.0, 0.0]) and np.allclose(interpolated[13][0], [0.39, 0.0, 0.0])
+    assert all(30 + idx not in pts for idx in scattered)
+    assert 30 + 25 in pts
+    assert all(i in pts for i in range(30) if i not in (12, 13))
+
+
 def test_anchored_patch_auto_detects_moved_strand_and_new_controller():
     """Verify Fast Anchored Patch Solve automatically detects a physically moved strand
     (without manual flagging), maps a newly added controller, keeps untouched LEDs bit-for-bit
