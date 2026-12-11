@@ -1979,6 +1979,7 @@ async def _scan_round_job(req: ScanStartRequest):
         state.scanning = True
         state.scan_task = asyncio.current_task()
         state.begin_work("scan", "Starting scan round...", stage="starting", pct=2)
+        rnd = None
         try:
             round_num = len(state.project.rounds) + 1
             round_id = f"round_{round_num:03d}"
@@ -2175,8 +2176,9 @@ async def _scan_round_job(req: ScanStartRequest):
             await state.broadcast({"type": "scan_failed", "message": str(he.detail)})
             raise
         except asyncio.CancelledError:
-            # Cancelled mid-solve: the captured round is already appended, so take it back out.
-            if state.scanning and state.project.rounds and state.project.rounds[-1].round_id == round_id:
+            # Cancelled mid-solve: this job's round is already appended, so take it back out.
+            # Match by identity, because round ids repeat after a round is deleted.
+            if state.scanning and rnd is not None and state.project.rounds and state.project.rounds[-1] is rnd:
                 state.project.rounds.pop()
             state.scanning = False
             state.scan_progress = None

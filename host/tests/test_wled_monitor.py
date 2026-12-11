@@ -381,7 +381,11 @@ async def test_cancel_scan_stops_running_round(monkeypatch):
     from fastapi import HTTPException
 
     led = LEDDescriptor(global_id=0, controller_id="wled-x", controller_name="X", led_index=0)
-    monkeypatch.setattr(server.state, "project", ProjectData(name="cancel-test", created_at=time.time(), led_table=[led]))
+    # An older round that already carries the id the new scan will get (ids repeat after a round is deleted).
+    kept = ScanRound(round_id="round_002", created_at=time.time())
+    monkeypatch.setattr(
+        server.state, "project", ProjectData(name="cancel-test", created_at=time.time(), led_table=[led], rounds=[kept])
+    )
     monkeypatch.setattr(server.state, "is_simulation_mode", lambda: False)
     monkeypatch.setattr(server.state.wled, "poll_nodes_gossip_once", AsyncMock())
     monkeypatch.setattr(server.state.wled, "refresh_all", AsyncMock())
@@ -405,7 +409,7 @@ async def test_cancel_scan_stops_running_round(monkeypatch):
     assert (exc.value.status_code, exc.value.detail) == (409, "Scan cancelled")
     assert server.state.status_dict()["busy"] is False
     assert server.state.last_completion_message == "Scan cancelled"
-    assert server.state.project.rounds == [] and server.state.scan_task is None
+    assert server.state.project.rounds == [kept] and server.state.scan_task is None
 
 
 @pytest.mark.asyncio
