@@ -265,6 +265,7 @@ class AppState:
                 self.engine.params = dict(es.params)
             self.engine.sync_fps = bool(es.sync_fps)
             self.engine.sync_latch = bool(es.sync_latch)
+            self.engine.mode_fade = bool(es.mode_fade)
 
     def capture_project_effect_settings(self) -> SceneEffectSettings:
         st = self.engine.state_dict()
@@ -275,6 +276,7 @@ class AppState:
             params=dict(st["params"]),
             sync_fps=bool(st["sync_fps"]),
             sync_latch=bool(st["sync_latch"]),
+            mode_fade=bool(st["mode_fade"]),
             running=bool(st["running"]),
         )
         self.project.effect_settings = es
@@ -883,6 +885,7 @@ class EffectStartRequest(BaseModel):
     params: dict[str, Any] | None = None
     sync_fps: bool | None = None
     sync_latch: bool | None = None
+    mode_fade: bool | None = None
 
 
 class BlinkLedRequest(BaseModel):
@@ -2555,6 +2558,7 @@ async def start_effect(req: EffectStartRequest):
         has_ws_clients=lambda: bool(state.ws_clients),
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
+        mode_fade=req.mode_fade,
     )
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
@@ -2570,6 +2574,7 @@ async def update_effect(req: EffectStartRequest):
         params=req.params,
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
+        mode_fade=req.mode_fade,
     )
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()

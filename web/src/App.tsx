@@ -3192,6 +3192,19 @@ export default function App() {
                     <label className="check-row">
                       <input
                         type="checkbox"
+                        checked={effState.mode_fade !== false}
+                        onChange={async (e) => {
+                          const mode_fade = e.target.checked
+                          setEffState({ ...effState, mode_fade })
+                          const res = await apiPost('/api/effects/update', { mode_fade })
+                          if (res?.state) setEffState(res.state)
+                        }}
+                      />
+                      <span>Fade between modes (2 s dissolve)</span>
+                    </label>
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
                         checked={autoPausePip}
                         onChange={(e) => void patchStudioSettings({ auto_pause_pip: e.target.checked })}
                       />
