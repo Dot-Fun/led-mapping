@@ -469,6 +469,15 @@ def test_paint_coverage_black_mapped_red_unmapped_and_holds(monkeypatch):
         r_stop = client.post("/api/effects/stop")
         assert r_stop.status_code == 200
         assert server.state.paint_holding is False
+
+        # Phones and Studio read the on/off state from /api/status and switch it off with the stop route
+        assert client.get("/api/status").json()["paint_holding"] is False
+        assert client.post("/api/map/paint-coverage").json()["holding"] is True
+        assert client.get("/api/status").json()["paint_holding"] is True
+        r_off = client.post("/api/map/paint-coverage/stop")
+        assert r_off.status_code == 200
+        assert r_off.json()["holding"] is False
+        assert client.get("/api/status").json()["paint_holding"] is False
     finally:
         asyncio.run(server.state.stop_paint_hold())
         server.state.project = orig_project

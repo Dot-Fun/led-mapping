@@ -145,6 +145,7 @@ export default function App() {
   const [selectedCamera, setSelectedCamera] = useState<SolvedCameraPose | null>(null)
   const [deletingCamView, setDeletingCamView] = useState(false)
   const [colorMode, setColorMode] = useState<'live' | 'coverage' | 'controller'>('live')
+  const [paintHolding, setPaintHolding] = useState(false)
   const [showCameras, setShowCameras] = useState(true)
   const [newWledIp, setNewWledIp] = useState('')
   const [newCamUrl, setNewCamUrl] = useState('')
@@ -351,6 +352,7 @@ export default function App() {
               }
               serverBootIdRef.current = msg.server_boot_id
             }
+            setPaintHolding(Boolean(msg.paint_holding))
             if (msg.scanning && msg.scan_progress) {
               applyProgress(msg.scan_progress)
             } else {
@@ -390,6 +392,8 @@ export default function App() {
             const label = c?.name || msg.spoken || 'WLED'
             notify('error', `WLED offline: ${label}`)
             refreshAll()
+          } else if (msg.type === 'paint_state') {
+            setPaintHolding(Boolean(msg.holding))
           } else if (msg.type === 'state_changed') {
             refreshAll()
           } else if (msg.type === 'cal_progress') {
@@ -531,10 +535,17 @@ export default function App() {
   }, [apiPost, effState, patchStudioSettings])
 
   const handlePaintUnmapped = useCallback(async () => {
+    if (paintHolding) {
+      const res = await apiPost('/api/map/paint-coverage/stop')
+      setPaintHolding(Boolean(res.holding))
+      notify('info', res.summary_text || 'Paint Unmapped off.')
+      return
+    }
     const res = await apiPost('/api/map/paint-coverage')
+    setPaintHolding(Boolean(res.holding))
     void patchStudioSettings({ color_mode: 'coverage' })
     notify('info', res.summary_text || 'Holding: RED unmapped · BLUE interpolated · measured OFF.')
-  }, [apiPost, notify, patchStudioSettings])
+  }, [apiPost, notify, paintHolding, patchStudioSettings])
 
   const handleLoadScene = useCallback(
     async (name: string) => {
@@ -3790,7 +3801,7 @@ export default function App() {
           <kbd>S</kbd>
         </button>
         <button
-          className="dock-btn"
+          className={`dock-btn ${paintHolding ? 'live' : ''}`}
           disabled={simulationMode}
           onClick={handlePaintUnmapped}
           title={simulationMode ? 'Disabled in Simulation Mode' : 'P'}

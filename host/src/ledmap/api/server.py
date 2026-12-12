@@ -468,6 +468,7 @@ class AppState:
             "last_completion_status": self.last_completion_status,
             "last_completion_message": self.last_completion_message,
             "wled_watching": bool(self.wled.is_watching),
+            "paint_holding": bool(self.paint_holding),
             "simulation_mode": self.is_simulation_mode(),
             "server_boot_id": self.server_boot_id,
             "integrity_warnings": list(self.integrity_warnings),
@@ -493,8 +494,16 @@ class AppState:
             return backup_path
         return None
 
+    async def _set_paint_holding(self, holding: bool) -> None:
+        if self.paint_holding != holding:
+            self.paint_holding = holding
+            await self.broadcast({"type": "paint_state", "holding": holding})
+
     async def stop_paint_hold(self) -> None:
-        self.paint_holding = False
+        await self._cancel_paint_task()
+        await self._set_paint_holding(False)
+
+    async def _cancel_paint_task(self) -> None:
         task = self._paint_hold_task
         self._paint_hold_task = None
         if task is not None and not task.done():
@@ -514,8 +523,9 @@ class AppState:
         interval_sec: float = 0.8,
     ) -> None:
         """Hold a static DDP frame indefinitely so WLED's ~2.5s DDP live timeout never reverts it."""
-        await self.stop_paint_hold()
-        self.paint_holding = True
+        # Cancel without clearing the flag, so a refresh does not flash the buttons off and on.
+        await self._cancel_paint_task()
+        await self._set_paint_holding(True)
         ctrls_copy = list(controllers)
         table_copy = list(led_table)
         rgb_copy = rgb.copy()
@@ -526,6 +536,7 @@ class AppState:
                 while self.paint_holding:
                     await asyncio.sleep(interval_sec)
                     if not self.paint_holding or self.scanning or self.engine.running:
+                        await self._set_paint_holding(False)
                         break
                     try:
                         self.ddp.send_global_frame(ctrls_copy, table_copy, rgb_copy)
@@ -2501,6 +2512,13 @@ async def paint_coverage():
     }
 
 
+@app.post("/api/map/paint-coverage/stop")
+async def stop_paint_coverage():
+    """Release the Paint Unmapped hold. Sends no blackout: WLED returns to its own preset after its live timeout."""
+    await state.stop_paint_hold()
+    return {"ok": True, "holding": False, "summary_text": "Paint Unmapped off"}
+
+
 @app.post("/api/map/blink-led")
 async def blink_single_led(req: BlinkLedRequest):
     if not state.project.led_table:
@@ -3497,6 +3515,7 @@ async def websocket_endpoint(ws: WebSocket):
                     "type": "sync_status",
                     "scanning": state.scanning,
                     "scan_progress": state.scan_progress,
+                    "paint_holding": state.paint_holding,
                     "server_boot_id": state.server_boot_id,
                 }
             )

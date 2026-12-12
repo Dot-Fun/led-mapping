@@ -84,7 +84,8 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `DELETE /api/rounds/{round_id}` | Removes round, re-solves, saves, syncs scene. |
 | **3D Map & Tools** | `POST /api/map/solve` | `{interpolate_occluded=true, max_interp_gap=8, scale_meters_per_unit=1.0, rotation_euler_deg=[0,0,0]}` — Re-solves, saves, syncs scene. |
 | | `POST /api/map/auto-level` | Re-solves base `[0,0,0]`, RANSAC-fits dominant vertical plane (`\|ny\| < 0.5`, >=10 measured LEDs in component 0), solves exact `Rx(pitch)` + `Ry(yaw)` Euler `[pitch, yaw, 0.0]` so wall faces `+Z`, re-solves, saves, syncs. |
-| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **measured LEDs + temporary bridges OFF `(0,0,0)`**, **interpolated LEDs bright BLUE `(0,0,255)`**, and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. |
+| | `POST /api/map/paint-coverage` | Stops engine; paints physical LEDs via DDP with **measured LEDs + temporary bridges OFF `(0,0,0)`**, **interpolated LEDs bright BLUE `(0,0,255)`**, and **unmapped LEDs bright RED `(255,0,0)`**, holding continuously via a `0.8 s` DDP keepalive loop so WLED's ~2.5 s live timeout never reverts it until a scan, effect, identify, or blink takes over. Turns the hold on or refreshes it. Returns `holding: true`. |
+| | `POST /api/map/paint-coverage/stop` | Releases the Paint Unmapped hold and returns `holding: false`. Sends no blackout frame, so WLED returns to its own preset after its live timeout. Has no busy guard. |
 | | `POST /api/map/blink-led` | `{global_id, duration_ms=1200}` (max 3s). Pauses engine if running, lights single LED white, restores engine or blackouts. |
 | | `GET /api/map/export` | Returns raw `Map3DResult` JSON. |
 | **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects, `sync_fps`, `sync_latch`, `recommended_fps`, `effective_fps`, `bottleneck_controller`, `max_bus_latch_ms`). |
@@ -106,7 +107,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `PATCH /api/groups/{group_id}` | Live-updates group enable/disable, painted `led_ids`, 3D `shape` / `clear_shape` / `capture_from_shape`, isolated `corridor` planes, `animation` (any plane anim, built-in shader, or custom per-scene effect), `brightness`, or `params` and hot-syncs `EffectEngine`. |
 | | `DELETE /api/groups/{group_id}` | Deletes an `LEDGroup`. |
 | | `POST /api/groups/play` | Starts `group_show` to run all enabled groups simultaneously with their own animations & isolated planes. |
-| **Mobile Install / Web Cam** | `GET /api/status` | Lightweight Studio work-state payload (`busy`, `scanning`, `task`, `stage`, `pct`, `message`, `work_seq`, `completion_seq`, `last_completion_status`, `last_completion_message`, `wled_watching`, `integrity_warnings`) polled by Android/iOS companions and embedded in `/api/webcam/{register,poll,preview-frame}` so all phones lock action buttons while work is running and play Terran advisor voice announcements on scan start & completion; mutating endpoints return `409 Conflict` while busy. `integrity_warnings` surfaces any `validate_project_integrity()` issues from the latest scene sync. |
+| **Mobile Install / Web Cam** | `GET /api/status` | Lightweight Studio work-state payload (`busy`, `scanning`, `task`, `stage`, `pct`, `message`, `work_seq`, `completion_seq`, `last_completion_status`, `last_completion_message`, `wled_watching`, `paint_holding`, `integrity_warnings`) polled by Android/iOS companions and embedded in `/api/webcam/{register,poll,preview-frame}` so all phones lock action buttons while work is running and play Terran advisor voice announcements on scan start & completion; mutating endpoints return `409 Conflict` while busy. `integrity_warnings` surfaces any `validate_project_integrity()` issues from the latest scene sync. |
 | | `GET /api/audio/{clip_name}` | Serves bundled Terran advisor (`*bleep*` + `speed=1.6` / `atempo=1.5`) voice clips (`scan_started.mp3`, `scan_complete.mp3`) for Studio UI and Safari Web Cam `/cam`. |
 | | `GET /cam` | Standalone zero-install Safari/Browser Web Camera app (served over companion HTTPS `:8443` via auto-generated self-signed cert in `projects/.tls/` so iOS Safari `getUserMedia` works over LAN without an app install). |
 | | `POST /api/webcam/register` | Registers a browser camera (`transport="browser"`) in `CameraFleetManager`. |
@@ -127,13 +128,14 @@ Clients connect to `/ws`; inbound client text is drained and ignored. Broadcast 
 
 | `type` | Fields | Emitted When |
 |---|---|---|
-| `sync_status` | `scanning`, `scan_progress` | Sent immediately on `/ws` connect so new/reconnecting tabs hydrate mid-scan progress in real time. |
+| `sync_status` | `scanning`, `scan_progress`, `paint_holding` | Sent immediately on `/ws` connect so new/reconnecting tabs hydrate mid-scan progress in real time. |
 | `scan_progress` | `round_id`, `stage` (`starting\|preamble\|coding\|decoding\|diffused_recovery\|solving\|sequential`), `step`, `total`, `pct`, `message` | Each stage/frame during `start_scan_round()` and `run_scan_round()`. |
 | `scan_complete` | `round_id` | After scan round solves & saves. |
 | `scan_failed` | `message` | When a scan raises an error so all tabs clear scanning state cleanly. |
 | `state_changed` | `reason` | After controller/project/round/map mutations so all open tabs sync immediately. |
 | `wled_discovered` | `controller`, `spoken` | When an armed `WLEDRegistry` detects a newly online or reconnected controller while the active scene is unlocked (also triggers `WLEDAnnouncer` `"<name> online."` speech and a live Studio toast). |
 | `wled_offline` | `controller`, `spoken` | When an armed `WLEDRegistry` marks a previously online controller offline after the 60 s heartbeat debounce while unlocked (also triggers `WLEDAnnouncer` `"<name> offline."` speech, a live error toast, and turns its mapped 3D LEDs bright red). |
+| `paint_state` | `holding` | Sent when the Paint Unmapped hold starts or stops for any reason (stop route, scan, effect start, scene load). Studio and the phones colour their paint button green from it. |
 | `effect_state` | `state` | Lightweight effect state push on `/ws` connect and after `/api/effects/{start,update,stop,toggle}` (avoids re-fetching `/api/project` during live slider drags). |
 | `ui_settings` | `settings` | Shared `StudioSettings` push on `/ws` connect and after `POST /api/settings` or scene switches so every open browser stays live-synced. |
 | `cal_progress` | `camera_id`, `step`, `total`, `message` | Each frame during ChArUco capture. |
@@ -197,14 +199,14 @@ Source: `web/src/App.tsx`, `web/src/components/Viewport3D.tsx`, `web/src/styles.
 - **Right Slide-Over Drawer (`.hud-drawer`, 356px):** 4 tabs (`effects`, `scan`, `cameras`, `controllers`) plus `closed`. Polls REST endpoints every 5s alongside live `/ws` updates. The `controllers` tab displays the lock-aware WLED monitor status pill (`Listening for new WLEDs · voice alerts active` vs `WLED discovery paused (scene locked)`), incoming `wled_discovered` / `wled_offline` WebSocket events trigger live toasts and refreshes, and any offline controller's mapped LEDs render **bright RED** on the 3D canvas across all color modes (including live WebSocket RGB playback) with an `offline` badge on the `WLED FLEET` HUD chip and LED inspector.
 - **Effect persistence & boot resume:** `SceneEffectSettings` (`effect_id`, `fps`, `brightness`, `params`, `sync_fps`, `sync_latch`, `running`) is persisted in `project.json` whenever playback starts, stops, or updates; on server boot, `lifespan()` restores those settings and automatically resumes `EffectEngine` playback when `running == true` (skipped under `PYTEST_CURRENT_TEST`).
 - **Auto-reload across server updates:** `AppState.server_boot_id` is included in `GET /api/status` and `/ws` `sync_status`; `GET /` and `/index.html` send `Cache-Control: no-cache`, and `web/src/App.tsx` automatically calls `window.location.reload()` whenever a reconnecting `/ws` reports a new `server_boot_id`.
-- **Bottom Floating Dock (`.floating-dock`):** Play/Stop DDP, Scan Round, Paint Unmapped, Lock Cams, 3D Cams toggle (`C`, syncs `show_cameras`), PIP toggle, Add Phone QR, Inspector toggle.
+- **Bottom Floating Dock (`.floating-dock`):** Play/Stop DDP, Scan Round, Paint Unmapped (a toggle, green `.dock-btn.live` while `paint_holding` is true), Lock Cams, 3D Cams toggle (`C`, syncs `show_cameras`), PIP toggle, Add Phone QR, Inspector toggle.
 - **Live Camera PIP Tray (`.pip-tray`):** Collapsible bottom-left strip streaming `/api/cameras/{id}/preview`. Both `.pip-tile img` and `.drawer-preview` enforce **`object-fit: contain`** on `#020617` so portrait phone streams never crop or distort.
 
 ### Field Keyboard Shortcuts
 Ignored when focus is in `INPUT`/`TEXTAREA`/`SELECT` or when `⌘K` is open:
 - `Space` — Play / Stop DDP stream
 - `S` — Start Scan Round
-- `P` — Paint physical accuracy heatmap + switch viewport to `coverage`
+- `P` — Toggle Paint Unmapped. Turning it on also switches the viewport to `coverage`
 - `L` — Lock All Camera Exposures
 - `1` / `2` / `3` / `4` — Switch right drawer to `3D FX` / `Scan` / `Cams` / `WLED`
 - `⌘K` / `Ctrl+K` (`Esc` closes) — Command Palette (field actions, effects, per-controller identify flash)

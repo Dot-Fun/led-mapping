@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.ToneGenerator
@@ -13,15 +14,19 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.TextureView
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.doOnLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +45,7 @@ import java.net.URL
 class MainActivity : AppCompatActivity() {
 
     private lateinit var texturePreview: TextureView
+    private lateinit var overlay: View
     private lateinit var txtEndpoint: TextView
     private lateinit var txtStatus: TextView
     private lateinit var txtRemote: TextView
@@ -72,6 +78,9 @@ class MainActivity : AppCompatActivity() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var dimmed = false
+    @Volatile
+    private var paintHolding = false
+    private var uiRotationDeg = 0
 
     private val preferredHttpPort = 8788
     private var activeHttpPort = 8788
@@ -87,6 +96,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         texturePreview = findViewById(R.id.texturePreview)
+        overlay = findViewById(R.id.overlay)
         txtEndpoint = findViewById(R.id.txtEndpoint)
         txtStatus = findViewById(R.id.txtStatus)
         txtRemote = findViewById(R.id.txtRemote)
@@ -100,7 +110,7 @@ class MainActivity : AppCompatActivity() {
         btnUpdate = findViewById(R.id.btnUpdate)
 
         btnScan.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteScan() }
-        btnHeatmap.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction("/api/map/paint-coverage", null, "Painted Accuracy Heatmap (Green/Yellow/Red)") }
+        btnHeatmap.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction(if (paintHolding) "/api/map/paint-coverage/stop" else "/api/map/paint-coverage", null, "Painted Accuracy Heatmap (Green/Yellow/Red)") }
         btnUndo.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction("/api/rounds/undo-last", null, "Undid last round") }
         btnFx.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction("/api/effects/toggle", null, "Toggled 3D FX") }
         btnLedPreset.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); cameraController?.applyLedScanPreset() }
@@ -128,7 +138,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun startServices() {
         val controller = CameraController(this, texturePreview) { msg ->
-            runOnUiThread { txtStatus.text = msg }
+            runOnUiThread {
+                txtStatus.text = msg
+                applyUiRotation(cameraController?.deviceOrientationDeg ?: 0)
+            }
         }
         cameraController = controller
         controller.start()
@@ -171,6 +184,30 @@ class MainActivity : AppCompatActivity() {
 
         val ip = getLocalIp()
         txtEndpoint.text = "http://$ip:$activeHttpPort  ($deviceId)"
+    }
+
+    // The Activity stays portrait-locked for the camera pipeline. Only the controls overlay turns upright.
+    private fun applyUiRotation(deg: Int) {
+        if (deg == uiRotationDeg) return
+        uiRotationDeg = deg
+        val root = overlay.parent as View
+        root.doOnLayout {
+            val swap = uiRotationDeg % 180 != 0
+            overlay.layoutParams = FrameLayout.LayoutParams(
+                if (swap) root.height else root.width,
+                if (swap) root.width else root.height,
+                Gravity.CENTER
+            )
+            overlay.rotation = -uiRotationDeg.toFloat()
+        }
+    }
+
+    private fun setPaintHolding(on: Boolean) {
+        if (on == paintHolding) return
+        paintHolding = on
+        runOnUiThread {
+            btnHeatmap.backgroundTintList = ColorStateList.valueOf(if (on) 0xFF15803D.toInt() else 0xFF26211E.toInt())
+        }
     }
 
     private fun toggleDim() {
@@ -335,6 +372,7 @@ class MainActivity : AppCompatActivity() {
 
                         studioBusy = busy
                         updateUiBusyState()
+                        setPaintHolding(obj.optBoolean("paint_holding", false))
 
                         val prevWork = lastWorkSeq
                         if (prevWork == null) {
@@ -439,6 +477,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val resp = postJson("$host$path", jsonBody ?: "{}", timeoutMs = 120_000)
                 val msg = resp.optString("summary_text", fallbackMsg)
+                if (resp.has("holding")) setPaintHolding(resp.optBoolean("holding"))
                 runOnUiThread {
                     txtRemote.setTextColor(0xFF4ADE80.toInt())
                     txtRemote.text = "✓ $msg"
