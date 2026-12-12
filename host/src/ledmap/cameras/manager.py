@@ -683,7 +683,17 @@ class CameraFleetManager:
         for cam in self.get_enabled_cameras():
             try:
                 if cam.platform in ("android", "ios"):
-                    results[cam.id] = await self.configure_camera(cam.id, {"led_preset": True})
+                    prev_fd = (
+                        cam.current_config.get("focus_distance")
+                        if cam.current_config.get("manual_focus")
+                        else None
+                    )
+                    res = await self.configure_camera(cam.id, {"led_preset": True})
+                    if prev_fd is not None and abs(float(prev_fd) - 0.35) > 1e-3:
+                        res = await self.configure_camera(
+                            cam.id, {"manual_focus": True, "focus_distance": float(prev_fd)}
+                        )
+                    results[cam.id] = res
                 else:
                     results[cam.id] = await self.configure_camera(
                         cam.id, {"ae_lock": True, "awb_lock": True, "af_lock": True}

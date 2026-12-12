@@ -169,6 +169,21 @@ def _find_connected_components(
     return comps
 
 
+def _robust_cam_span(centers_arr: np.ndarray) -> float:
+    """Estimate spatial camera span while ignoring single escaped outlier poses."""
+    n = len(centers_arr)
+    if n < 2:
+        return 0.0
+    if n <= 4:
+        return float(np.linalg.norm(centers_arr.max(axis=0) - centers_arr.min(axis=0)))
+    p5 = np.percentile(centers_arr, 5, axis=0)
+    p95 = np.percentile(centers_arr, 95, axis=0)
+    span = float(np.linalg.norm(p95 - p5))
+    if span <= 1e-6:
+        span = float(np.linalg.norm(centers_arr.max(axis=0) - centers_arr.min(axis=0)))
+    return span
+
+
 def _enumerate_led_hypotheses(
     gid: int,
     registered_views: list[int],
@@ -180,11 +195,12 @@ def _enumerate_led_hypotheses(
     min_parallax_deg: float = 5.0,
     min_baseline: float = 0.25,
     max_seed_views: int = 12,
+    distinct_cam_min_baseline: float | None = None,
 ) -> list[tuple[np.ndarray, dict[int, int], float, float]]:
     """Generate multi-view 3D hypotheses for one LED from all candidate 2D blobs (including reflections).
 
-    Enforces a real physical camera baseline (`min_baseline`) and parallax angle so stationary
-    repeated cameras across multiple rounds can NEVER triangulate fake floating clumps with themselves!
+    Enforces a scale-adaptive baseline for same-camera multi-round pairs while letting distinct
+    physical cameras captured at close range triangulate cleanly whenever true parallax passes.
     """
     obs_views = [vi for vi in registered_views if gid in views[vi].detections and views[vi].detections[gid]]
     if len(obs_views) < 2:
@@ -202,39 +218,61 @@ def _enumerate_led_hypotheses(
     hypotheses: list[tuple[np.ndarray, dict[int, int], float, float]] = []
     seen_sets: set[frozenset[tuple[int, int]]] = set()
 
-    # Select up to 16 seed views prioritizing calibrated cameras, high blob scores, and DISTINCT 3D
-    # camera positions so stationary desk cameras across 10+ rounds NEVER crowd out moved phone
-    # viewpoints (scale-adaptive so indoor 1m baselines stay distinct even in a 10m+ outdoor yard!).
+    # Count distinct physical cameras per round so close-up stereo pairs rank ahead of stray views
+    cams_in_round: dict[str, set[str]] = defaultdict(set)
+    for vi in obs_views:
+        cams_in_round[views[vi].round_id].add(views[vi].camera_id)
+
+    # Prioritize calibrated cameras, exact codewords (hd == 0), multi-camera rounds, and blob scores
     obs_views_ranked = sorted(
         obs_views,
         key=lambda vi: (
             1 if views[vi].intrinsics.source != "estimated_fov" else 0,
+            1 if views[vi].detections[gid][0].hamming_dist == 0 else 0,
+            1 if len(cams_in_round[views[vi].round_id]) >= 2 else 0,
             views[vi].detections[gid][0].score,
         ),
         reverse=True,
     )
     all_c = np.array([centers[vi] for vi in obs_views_ranked], dtype=np.float64)
-    cam_span = float(np.linalg.norm(all_c.max(axis=0) - all_c.min(axis=0))) if len(all_c) >= 2 else 1.0
-    dedup_dist = min(0.20, max(0.03, 0.04 * cam_span))
+    cam_span = _robust_cam_span(all_c) if len(all_c) >= 2 else 1.0
+    if cam_span <= 1e-6:
+        cam_span = 1.0
+    eff_min_base_same = min(min_baseline, max(0.03, 0.04 * cam_span))
+    eff_min_base_diff = (
+        min(eff_min_base_same, float(distinct_cam_min_baseline))
+        if distinct_cam_min_baseline is not None
+        else min(eff_min_base_same, 0.03)
+    )
+    dedup_same = min(0.05, eff_min_base_same)
+    dedup_diff = min(0.05, eff_min_base_diff)
     seed_views: list[int] = []
     for vi in obs_views_ranked:
-        if all(float(np.linalg.norm(centers[vi] - centers[sv])) >= dedup_dist for sv in seed_views):
+        ok_seed = True
+        for sv in seed_views:
+            if views[vi].round_id == views[sv].round_id and views[vi].camera_id != views[sv].camera_id:
+                continue
+            req_d = dedup_same if views[vi].camera_id == views[sv].camera_id else dedup_diff
+            if float(np.linalg.norm(centers[vi] - centers[sv])) < req_d:
+                ok_seed = False
+                break
+        if ok_seed:
             seed_views.append(vi)
         if len(seed_views) >= max_seed_views:
             break
     if len(seed_views) < 2:
         seed_views = obs_views_ranked[:max_seed_views]
-    eff_min_base = min(min_baseline, max(0.03, 0.04 * cam_span))
     for a_idx in range(len(seed_views)):
         va = seed_views[a_idx]
         cands_a = views[va].detections[gid][:3]
         for b_idx in range(a_idx + 1, len(seed_views)):
             vb = seed_views[b_idx]
-            # Reject zero/tiny-baseline pairs (e.g. same stationary camera across Round 1 & Round 2!)
+            same_cam = views[va].camera_id == views[vb].camera_id
+            req_base = eff_min_base_same if same_cam else eff_min_base_diff
             pair_base = float(np.linalg.norm(centers[va] - centers[vb]))
-            if pair_base < eff_min_base:
+            if pair_base < req_base:
                 continue
-            pair_min_ang = min(min_parallax_deg, 3.0) if views[va].camera_id != views[vb].camera_id else min_parallax_deg
+            pair_min_ang = min_parallax_deg if same_cam else min(min_parallax_deg, 3.0)
             cands_b = views[vb].detections[gid][:3]
             for ca_i, ca in enumerate(cands_a):
                 na = _undistort_uv((ca.u, ca.v), Ks[va], dists[va])
@@ -314,29 +352,44 @@ def _enumerate_led_hypotheses(
                     hypotheses.append((X, chosen, mean_err, quality))
 
     hypotheses.sort(key=lambda h: h[3], reverse=True)
-    return hypotheses[:5]
+    return hypotheses[:8]
 
 
 def _viterbi_select_strip_hypotheses(
     led_table: list[LEDDescriptor],
     hypotheses_by_gid: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]],
+    bus_bounds_by_ctrl: dict[str, list[int]] | None = None,
+    frozen_anchors: dict[int, np.ndarray] | None = None,
 ) -> dict[int, tuple[np.ndarray, dict[int, int], float]]:
-    """Run Strip Viterbi Dynamic Programming per WLED controller to reject reflections/ghosts.
+    """Run Strip Viterbi Dynamic Programming per WLED controller (and per pin when bounds are
+    known) to reject reflections/ghosts.
 
-    Adjacent LEDs on a physical strip have a robust upper-bound step distance. A reflection
-    causes a sudden 3D jump away from the strip chain, so DP cleanly prefers the physically
-    consistent direct-light hypothesis while allowing tight bends and arbitrary 3D draping.
+    Optionally pins untouched frozen anchors as single-hypothesis strip nodes so recovered gaps
+    choose physically continuous on-strip hypotheses rather than spurious multi-view ghosts.
     """
+    all_hyps = dict(hypotheses_by_gid)
+    anchor_gids: set[int] = set()
+    if frozen_anchors:
+        for g, X in frozen_anchors.items():
+            if g not in all_hyps:
+                all_hyps[g] = [(X, {}, 0.0, 100.0)]
+                anchor_gids.add(g)
+
     selected: dict[int, tuple[np.ndarray, dict[int, int], float]] = {}
 
-    # Group LED descriptors by controller sorted by led_index
-    by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
+    # Group LED descriptors by controller (and physical pin when bounds are known), sorted by led_index
+    by_group: dict[Any, list[LEDDescriptor]] = defaultdict(list)
     for d in led_table:
-        by_ctrl[d.controller_id].append(d)
+        key: Any = (
+            (d.controller_id, _bus_index(bus_bounds_by_ctrl, d.controller_id, d.led_index))
+            if bus_bounds_by_ctrl
+            else d.controller_id
+        )
+        by_group[key].append(d)
 
-    for cid, descs in by_ctrl.items():
+    for descs in by_group.values():
         descs.sort(key=lambda d: d.led_index)
-        obs_descs = [d for d in descs if d.global_id in hypotheses_by_gid and hypotheses_by_gid[d.global_id]]
+        obs_descs = [d for d in descs if d.global_id in all_hyps and all_hyps[d.global_id]]
         if not obs_descs:
             continue
 
@@ -346,8 +399,8 @@ def _viterbi_select_strip_hypotheses(
             gap = b.led_index - a.led_index
             if gap <= 0:
                 continue
-            ha = hypotheses_by_gid[a.global_id]
-            hb = hypotheses_by_gid[b.global_id]
+            ha = all_hyps[a.global_id]
+            hb = all_hyps[b.global_id]
             if len(ha) == 1 and len(hb) == 1:
                 step_dists.append(float(np.linalg.norm(hb[0][0] - ha[0][0])) / gap)
         if not step_dists:
@@ -355,7 +408,7 @@ def _viterbi_select_strip_hypotheses(
             for a, b in zip(obs_descs, obs_descs[1:]):
                 gap = max(1, b.led_index - a.led_index)
                 step_dists.append(
-                    float(np.linalg.norm(hypotheses_by_gid[b.global_id][0][0] - hypotheses_by_gid[a.global_id][0][0])) / gap
+                    float(np.linalg.norm(all_hyps[b.global_id][0][0] - all_hyps[a.global_id][0][0])) / gap
                 )
         typical_step = float(np.percentile(step_dists, 75)) if step_dists else 0.1
         max_step = max(typical_step * 2.8, 1e-3)
@@ -366,7 +419,7 @@ def _viterbi_select_strip_hypotheses(
         dp_prev: list[list[int]] = []
 
         for idx, d in enumerate(obs_descs):
-            hyps = hypotheses_by_gid[d.global_id]
+            hyps = all_hyps[d.global_id]
             unary = [-h[3] for h in hyps]  # minimize negative quality
             if idx == 0:
                 dp_cost.append(unary)
@@ -374,7 +427,7 @@ def _viterbi_select_strip_hypotheses(
                 continue
 
             prev_d = obs_descs[idx - 1]
-            prev_hyps = hypotheses_by_gid[prev_d.global_id]
+            prev_hyps = all_hyps[prev_d.global_id]
             gap = max(1, d.led_index - prev_d.led_index)
             limit = max_step * min(gap, 8)  # allow clean breaks over large occluded gaps
 
@@ -407,7 +460,9 @@ def _viterbi_select_strip_hypotheses(
             cur = dp_prev[idx][cur]
 
         for d, hi in zip(obs_descs, chosen_indices):
-            h = hypotheses_by_gid[d.global_id][hi]
+            if d.global_id in anchor_gids:
+                continue
+            h = all_hyps[d.global_id][hi]
             selected[d.global_id] = (h[0], h[1], h[2])
 
     return selected
@@ -948,6 +1003,119 @@ def _filter_strip_jump_spikes(
     return dropped
 
 
+_REACH_SLACK = 1.5  # wire cannot stretch: lights g positions apart are at most g steps apart, plus noise
+_MIN_RUN = 3
+
+
+def _fill_strip_gaps(
+    real_led_table: list[LEDDescriptor],
+    all_solved_points: dict[int, tuple[np.ndarray, int, float, int, float]],
+    bus_bounds_by_ctrl: dict[str, list[int]],
+    max_interp_gap: int,
+) -> dict[int, tuple[np.ndarray, int, float]]:
+    """Drop measured lights no strip could reach, then linearly fill occluded gaps.
+
+    Two lights `g` positions apart on one pin sit at most `_REACH_SLACK * step * g` apart. Lights
+    within that reach link into runs. A light with <= 2 views in a run shorter than `_MIN_RUN` is a
+    false decode and is removed from `all_solved_points` (mutated in place). Gaps are filled only
+    between lights that are within reach of each other.
+    """
+    by_bus: dict[tuple[str, int], list[LEDDescriptor]] = defaultdict(list)
+    for d in real_led_table:
+        by_bus[(d.controller_id, _bus_index(bus_bounds_by_ctrl, d.controller_id, d.led_index))].append(d)
+
+    def dist(a: LEDDescriptor, b: LEDDescriptor) -> float:
+        return float(np.linalg.norm(all_solved_points[b.global_id][0] - all_solved_points[a.global_id][0]))
+
+    def same_comp(a: LEDDescriptor, b: LEDDescriptor) -> bool:
+        return all_solved_points[a.global_id][3] == all_solved_points[b.global_id][3]
+
+    def proven(steps: list[float], n_measured: int) -> bool:
+        # A real strip has close steps between nearly all its measured lights, and they agree.
+        # False decodes sit far apart along the pin, and the few close pairs can agree by luck.
+        if len(steps) < 8 or len(steps) < 0.8 * (n_measured - 1):
+            return False
+        p25, p75 = np.percentile(steps, [25, 75])
+        return bool(p75 <= 2.0 * p25)
+
+    measured: dict[tuple[str, int], list[LEDDescriptor]] = {}
+    steps_by_bus: dict[tuple[str, int], list[float]] = {}
+    for key, descs in by_bus.items():
+        descs.sort(key=lambda d: d.led_index)
+        meas = [d for d in descs if d.global_id in all_solved_points]
+        measured[key] = meas
+        steps_by_bus[key] = [
+            dist(a, b) / (b.led_index - a.led_index)
+            for a, b in zip(meas, meas[1:])
+            if 0 < b.led_index - a.led_index <= 4 and same_comp(a, b)
+        ]
+    # A pin's own median step cannot judge that pin when its points are false decodes, so pins
+    # that cannot prove their own step are judged by the step of the pins that can.
+    pooled = [s for key, steps in steps_by_bus.items() if proven(steps, len(measured[key])) for s in steps]
+    scene_step = float(np.median(pooled)) if pooled else None
+
+    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
+    for key, descs in by_bus.items():
+        meas, steps = measured[key], steps_by_bus[key]
+        step = float(np.median(steps)) if steps else scene_step
+        if step is not None and scene_step is not None and not proven(steps, len(meas)):
+            # An unproven pin may claim a smaller step than the scene (a dense strip), never a larger one.
+            # shortcut: an unproven pin with a larger pitch than the scene loses real lights, give it a per-pin pitch setting if that ever happens
+            step = min(step, scene_step)
+        reach = _REACH_SLACK * step if step is not None else float("inf")
+
+        parent = list(range(len(meas)))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i, a in enumerate(meas):
+            for j in range(i + 1, len(meas)):
+                gap = meas[j].led_index - a.led_index
+                if gap > max_interp_gap:
+                    break
+                if same_comp(a, meas[j]) and dist(a, meas[j]) <= reach * gap:
+                    parent[find(i)] = find(j)
+
+        kept = meas
+        # Same floor as the singleton guard: a pin under 10 LEDs cannot be asked for a run
+        if scene_step is not None and len(descs) >= 10:
+            run_size: dict[int, int] = defaultdict(int)
+            for i in range(len(meas)):
+                run_size[find(i)] += 1
+            kept = []
+            for i, d in enumerate(meas):
+                if run_size[find(i)] < _MIN_RUN and all_solved_points[d.global_id][1] <= 2:
+                    del all_solved_points[d.global_id]
+                else:
+                    kept.append(d)
+
+        at = {d.led_index: d for d in descs}
+        for a, b in zip(kept, kept[1:]):
+            gap = b.led_index - a.led_index
+            if not (1 < gap <= max_interp_gap) or not same_comp(a, b):
+                continue
+            seg_len = dist(a, b)
+            if seg_len > reach * gap:
+                continue
+            Xa, Xb = all_solved_points[a.global_id][0], all_solved_points[b.global_id][0]
+            for k in range(1, gap):
+                dk = at.get(a.led_index + k)
+                if dk is None:
+                    continue
+                t = k / float(gap)
+                # Uncertainty peaks in the middle of the gap
+                interpolated[dk.global_id] = (
+                    (1.0 - t) * Xa + t * Xb,
+                    all_solved_points[a.global_id][3],
+                    seg_len * min(t, 1.0 - t) * 0.5,
+                )
+    return interpolated
+
+
 def solve_multi_round_3d(
     rounds: list[ScanRound],
     led_table: list[LEDDescriptor],
@@ -1279,7 +1447,9 @@ def solve_multi_round_3d(
             if hyps:
                 hyps_by_gid[gid] = hyps
 
-        viterbi_sel = _viterbi_select_strip_hypotheses(solver_led_table, hyps_by_gid)
+        viterbi_sel = _viterbi_select_strip_hypotheses(
+            solver_led_table, hyps_by_gid, bus_bounds_by_ctrl=bus_bounds_by_ctrl
+        )
         if viterbi_sel:
             pts_3d = {g: val[0] for g, val in viterbi_sel.items()}
             obs_by_gid = {g: val[1] for g, val in viterbi_sel.items()}
@@ -1375,7 +1545,9 @@ def solve_multi_round_3d(
             )
             if hyps:
                 hyps_post[gid] = hyps
-        viterbi_post = _viterbi_select_strip_hypotheses(solver_led_table, hyps_post)
+        viterbi_post = _viterbi_select_strip_hypotheses(
+            solver_led_table, hyps_post, bus_bounds_by_ctrl=bus_bounds_by_ctrl
+        )
         if len(viterbi_post) >= max(4, int(0.75 * len(pts_3d))):
             prev_pts = pts_3d
             prev_obs = obs_by_gid
@@ -1786,7 +1958,14 @@ def solve_multi_round_3d(
             if gid not in all_solved_points or conf > all_solved_points[gid][4]:
                 all_solved_points[gid] = (X, len(obs_by_gid[gid]), mean_e, comp_id, conf)
 
-        for v in registered:
+        valid_reg = [
+            v
+            for v in registered
+            if len(cam_errs[v]) >= 4 and (not cam_errs[v] or float(np.median(cam_errs[v])) <= 25.0)
+        ]
+        emitted_reg = valid_reg if len(valid_reg) >= 2 else registered
+
+        for v in emitted_reg:
             rv, tv = poses[v]
             R, _ = cv2.Rodrigues(rv)
             pos = _cam_center(R, tv)
@@ -1813,7 +1992,7 @@ def solve_multi_round_3d(
         comp_summaries.append(
             ComponentSummary(
                 component_id=comp_id,
-                view_ids=[comp_views[v].view_id for v in registered],
+                view_ids=[comp_views[v].view_id for v in emitted_reg],
                 led_count=sum(1 for g, val in all_solved_points.items() if val[3] == comp_id and g not in virtual_bridge_gids),
                 median_reproj_px=float(np.median(comp_errs)) if comp_errs else 0.0,
             )
@@ -1893,6 +2072,13 @@ def solve_multi_round_3d(
             cam.position = [float(x) for x in pos_out]
             cam.look_dir = [float(x) for x in (R_c @ np.array(cam.look_dir, dtype=np.float64))]
             cam.up_dir = [float(x) for x in (R_c @ np.array(cam.up_dir, dtype=np.float64))]
+            if cam.rvec and len(cam.rvec) == 3:
+                R_old, _ = cv2.Rodrigues(np.array(cam.rvec, dtype=np.float64))
+                R_out = R_old @ R_c.T
+                t_out = -R_out @ pos_out
+                rv_out, _ = cv2.Rodrigues(R_out)
+                cam.rvec = [float(x) for x in rv_out.ravel()]
+                cam.tvec = [float(x) for x in t_out.ravel()]
 
         # Drop empty 0-LED singleton summaries so dead views don't clutter multi-zone warnings
         non_empty_summaries = [cs for cs in comp_summaries if cs.led_count > 0]
@@ -1905,46 +2091,15 @@ def solve_multi_round_3d(
         for gid in v.detections:
             seen_view_counts[gid] += 1
 
-    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
-    if interpolate_occluded and all_solved_points:
-        by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in real_led_table:
-            by_ctrl[d.controller_id].append(d)
-        for cid, descs in by_ctrl.items():
-            descs.sort(key=lambda d: d.led_index)
-            measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
-            # Estimate typical per-LED physical step for this strip so stray outlier points
-            # can never draw multi-meter interpolated dotted lines across empty rooms!
-            local_steps = []
-            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                g = pb - pa
-                if 1 <= g <= 4:
-                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
-                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
-                    if ca == cb:
-                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
-            med_step = float(np.median(local_steps)) if local_steps else 0.08
-            for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                gap = pos_b - pos_a
-                if 1 < gap <= max_interp_gap:
-                    Xa, _, _, comp_a, _ = all_solved_points[da.global_id]
-                    Xb, _, _, comp_b, _ = all_solved_points[db.global_id]
-                    if comp_a != comp_b:
-                        continue
-                    seg_len = float(np.linalg.norm(Xb - Xa))
-                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * scale_meters_per_unit):
-                        continue
-                    for k in range(1, gap):
-                        t = k / float(gap)
-                        dk = descs[pos_a + k]
-                        Xk = (1.0 - t) * Xa + t * Xb
-                        # Uncertainty peaks in the middle of the gap
-                        unc = seg_len * min(t, 1.0 - t) * 0.5
-                        interpolated[dk.global_id] = (Xk, comp_a, unc)
+    interpolated = (
+        _fill_strip_gaps(real_led_table, all_solved_points, bus_bounds_by_ctrl, max_interp_gap)
+        if interpolate_occluded and all_solved_points
+        else {}
+    )
+    for cs in comp_summaries:
+        cs.led_count = sum(
+            1 for g, val in all_solved_points.items() if val[3] == cs.component_id and g not in virtual_bridge_gids
+        )
 
     # Assemble final MappedLED3D list (strictly excluding temporary bridge_only controllers!)
     mapped_leds: list[MappedLED3D] = []
@@ -2271,33 +2426,84 @@ def solve_anchored_patch_3d(
             continue
         K = _K_from_intrinsics(vo.intrinsics)
         dist = _dist_from_intrinsics(vo.intrinsics)
-        obj_p = np.array([existing_measured[g] for g in matches], dtype=np.float64)
-        img_p = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
+        all_obj = np.array([existing_measured[g] for g in matches], dtype=np.float64)
+        all_img = np.array([[vo.detections[g][0].u, vo.detections[g][0].v] for g in matches], dtype=np.float64)
         thresh = 20.0 if vo.intrinsics.source == "estimated_fov" else 10.0
-        ok, rv, tv, inl = cv2.solvePnPRansac(
-            obj_p, img_p, K, dist, iterationsCount=400, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
-        )
-        if not ok or inl is None or len(inl) < 8:
-            continue
-        inl_idx = inl.ravel()
-        ok2, rv2, tv2 = cv2.solvePnP(
-            obj_p[inl_idx], img_p[inl_idx], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        rv_f = rv2.ravel() if ok2 else rv.ravel()
-        tv_f = tv2.ravel() if ok2 else tv.ravel()
-        proj_chk, _ = cv2.projectPoints(obj_p[inl_idx], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
-        errs = np.linalg.norm(proj_chk.reshape(-1, 2) - img_p[inl_idx], axis=1)
         max_med = 10.0 if vo.intrinsics.source == "estimated_fov" else 6.5
-        if float(np.median(errs)) > max_med:
+
+        # Two-stage quality-first PnP: clean multi-pixel anchors first, then re-evaluate all matches
+        raw_subsets = [
+            [i for i, g in enumerate(matches) if vo.detections[g][0].psf_sigma > 0.55],
+            [i for i, g in enumerate(matches) if vo.detections[g][0].psf_sigma > 0.55 and vo.detections[g][0].hamming_dist == 0],
+            list(range(len(matches))),
+        ]
+        seen_subsets: set[tuple[int, ...]] = set()
+        best: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+        for sub_pos, sub_idx in enumerate(raw_subsets):
+            if len(sub_idx) < 8:
+                continue
+            key = tuple(sub_idx)
+            if key in seen_subsets:
+                continue
+            seen_subsets.add(key)
+
+            sub_obj = all_obj[sub_idx]
+            sub_img = all_img[sub_idx]
+            ok, rv, tv, inl = cv2.solvePnPRansac(
+                sub_obj, sub_img, K, dist, iterationsCount=2000, reprojectionError=thresh, flags=cv2.SOLVEPNP_SQPNP
+            )
+            if not ok or inl is None or len(inl) < 8:
+                continue
+            inl_sub = inl.ravel()
+            ok2, rv2, tv2 = cv2.solvePnP(
+                sub_obj[inl_sub], sub_img[inl_sub], K, dist, rv, tv, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+            )
+            rv_f = rv2.ravel() if ok2 else rv.ravel()
+            tv_f = tv2.ravel() if ok2 else tv.ravel()
+
+            proj_all, _ = cv2.projectPoints(all_obj, rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+            errs_all = np.linalg.norm(proj_all.reshape(-1, 2) - all_img, axis=1)
+            full_inl = np.flatnonzero(errs_all <= thresh)
+            if len(full_inl) < 8:
+                continue
+
+            ok3, rv3, tv3 = cv2.solvePnP(
+                all_obj[full_inl],
+                all_img[full_inl],
+                K,
+                dist,
+                rv_f.reshape(3, 1),
+                tv_f.reshape(3, 1),
+                useExtrinsicGuess=True,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if ok3:
+                rv_f = rv3.ravel()
+                tv_f = tv3.ravel()
+            proj_chk, _ = cv2.projectPoints(all_obj[full_inl], rv_f.reshape(3, 1), tv_f.reshape(3, 1), K, dist)
+            errs = np.linalg.norm(proj_chk.reshape(-1, 2) - all_img[full_inl], axis=1)
+            med_err = float(np.median(errs))
+            if med_err > max_med:
+                continue
+
+            R_f, _ = cv2.Rodrigues(rv_f)
+            if enforce_world_gravity and vo.gravity_cam and len(vo.gravity_cam) == 3:
+                gc = np.asarray(vo.gravity_cam, dtype=np.float64)
+                gcn = float(np.linalg.norm(gc))
+                if gcn > 0.1:
+                    cand_gw = (R_f.T @ (gc / gcn)).ravel()
+                    if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, expected_g), -1.0, 1.0)))) > 30.0:
+                        continue
+
+            if best is None or (len(full_inl), -med_err) > (len(best[2]), -best[4]):
+                best = (rv_f, tv_f, full_inl, errs, med_err)
+            if sub_pos == 0 and len(full_inl) >= 40:
+                break
+
+        if best is None:
             continue
+        rv_f, tv_f, full_inl, errs, _ = best
         R_f, _ = cv2.Rodrigues(rv_f)
-        if enforce_world_gravity and vo.gravity_cam and len(vo.gravity_cam) == 3:
-            gc = np.asarray(vo.gravity_cam, dtype=np.float64)
-            gcn = float(np.linalg.norm(gc))
-            if gcn > 0.1:
-                cand_gw = (R_f.T @ (gc / gcn)).ravel()
-                if float(np.degrees(np.arccos(np.clip(np.dot(cand_gw, expected_g), -1.0, 1.0)))) > 30.0:
-                    continue
         anchored.append(vi)
         poses[vi] = (rv_f, tv_f)
         Ks[vi] = K
@@ -2306,21 +2512,31 @@ def solve_anchored_patch_3d(
         # Keep only tight inliers (<= 6.5 px calibrated / <= 12 px estimated_fov) as frozen anchors
         inlier_cut = 12.0 if vo.intrinsics.source == "estimated_fov" else 6.5
         anchor_inliers_by_view[vi] = [
-            (matches[int(idx_i)], 0) for idx_i, err_i in zip(inl_idx, errs) if float(err_i) <= inlier_cut
+            (matches[int(idx_i)], 0) for idx_i, err_i in zip(full_inl, errs) if float(err_i) <= inlier_cut
         ]
 
     if len(anchored) < 2:
         return None
 
-    # Require real physical stereo baseline among anchored patch views (Invariant #2)
+    # Require real physical stereo baseline among anchored patch views (Invariant #2):
+    # keep strict scale-adaptive floor for same-camera multi-round pairs, and parallax-friendly
+    # short floor for distinct physical cameras.
     cam_pos_arr = np.array([cam_centers[v] for v in anchored], dtype=np.float64)
-    patch_cam_span = float(np.linalg.norm(cam_pos_arr.max(axis=0) - cam_pos_arr.min(axis=0)))
-    min_baseline = min(0.25, max(0.03, 0.04 * max(scene_span, patch_cam_span)))
-    max_pair_b = 0.0
+    patch_cam_span = _robust_cam_span(cam_pos_arr)
+    min_baseline_same = min(0.25, max(0.03, 0.04 * max(scene_span, patch_cam_span)))
+    min_baseline_diff = min(min_baseline_same, max(0.015, 1.5 * global_med_step))
+    has_stereo_pair = False
     for i in range(len(anchored)):
+        va = anchored[i]
         for j in range(i + 1, len(anchored)):
-            max_pair_b = max(max_pair_b, float(np.linalg.norm(cam_centers[anchored[i]] - cam_centers[anchored[j]])))
-    if max_pair_b < min_baseline:
+            vb = anchored[j]
+            req_b = min_baseline_same if patch_views[va].camera_id == patch_views[vb].camera_id else min_baseline_diff
+            if float(np.linalg.norm(cam_centers[va] - cam_centers[vb])) >= req_b:
+                has_stereo_pair = True
+                break
+        if has_stereo_pair:
+            break
+    if not has_stereo_pair:
         return None
 
     # 4. Identify target LEDs: (a) unmapped/new LEDs, and (b) auto-detected MOVED LEDs!
@@ -2330,60 +2546,96 @@ def solve_anchored_patch_3d(
             if cands:
                 obs_views_by_gid[gid].append(vi)
 
+    R_mats = {vi: cv2.Rodrigues(poses[vi][0])[0] for vi in anchored}
     unmapped_targets: set[int] = set()
     moved_candidates: set[int] = set()
+    mov_min_round: dict[int, int] = {}
     for gid, vlist in obs_views_by_gid.items():
         if len(vlist) < 2:
             continue
         if gid not in existing_measured:
             unmapped_targets.add(gid)
             continue
-        # Check whether >= 2 anchored views with stereo parallax strongly disagree with old 3D position (> 15 px)
+        # Chronological move detection: find latest round agreeing with X_old (with z > 0.05),
+        # and only flag a physical move if >= 2 strictly later views with exact codewords (hd == 0),
+        # positive depth, and >= 5 deg parallax disagree significantly with X_old.
         X_old = existing_measured[gid]
-        disagree_views: list[int] = []
+        agree_max_r = 0
+        per_v: list[tuple[int, int, float, int, float, float]] = []
         for vi in vlist:
+            z_old = float((R_mats[vi] @ X_old + poses[vi][1])[2])
             pr = _project_point(X_old, poses[vi][0], poses[vi][1], Ks[vi], dists[vi])
-            min_e = min(float(np.hypot(pr[0] - c.u, pr[1] - c.v)) for c in patch_views[vi].detections[gid])
-            if min_e > 15.0:
-                disagree_views.append(vi)
-        if len(disagree_views) >= 2:
-            ang_dis = _triangulation_angle_deg(X_old, [cam_centers[v] for v in disagree_views])
+            cands = patch_views[vi].detections[gid]
+            min_e = min(float(np.hypot(pr[0] - c.u, pr[1] - c.v)) for c in cands)
+            r_vi = view_round_idx[vi]
+            is_est = patch_views[vi].intrinsics.source == "estimated_fov"
+            agree_cut = 15.0 if is_est else 10.0
+            dis_cut = 40.0 if is_est else 25.0
+            per_v.append((vi, r_vi, min_e, cands[0].hamming_dist, dis_cut, z_old))
+            if z_old > 0.05 and min_e <= agree_cut and r_vi > agree_max_r:
+                agree_max_r = r_vi
+        disagree_after = [
+            vi
+            for vi, r_vi, e, hd, dc, z_old in per_v
+            if r_vi > agree_max_r and hd == 0 and z_old > 0.05 and e > dc
+        ]
+        if len(disagree_after) >= 2:
+            ang_dis = _triangulation_angle_deg(X_old, [cam_centers[v] for v in disagree_after])
             if ang_dis >= 5.0:
                 moved_candidates.add(gid)
+                mov_min_round[gid] = min(view_round_idx[v] for v in disagree_after)
 
     target_gids = unmapped_targets | moved_candidates
 
-    # Remove moved_candidates from anchor_inliers_by_view so BA never pulls cameras toward stale spots
-    if moved_candidates:
+    # Strip moved_candidates from anchor_inliers_by_view ONLY on or after their move round
+    if mov_min_round:
         for vi in anchored:
+            r_vi = view_round_idx[vi]
             anchor_inliers_by_view[vi] = [
-                (g, ci) for g, ci in anchor_inliers_by_view[vi] if g not in moved_candidates
+                (g, ci)
+                for g, ci in anchor_inliers_by_view[vi]
+                if g not in mov_min_round or r_vi < mov_min_round[g]
             ]
 
-    # 5. Triangulate, Viterbi-select, mini-BA polish, and spike-filter ONLY target LEDs
+    untouched_anchors = {g: X for g, X in existing_measured.items() if g not in moved_candidates}
+
+    # 5. Two-pass stereo-pair polish: seed at 18px into Cauchy mini-BA so paired cameras lock
+    #    together epipolarly, then re-enumerate at strict 12px, Anchor-Guided Viterbi-filter, and polish.
     target_pts: dict[int, np.ndarray] = {}
     target_obs: dict[int, dict[int, int]] = {}
     if target_gids:
-        hyps: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]] = {}
-        for gid in sorted(target_gids):
-            hs = _enumerate_led_hypotheses(
-                gid,
-                anchored,
-                patch_views,
-                poses,
-                Ks,
-                dists,
-                max_reproj_px=12.0,
-                min_parallax_deg=5.0,
-                min_baseline=min_baseline,
+        for pass_reproj, ba_nfev in ((18.0, 45), (12.0, 30)):
+            hyps: dict[int, list[tuple[np.ndarray, dict[int, int], float, float]]] = {}
+            for gid in sorted(target_gids):
+                cand_views = (
+                    [v for v in anchored if view_round_idx[v] >= mov_min_round[gid]]
+                    if gid in mov_min_round
+                    else anchored
+                )
+                hs = _enumerate_led_hypotheses(
+                    gid,
+                    cand_views,
+                    patch_views,
+                    poses,
+                    Ks,
+                    dists,
+                    max_reproj_px=pass_reproj,
+                    min_parallax_deg=5.0,
+                    min_baseline=min_baseline_same,
+                    distinct_cam_min_baseline=min_baseline_diff,
+                )
+                if hs:
+                    hyps[gid] = hs
+            viterbi_sel = _viterbi_select_strip_hypotheses(
+                real_led_table,
+                hyps,
+                bus_bounds_by_ctrl=bus_bounds_by_ctrl,
+                frozen_anchors=untouched_anchors,
             )
-            if hs:
-                hyps[gid] = hs
-        viterbi_sel = _viterbi_select_strip_hypotheses(real_led_table, hyps)
-        target_pts = {g: val[0] for g, val in viterbi_sel.items()}
-        target_obs = {g: val[1] for g, val in viterbi_sel.items()}
-
-        if target_pts:
+            target_pts = {g: val[0] for g, val in viterbi_sel.items()}
+            target_obs = {g: val[1] for g, val in viterbi_sel.items()}
+            if not target_pts:
+                break
             poses, target_pts = _run_anchored_patch_ba(
                 anchored,
                 patch_views,
@@ -2394,13 +2646,13 @@ def solve_anchored_patch_3d(
                 anchor_inliers_by_view,
                 target_pts,
                 target_obs,
-                max_nfev=45,
+                max_nfev=ba_nfev,
             )
-            # Refresh camera centers after mini-BA
             for vi in anchored:
                 Rv, _ = cv2.Rodrigues(poses[vi][0])
                 cam_centers[vi] = _cam_center(Rv, poses[vi][1])
 
+        if target_pts:
             # Per-observation outlier pruning (>6 px) on target LEDs
             pruned_any = False
             for gid in list(target_pts.keys()):
@@ -2483,7 +2735,7 @@ def solve_anchored_patch_3d(
         confirmed_moved = set()
 
     newly_mapped = set(target_pts.keys()) - confirmed_moved
-    new_valid_from_round = {gid: first_patch_round_idx for gid in confirmed_moved}
+    new_valid_from_round = {gid: mov_min_round.get(gid, first_patch_round_idx) for gid in confirmed_moved}
 
     # 6. Splice updated target LEDs into frozen existing_map and re-interpolate cleanly
     all_solved_points: dict[int, tuple[np.ndarray, int, float, int, float]] = {}
@@ -2507,44 +2759,12 @@ def solve_anchored_patch_3d(
         conf = float(np.clip(1.0 - me / 12.0, 0.1, 1.0)) * min(1.0, len(obs_map) / 3.0)
         all_solved_points[gid] = (X, len(obs_map), me, primary_cid, conf)
 
-    # Re-run Stage 6 bus-aware interpolation cleanly across all real controllers
-    interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
-    if interpolate_occluded and all_solved_points:
-        by_ctrl: dict[str, list[LEDDescriptor]] = defaultdict(list)
-        for d in real_led_table:
-            by_ctrl[d.controller_id].append(d)
-        for cid, descs in by_ctrl.items():
-            descs.sort(key=lambda d: d.led_index)
-            measured_pos = [(idx, d) for idx, d in enumerate(descs) if d.global_id in all_solved_points]
-            local_steps = []
-            for (pa, da), (pb, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                g = pb - pa
-                if 1 <= g <= 4:
-                    Xa, _, _, ca, _ = all_solved_points[da.global_id]
-                    Xb, _, _, cb, _ = all_solved_points[db.global_id]
-                    if ca == cb:
-                        local_steps.append(float(np.linalg.norm(Xb - Xa)) / g)
-            med_step = float(np.median(local_steps)) if local_steps else 0.08
-            for (pos_a, da), (pos_b, db) in zip(measured_pos, measured_pos[1:]):
-                if _bus_index(bus_bounds_by_ctrl, cid, da.led_index) != _bus_index(bus_bounds_by_ctrl, cid, db.led_index):
-                    continue
-                gap = pos_b - pos_a
-                if 1 < gap <= max_interp_gap:
-                    Xa, _, _, comp_a, _ = all_solved_points[da.global_id]
-                    Xb, _, _, comp_b, _ = all_solved_points[db.global_id]
-                    if comp_a != comp_b:
-                        continue
-                    seg_len = float(np.linalg.norm(Xb - Xa))
-                    if local_steps and seg_len > max(med_step * max(4.0, gap * 2.2), 0.08 * existing_map.scale_meters_per_unit):
-                        continue
-                    for k in range(1, gap):
-                        t = k / float(gap)
-                        dk = descs[pos_a + k]
-                        Xk = (1.0 - t) * Xa + t * Xb
-                        unc = seg_len * min(t, 1.0 - t) * 0.5
-                        interpolated[dk.global_id] = (Xk, comp_a, unc)
+    # Re-check every light (frozen ones too) against strip reach, then re-fill occluded gaps
+    interpolated = (
+        _fill_strip_gaps(real_led_table, all_solved_points, bus_bounds_by_ctrl, max_interp_gap)
+        if interpolate_occluded and all_solved_points
+        else {}
+    )
 
     # Assemble updated MappedLED3D list & camera poses
     seen_in_patch: dict[int, int] = defaultdict(int)
@@ -2624,8 +2844,15 @@ def solve_anchored_patch_3d(
                 )
             )
 
-    # Merge existing solved cameras + newly anchored patch cameras (dedup by view_id)
-    cam_by_vid = {c.view_id: c.model_copy(deep=True) for c in existing_map.cameras}
+    # Merge existing solved cameras (filtering legacy ghost outliers) + newly anchored patch cameras
+    max_cam_norm = max(50.0, 20.0 * scene_span)
+    cam_by_vid = {
+        c.view_id: c.model_copy(deep=True)
+        for c in existing_map.cameras
+        if c.inlier_count >= 4
+        and c.median_reproj_px <= 25.0
+        and float(np.linalg.norm(c.position)) <= max_cam_norm
+    }
     for vi in anchored:
         rv, tv = poses[vi]
         R, _ = cv2.Rodrigues(rv)
@@ -2633,6 +2860,21 @@ def solve_anchored_patch_3d(
         look = (R.T @ np.array([0.0, 0.0, 1.0])).ravel()
         up = (R.T @ np.array([0.0, -1.0, 0.0])).ravel()
         vo = patch_views[vi]
+        Kv, dv = Ks[vi], dists[vi]
+        cam_errs_vi: list[float] = []
+        for g_a, ci_a in anchor_inliers_by_view.get(vi, []):
+            if g_a in existing_measured:
+                cands_a = vo.detections.get(g_a)
+                if cands_a and ci_a < len(cands_a):
+                    pr = _project_point(existing_measured[g_a], rv, tv, Kv, dv)
+                    cam_errs_vi.append(float(np.hypot(pr[0] - cands_a[ci_a].u, pr[1] - cands_a[ci_a].v)))
+        for g_t, obs_m in target_obs.items():
+            if vi in obs_m and g_t in target_pts:
+                cands_t = vo.detections.get(g_t)
+                ci_t = obs_m[vi]
+                if cands_t and ci_t < len(cands_t):
+                    pr = _project_point(target_pts[g_t], rv, tv, Kv, dv)
+                    cam_errs_vi.append(float(np.hypot(pr[0] - cands_t[ci_t].u, pr[1] - cands_t[ci_t].v)))
         inl_cnt = len(anchor_inliers_by_view.get(vi, [])) + sum(1 for obs_m in target_obs.values() if vi in obs_m)
         cam_by_vid[vo.view_id] = SolvedCameraPose(
             view_id=vo.view_id,
@@ -2646,7 +2888,7 @@ def solve_anchored_patch_3d(
             up_dir=[float(x) for x in up],
             component_id=primary_cid,
             inlier_count=inl_cnt,
-            median_reproj_px=0.0,
+            median_reproj_px=round(float(np.median(cam_errs_vi)), 3) if cam_errs_vi else 0.0,
         )
 
     out_cams = list(cam_by_vid.values())

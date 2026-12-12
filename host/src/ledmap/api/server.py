@@ -124,6 +124,7 @@ class AppState:
         self.wled.on_controller_offline = self._on_wled_offline
         self.wled.on_online_baseline_changed = self._on_wled_baseline_changed
         self.wled.default_selected_fn = self._default_wled_selected
+        self.wled.forgotten = set(self.studio_settings.forgotten_wled)
         self.wled.seed_known_baseline(
             controllers=self.project.controllers,
             online_macs=self.studio_settings.last_online_wled_macs if self.project.locked else None,
@@ -971,10 +972,39 @@ async def refresh_controllers():
 
 @app.post("/api/controllers/add")
 async def add_controller(req: AddIpRequest):
-    ctrl = await state.wled.probe_ip(req.ip.strip())
+    ctrl = await state.wled.probe_ip(req.ip.strip(), unforget=True)
     if not ctrl:
         raise HTTPException(status_code=404, detail=f"No WLED controller found at {req.ip}")
     return {"controller": ctrl.model_dump()}
+
+
+@app.delete("/api/controllers/{controller_id}")
+async def delete_controller(controller_id: str):
+    """Delete a controller from Studio, online or not: out of the active scene (auto-backup) and
+    out of the controller list. Discovery skips it until it is added again by IP.
+    """
+    state.require_not_busy()
+    scene_ctrl = next((c for c in state.project.controllers if c.id == controller_id), None)
+    live = state.wled.controllers.get(controller_id)
+    if scene_ctrl is None and live is None:
+        raise HTTPException(status_code=404, detail="Controller not found")
+    name = (live or scene_ctrl).name
+    removed_leds = 0
+    if scene_ctrl is not None:
+        state.require_unlocked("delete a controller that is in this scene")
+        await state.stop_paint_hold()
+        state.backup_project_json()
+        removed_leds = int(remove_controller_from_project(state.project, controller_id)["removed_leds"])
+        state.store.save(state.project)
+        state.bump_project_rev()
+    state.wled.forget(controller_id, mac=scene_ctrl.mac if scene_ctrl else "")
+    state.studio_settings.forgotten_wled = sorted(state.wled.forgotten)
+    state.store.save_studio_settings(state.studio_settings)
+    state.sync_engine_scene()
+    await state.notify_state_changed("controllers")
+    scene_note = f" and from scene (-{removed_leds} LEDs)" if scene_ctrl is not None else ""
+    return {"ok": True, "controller_id": controller_id, "name": name, "removed_leds": removed_leds,
+            "summary_text": f"Deleted {name} from Studio{scene_note}."}
 
 
 @app.post("/api/controllers/{controller_id}/select")

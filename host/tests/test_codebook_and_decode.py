@@ -124,3 +124,25 @@ def test_detect_unexplained_diffused_pixels_triggers_only_when_uncovered():
     unexp2, total2 = detect_unexplained_diffused_pixels(dark, (cal_r, cal_g, cal_b), dets)
     assert total2 == 600
     assert unexp2 == 0
+
+
+def test_large_scene_codebook_avoids_hamming1_saturation_and_balances_parity():
+    n_leds = 6461
+    cb = TernaryECCCodebook(n_leds)
+    assert cb.k_data == 8
+    assert cb.r_parity == 5
+    assert cb.n_frames == 13
+    fill_ratio = (n_leds * (1 + 2 * cb.n_frames)) / float(3**cb.n_frames)
+    assert fill_ratio <= 0.20, f"Expected fill_ratio <= 0.20, got {fill_ratio:.3f}"
+
+    # Every frame (including every parity frame) must stay DC-balanced (~33% R/G/B)
+    for f in range(cb.n_frames):
+        counts = np.bincount(cb.codes[:, f], minlength=3)
+        ratios = counts / float(n_leds)
+        assert np.all(ratios > 0.25) and np.all(ratios < 0.42), f"Unbalanced frame {f}: {ratios}"
+
+    # Spot-check pairwise Hamming distance >= 3
+    sample = cb.codes[:250]
+    for i in range(len(sample)):
+        dists = np.sum(cb.codes[i + 1 :] != sample[i], axis=1)
+        assert int(np.min(dists)) >= 3

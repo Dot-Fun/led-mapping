@@ -90,6 +90,7 @@ class WLEDRegistry:
         enable_mdns: bool = True,
     ) -> None:
         self.controllers: dict[str, WLEDController] = {}
+        self.forgotten: set[str] = set()  # MACs (or ids) the user deleted; discovery skips them
         self.gossip_interval_sec = gossip_interval_sec
         self.heartbeat_interval_sec = heartbeat_interval_sec
         self.offline_miss_threshold = max(1, int(offline_miss_threshold))
@@ -139,6 +140,8 @@ class WLEDRegistry:
         """Seed saved scene controllers (for locked playback) & last-known-online MAC baseline."""
         if controllers:
             for c in controllers:
+                # A scene that names a controller wants it, even if the user deleted it earlier
+                self.forgotten.discard(_norm_mac(c.mac) or c.id)
                 existing_id = self._find_existing_id(c.mac, c.ip, c.id)
                 if existing_id is None:
                     copy = c.model_copy(deep=True)
@@ -320,6 +323,7 @@ class WLEDRegistry:
         allow_announce: bool = True,
         mark_offline_on_error: bool = True,
         known_only_ids: set[str] | None = None,
+        unforget: bool = False,
     ) -> WLEDController | None:
         client, owns_client = await self._get_client()
         try:
@@ -335,6 +339,11 @@ class WLEDRegistry:
             if known_only_ids is not None and (existing_id is None or existing_id not in known_only_ids):
                 return None
             cid = existing_id or hint_id or (f"wled-{_norm_mac(mac)[-6:]}" if len(_norm_mac(mac)) >= 6 else f"wled-{ip}")
+            forget_key = _norm_mac(mac) or cid
+            if unforget:
+                self.forgotten.discard(forget_key)
+            elif forget_key in self.forgotten:
+                return None
             prev = self.controllers.get(cid)
             led_count = int(data.get("leds", {}).get("count", 0))
 
@@ -730,6 +739,14 @@ class WLEDRegistry:
 
     def list_controllers(self) -> list[WLEDController]:
         return sorted(self.controllers.values(), key=lambda c: c.name.lower())
+
+    def forget(self, controller_id: str, mac: str = "") -> None:
+        """Delete a controller from the list and keep discovery from adding it again."""
+        c = self.controllers.pop(controller_id, None)
+        mac = (c.mac if c else "") or mac
+        self.forgotten.add(_norm_mac(mac) or controller_id)
+        self._online_keys.discard(_controller_key(mac, c.ip if c else ""))
+        self._missed_checks.pop(controller_id, None)
 
     def set_selected(self, controller_id: str, selected: bool) -> WLEDController | None:
         c = self.controllers.get(controller_id)
