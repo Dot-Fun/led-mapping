@@ -1030,9 +1030,10 @@ def _fill_strip_gaps(
     def same_comp(a: LEDDescriptor, b: LEDDescriptor) -> bool:
         return all_solved_points[a.global_id][3] == all_solved_points[b.global_id][3]
 
-    def trusted(steps: list[float]) -> bool:
-        # A real strip has many close steps that agree; a pin of false decodes does not.
-        if len(steps) < 8:
+    def proven(steps: list[float], n_measured: int) -> bool:
+        # A real strip has close steps between nearly all its measured lights, and they agree.
+        # False decodes sit far apart along the pin, and the few close pairs can agree by luck.
+        if len(steps) < 8 or len(steps) < 0.8 * (n_measured - 1):
             return False
         p25, p75 = np.percentile(steps, [25, 75])
         return bool(p75 <= 2.0 * p25)
@@ -1050,15 +1051,17 @@ def _fill_strip_gaps(
         ]
     # A pin's own median step cannot judge that pin when its points are false decodes, so pins
     # that cannot prove their own step are judged by the step of the pins that can.
-    pooled = [s for steps in steps_by_bus.values() if trusted(steps) for s in steps]
+    pooled = [s for key, steps in steps_by_bus.items() if proven(steps, len(measured[key])) for s in steps]
     scene_step = float(np.median(pooled)) if pooled else None
 
     interpolated: dict[int, tuple[np.ndarray, int, float]] = {}
     for key, descs in by_bus.items():
         meas, steps = measured[key], steps_by_bus[key]
-        own = trusted(steps) or (scene_step is None and bool(steps))
-        step = float(np.median(steps)) if own else scene_step
-        # shortcut: an unproven pin with a larger pitch than the scene loses real lights, give it a per-pin pitch setting if that ever happens
+        step = float(np.median(steps)) if steps else scene_step
+        if step is not None and scene_step is not None and not proven(steps, len(meas)):
+            # An unproven pin may claim a smaller step than the scene (a dense strip), never a larger one.
+            # shortcut: an unproven pin with a larger pitch than the scene loses real lights, give it a per-pin pitch setting if that ever happens
+            step = min(step, scene_step)
         reach = _REACH_SLACK * step if step is not None else float("inf")
 
         parent = list(range(len(meas)))

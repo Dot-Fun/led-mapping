@@ -179,6 +179,7 @@ class StudioSettings(BaseModel):
     diffused_recovery: bool = False
     simulation_mode: bool = False
     last_online_wled_macs: list[str] = Field(default_factory=list)
+    forgotten_wled: list[str] = Field(default_factory=list)  # controllers the user deleted from Studio
 
 
 class PlaneCorridor(BaseModel):
