@@ -35,6 +35,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let motionManager = CMMotionManager()
 
     private let onStatusChange: (String) -> Void
+    /// Called on the main queue with the new physical orientation (0/90/180/270 clockwise).
+    var onOrientationChange: ((Int) -> Void)?
     private var device: AVCaptureDevice?
     private var isRunning = false
     private var syntheticTimer: DispatchSourceTimer?
@@ -107,7 +109,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             // CMDeviceMotion.gravity already points DOWNWARD in portrait device coords
             // (x=right, y=up, z=out-of-screen), normalized to ~1g.
             let raw = SIMD3<Double>(motion.gravity.x, motion.gravity.y, motion.gravity.z)
-            var orientationChanged = false
+            var newOrientationDeg: Int?
             self.lock.lock()
             if let cur = self.lastGravityDevice {
                 self.lastGravityDevice = 0.85 * cur + 0.15 * raw
@@ -126,12 +128,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let snapped = (Int((rawDeg + 45.0) / 90.0) * 90) % 360
                 if snapped != self.deviceOrientationDeg {
                     self.deviceOrientationDeg = snapped
-                    orientationChanged = true
+                    newOrientationDeg = snapped
                 }
             }
             self.lock.unlock()
-            if orientationChanged {
+            if let deg = newOrientationDeg {
                 self.notifyStatus()
+                DispatchQueue.main.async { self.onOrientationChange?(deg) }
             }
         }
     }

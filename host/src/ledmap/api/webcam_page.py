@@ -43,6 +43,7 @@ def render_webcam_html() -> str:
     .row2 button{height:40px;font-size:12px;font-weight:600;background:#1e1a18;color:#dfd6cc;flex:1}
     #btnScan{flex:1.55;background:#ff3c00;color:#fffbed}
     #btnMap{flex:1;background:#26211e;color:#fffbed}
+    #btnMap.on{background:#15803d}
     #btnUndo{flex:0.75;background:#26211e;color:#fffbed;font-size:16px}
     #btnFx{flex:0.9;background:#26211e;color:#e9cf77}
     #btnFlip{color:#e9cf77}
@@ -74,7 +75,7 @@ def render_webcam_html() -> str:
   <div class="hud-bottom" id="hudBottom">
     <div class="row row1">
       <button id="btnScan">⚡ SCAN ROUND</button>
-      <button id="btnMap">🎯 MAP</button>
+      <button id="btnMap">🎯 PAINT</button>
       <button id="btnUndo">↩</button>
       <button id="btnFx">▶ FX</button>
     </div>
@@ -144,6 +145,7 @@ def render_webcam_html() -> str:
   let studioBusy = false;
   let studioScanning = false;
   let localBusy = false;
+  let paintHolding = false;
   let lastWorkSeq = null;
   let lastCompletionSeq = null;
   let audioCtx = null;
@@ -261,11 +263,17 @@ def render_webcam_html() -> str:
     if (hudBottom) hudBottom.classList.toggle('is-busy', locked);
   }
 
+  function setPaintHolding(on) {
+    paintHolding = on;
+    btnMap.classList.toggle('on', on);
+  }
+
   function applyStudioStatus(st) {
     if (!st || typeof st !== 'object') return;
     studioBusy = !!st.busy;
     studioScanning = !!st.scanning;
     updateUiBusyState();
+    setPaintHolding(!!st.paint_holding);
     if (typeof st.work_seq === 'number') {
       if (lastWorkSeq === null) {
         lastWorkSeq = st.work_seq;
@@ -613,9 +621,10 @@ def render_webcam_html() -> str:
     unlockAudio();
     localBusy = true;
     updateUiBusyState();
-    txtRemote.textContent = 'Painting unmapped LEDs red...';
+    txtRemote.textContent = paintHolding ? 'Turning Paint Unmapped off...' : 'Painting unmapped LEDs red...';
     try {
-      const r = await postJson('/api/map/paint-coverage', {});
+      const r = await postJson(paintHolding ? '/api/map/paint-coverage/stop' : '/api/map/paint-coverage', {});
+      setPaintHolding(!!r.holding);
       txtRemote.textContent = '✓ ' + (r.summary_text || 'Holding: RED unmapped · BLUE interpolated · measured OFF');
     } catch (e) { txtRemote.textContent = 'Error: ' + e.message; }
     finally {

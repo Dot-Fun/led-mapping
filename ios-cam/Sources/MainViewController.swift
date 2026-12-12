@@ -4,6 +4,7 @@ import AudioToolbox
 
 final class MainViewController: UIViewController {
     private let previewContainer = UIView()
+    private let overlay = UIView()
     private var previewLayer: AVCaptureVideoPreviewLayer?
 
     private let lblEndpoint = UILabel()
@@ -34,6 +35,8 @@ final class MainViewController: UIViewController {
     private var statusPollTask: Task<Void, Never>?
     private var audioPlayer: AVAudioPlayer?
     private var dimmed = false
+    private var paintHolding = false
+    private var uiRotationDeg = 0
     private var savedBrightness: CGFloat = UIScreen.main.brightness
 
     private let haptic = UIImpactFeedbackGenerator(style: .light)
@@ -70,6 +73,27 @@ final class MainViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = previewContainer.bounds
+        layoutOverlay()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        layoutOverlay()
+    }
+
+    // The app stays portrait-locked for the camera pipeline. Only the controls overlay turns upright.
+    private func layoutOverlay() {
+        let size = view.bounds.size
+        let swap = uiRotationDeg % 180 != 0
+        overlay.bounds = CGRect(x: 0, y: 0, width: swap ? size.height : size.width, height: swap ? size.width : size.height)
+        overlay.center = CGPoint(x: size.width / 2, y: size.height / 2)
+        overlay.transform = CGAffineTransform(rotationAngle: -CGFloat(uiRotationDeg) * .pi / 180)
+        // Overlay edge i (clockwise from top) lies on screen edge i - k, so the notch stays clear at every angle.
+        let s = view.safeAreaInsets
+        let screen = [s.top, s.right, s.bottom, s.left]
+        let k = uiRotationDeg / 90
+        let m = (0..<4).map { screen[($0 - k + 4) % 4] }
+        overlay.layoutMargins = UIEdgeInsets(top: m[0], left: m[3], bottom: m[2], right: m[1])
     }
 
     deinit {
@@ -89,11 +113,16 @@ final class MainViewController: UIViewController {
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(previewContainer)
 
+        // Frame-based container for the HUD and dock. layoutOverlay() sizes, rotates and insets it.
+        overlay.insetsLayoutMarginsFromSafeArea = false
+        view.addSubview(overlay)
+        let margins = overlay.layoutMarginsGuide
+
         // Top HUD Overlay
         let topBar = UIView()
         topBar.backgroundColor = UIColor(hex: 0x100F0F, alpha: 0.80)
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(topBar)
+        overlay.addSubview(topBar)
 
         let brandStack = UIStackView()
         brandStack.axis = .horizontal
@@ -150,10 +179,10 @@ final class MainViewController: UIViewController {
         let bottomDock = UIView()
         bottomDock.backgroundColor = UIColor(hex: 0x100F0F, alpha: 0.88)
         bottomDock.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomDock)
+        overlay.addSubview(bottomDock)
 
         styleButton(btnScan, title: "⚡ SCAN ROUND", bg: 0xFF3C00, fg: 0xFFFBED, bold: true, fontSize: 13)
-        styleButton(btnHeatmap, title: "🎯 MAP", bg: 0x26211E, fg: 0xFFFBED, bold: false, fontSize: 13)
+        styleButton(btnHeatmap, title: "🎯 PAINT", bg: 0x26211E, fg: 0xFFFBED, bold: false, fontSize: 13)
         styleButton(btnUndo, title: "↩", bg: 0x26211E, fg: 0xFFFBED, bold: true, fontSize: 16)
         styleButton(btnFx, title: "▶ FX", bg: 0x26211E, fg: 0xE9CF77, bold: true, fontSize: 13)
 
@@ -195,23 +224,23 @@ final class MainViewController: UIViewController {
             previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             previewContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            topBar.topAnchor.constraint(equalTo: view.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topBar.topAnchor.constraint(equalTo: overlay.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
 
-            topStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            topStack.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
-            topStack.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -14),
+            topStack.topAnchor.constraint(equalTo: margins.topAnchor, constant: 10),
+            topStack.leadingAnchor.constraint(equalTo: margins.leadingAnchor, constant: 14),
+            topStack.trailingAnchor.constraint(equalTo: margins.trailingAnchor, constant: -14),
             topStack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -12),
 
-            bottomDock.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomDock.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomDock.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomDock.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            bottomDock.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+            bottomDock.bottomAnchor.constraint(equalTo: overlay.bottomAnchor),
 
             dockStack.topAnchor.constraint(equalTo: bottomDock.topAnchor, constant: 10),
-            dockStack.leadingAnchor.constraint(equalTo: bottomDock.leadingAnchor, constant: 10),
-            dockStack.trailingAnchor.constraint(equalTo: bottomDock.trailingAnchor, constant: -10),
-            dockStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            dockStack.leadingAnchor.constraint(equalTo: margins.leadingAnchor, constant: 10),
+            dockStack.trailingAnchor.constraint(equalTo: margins.trailingAnchor, constant: -10),
+            dockStack.bottomAnchor.constraint(equalTo: margins.bottomAnchor, constant: -10),
 
             row1.heightAnchor.constraint(equalToConstant: 50),
             row2.heightAnchor.constraint(equalToConstant: 40),
@@ -264,6 +293,10 @@ final class MainViewController: UIViewController {
             self?.lblStatus.text = msg
         }
         self.cameraController = controller
+        controller.onOrientationChange = { [weak self] deg in
+            self?.uiRotationDeg = deg
+            self?.layoutOverlay()
+        }
 
         let pLayer = AVCaptureVideoPreviewLayer(session: controller.session)
         pLayer.videoGravity = .resizeAspect
@@ -420,6 +453,12 @@ final class MainViewController: UIViewController {
     }
 
     @MainActor
+    private func setPaintHolding(_ on: Bool) {
+        paintHolding = on
+        btnHeatmap.backgroundColor = UIColor(hex: on ? 0x15803D : 0x26211E)
+    }
+
+    @MainActor
     private func applyStudioStatus(_ obj: [String: Any]) {
         let busy = (obj["busy"] as? Bool) ?? false
         let scanning = (obj["scanning"] as? Bool) ?? false
@@ -434,6 +473,7 @@ final class MainViewController: UIViewController {
         studioBusy = busy
         studioScanning = scanning
         updateUiBusyState()
+        setPaintHolding((obj["paint_holding"] as? Bool) ?? false)
 
         if let prevWork = lastWorkSeq {
             if workSeq > prevWork {
@@ -523,7 +563,7 @@ final class MainViewController: UIViewController {
 
     @objc private func onTapHeatmap() {
         haptic.impactOccurred()
-        triggerRemoteAction("/api/map/paint-coverage", fallback: "Painted Accuracy Heatmap (Green/Yellow/Red)")
+        triggerRemoteAction(paintHolding ? "/api/map/paint-coverage/stop" : "/api/map/paint-coverage", fallback: "Painted Accuracy Heatmap (Green/Yellow/Red)")
     }
 
     @objc private func onTapUndo() {
@@ -629,6 +669,7 @@ final class MainViewController: UIViewController {
                 let resp = try await postJson("\(host)\(path)", body: [:], timeoutSec: 120)
                 let msg = (resp["summary_text"] as? String) ?? fallback
                 await MainActor.run {
+                    if let holding = resp["holding"] as? Bool { self.setPaintHolding(holding) }
                     self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
                     self.lblRemote.text = "✓ \(msg)"
                     self.localBusy = false
