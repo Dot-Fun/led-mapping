@@ -794,3 +794,41 @@ async def test_locked_liveness_silent_offline_debounce_and_recovery() -> None:
     assert online_events == [("wled-ammo8", False)]
     assert offline_events == []
     await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delete_controller_leaves_scene_and_list_and_stays_deleted_until_added_by_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting works for an offline controller, removes it from the scene and the list, and
+    discovery must not bring it back. Adding it by IP restores it.
+    """
+    keep = WLEDController(id="wled-aaaaaa", name="Keep", ip="192.168.0.10", led_count=3, mac="0000aaaaaaaa")
+    gone = WLEDController(id="wled-bbbbbb", name="Gone", ip="192.168.0.11", led_count=2, mac="0000bbbbbbbb", online=False)
+    table = [LEDDescriptor(global_id=i, controller_id=keep.id, controller_name=keep.name, led_index=i) for i in range(3)]
+    table += [LEDDescriptor(global_id=3 + i, controller_id=gone.id, controller_name=gone.name, led_index=i) for i in range(2)]
+    proj = ProjectData(name="del-ctrl", created_at=time.time(), controllers=[keep, gone], led_table=table)
+    reg = WLEDRegistry(enable_mdns=False, startup_warmup_sec=0.0)
+    reg.controllers = {c.id: c.model_copy() for c in (keep, gone)}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/json/info":
+            return httpx.Response(200, json={"name": "Gone", "mac": "0000bbbbbbbb", "leds": {"count": 2}})
+        return httpx.Response(200, json={"hw": {"led": {"ins": [{"len": 2}]}}})
+
+    reg._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(server.state, "project", proj)
+    monkeypatch.setattr(server.state, "wled", reg)
+    monkeypatch.setattr(server.state, "store", ProjectStore(tmp_path))
+    monkeypatch.setattr(server.state, "studio_settings", StudioSettings(active_project="del-ctrl"))
+
+    res = await server.delete_controller(gone.id)
+
+    assert res["removed_leds"] == 2
+    assert [c.id for c in server.state.project.controllers] == [keep.id]
+    assert gone.id not in reg.controllers
+    assert server.state.studio_settings.forgotten_wled == ["0000bbbbbbbb"]
+    assert await reg.probe_ip("192.168.0.11") is None  # discovery finds it again and must skip it
+    back = await reg.probe_ip("192.168.0.11", unforget=True)  # the Add-by-IP path
+    assert back is not None and back.id in reg.controllers and not reg.forgotten
+    await reg.aclose()

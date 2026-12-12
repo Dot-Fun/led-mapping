@@ -650,6 +650,15 @@ kbd {
   gap: 7px;
   font-size: 12px;
 }
+/* Offline controller: the card looks disabled, its Delete control does not */
+.wled-card.offline > *:not(.inline-btns):not(.wled-card-top),
+.wled-card.offline > .wled-card-top > *:not(.keep-solid),
+.wled-card.offline > .inline-btns > *:not(.keep-solid) {
+  opacity: 0.45;
+}
+.wled-card.offline {
+  border-style: dashed;
+}
 .wled-card-top {
   display: flex;
   justify-content: space-between;

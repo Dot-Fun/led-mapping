@@ -39,7 +39,8 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 |---|---|---|
 | **Controllers** | `GET /api/controllers` | Returns `{controllers, watching}` — list of known WLED controllers plus live `watching` boolean (`WLEDRegistry.is_watching`). |
 | | `POST /api/controllers/refresh` | Runs `poll_nodes_gossip_once()` (when unlocked) + `refresh_all()`, syncs engine scene, and returns `{controllers, watching}`. |
-| | `POST /api/controllers/add` | `{ip}` — Probe IP and register (404 if unreachable). |
+| | `POST /api/controllers/add` | `{ip}` — Probe IP and register (404 if unreachable). Also clears the deleted mark set by `DELETE /api/controllers/{controller_id}`. |
+| | `DELETE /api/controllers/{controller_id}` | Deletes a controller from Studio, online or offline. A controller in the active scene is first removed from it the same way as `DELETE /api/projects/controllers/{controller_id}` (auto-backup, needs an unlocked scene). The registry then drops it and records its MAC in `StudioSettings.forgotten_wled`, so mDNS, gossip and heartbeat discovery skip it. Loading a scene that names the controller, or adding it by IP, clears the mark. The Studio controller list shows offline controllers see-through with a dashed border, and their **Delete** control stays enabled. |
 | | `POST /api/controllers/{controller_id}/select` | `{selected}` — Toggle scan inclusion. |
 | | `POST /api/controllers/select-all` | `{selected}` — Bulk toggle all controllers. |
 | | `POST /api/controllers/{controller_id}/bridge` | `{bridge_only}` — Toggle movable temporary light bridge mode (flashes during scans as per-round tie points, excluded from fused 3D map, coverage stats, and 3D FX). |

@@ -434,6 +434,20 @@ export default function App() {
     [notify]
   )
 
+  const deleteController = async (id: string, name: string, inScene: boolean) => {
+    const sceneNote = inScene ? ` It is also removed from scene "${project?.name}" (a backup of project.json is saved first).` : ''
+    if (!window.confirm(`Delete "${name}" from Studio?${sceneNote} Add it again by IP to bring it back.`)) return
+    const r = await fetch(`/api/controllers/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    const d = await r.json().catch(() => ({}))
+    if (!r.ok) {
+      notify('error', d.detail || `Delete failed (${r.status})`)
+      return
+    }
+    projectRevRef.current = -1
+    notify('info', d.summary_text || `Deleted ${name}.`)
+    await refreshAll()
+  }
+
   // Coalesce rapid slider drags so at most one /api/effects/update runs per ~65ms (zero HTTP storm)
   const queueEffectUpdate = useCallback(
     (patch: Record<string, unknown>) => {
@@ -3584,8 +3598,9 @@ export default function App() {
                     controllers.map((c) => {
                       const diag = wledDiags[c.id]
                       const mappedCnt = mappedCountByCtrl[c.id] || 0
+                      const inScene = Boolean(project?.controllers.some((pc) => pc.id === c.id))
                       return (
-                        <div key={c.id} className="wled-card">
+                        <div key={c.id} className={c.online ? 'wled-card' : 'wled-card offline'}>
                           <div className="wled-card-top">
                             <label className="check-row">
                               <input
@@ -3708,6 +3723,14 @@ export default function App() {
                                 </button>
                               </>
                             )}
+                            <button
+                              className="mini-btn danger keep-solid"
+                              disabled={scanning || (inScene && sceneLocked)}
+                              title="Delete this controller from Studio, online or not. Discovery will not add it again until you add it by IP."
+                              onClick={() => deleteController(c.id, c.name, inScene)}
+                            >
+                              Delete
+                            </button>
                           </div>
                         </div>
                       )
@@ -3719,29 +3742,18 @@ export default function App() {
                       {project.controllers
                         .filter((pc) => !controllers.some((lc) => lc.id === pc.id))
                         .map((pc) => (
-                          <div key={pc.id} className="wled-card">
+                          <div key={pc.id} className="wled-card offline">
                             <div className="wled-card-top">
                               <div>
                                 <strong>{pc.name}</strong>
                                 <div className="muted tiny">{pc.ip} · {pc.led_count} LEDs · offline</div>
                               </div>
                               <button
-                                className="mini-btn danger"
+                                className="mini-btn danger keep-solid"
                                 disabled={scanning || sceneLocked}
-                                onClick={async () => {
-                                  if (!window.confirm(`Remove offline box "${pc.name}" from scene "${project.name}"?`)) return
-                                  const r = await fetch(`/api/projects/controllers/${encodeURIComponent(pc.id)}`, { method: 'DELETE' })
-                                  const d = await r.json().catch(() => ({}))
-                                  if (!r.ok) {
-                                    notify('error', d.detail || `Remove failed (${r.status})`)
-                                    return
-                                  }
-                                  projectRevRef.current = -1
-                                  notify('info', d.summary_text || `Removed ${pc.name} from scene.`)
-                                  await refreshAll()
-                                }}
+                                onClick={() => deleteController(pc.id, pc.name, true)}
                               >
-                                Remove
+                                Delete
                               </button>
                             </div>
                           </div>
