@@ -364,6 +364,9 @@ def detect_unexplained_diffused_pixels(
 
 # A steady phone measures under 0.0005 of image width between frames; a hand-held one many times this.
 STEADY_MAX_SHIFT_FRAC = 0.003
+# Phones lock a short exposure for LEDs, so night frames are black and the image check sees nothing.
+# The gravity sensor still works: a resting phone reads up to 0.3 deg of noise between polls.
+STEADY_MAX_TILT_DEG = 0.75
 STEADY_TIMEOUT_SEC = 20.0
 
 
@@ -382,32 +385,57 @@ def camera_shift_fraction(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.hypot(dx, dy)) / ga.shape[1]
 
 
+def tilt_change_deg(a: list[float] | None, b: list[float] | None) -> float:
+    """Angle between two gravity readings; 0 when a camera reports none (Mac cameras)."""
+    if not a or not b:
+        return 0.0
+    cos = float(np.dot(a, b)) / (float(np.linalg.norm(a)) * float(np.linalg.norm(b)) or 1.0)
+    return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+
+
 async def wait_for_steady_cameras(
     fleet: CameraFleetManager,
     hold_leds: Callable[[], None],
     on_waiting: Callable[[str], Awaitable[None]],
     timeout_sec: float = STEADY_TIMEOUT_SEC,
 ) -> None:
-    """Block until two consecutive frames from every enabled camera line up, so no scan starts on a moving phone."""
+    """Block until every enabled camera holds still for two checks in a row, so no scan starts on a moving phone.
+
+    A camera counts as moving when its image shifts or its gravity reading tilts between two samples.
+    """
     names = {c.id: c.name for c in fleet.get_enabled_cameras()}
     deadline = time.monotonic() + timeout_sec
-    hold_leds()
-    prev = await fleet.capture_all_enabled()
+
+    async def sample() -> tuple[dict[str, tuple[np.ndarray, int]], dict[str, list[float] | None]]:
+        hold_leds()  # re-send inside WLED's 2.5 s live timeout so the lights stay a fixed reference
+        frames = await fleet.capture_all_enabled()
+        await fleet.refresh_enabled_info()  # replaces each CameraNode, so read gravity after it
+        return frames, {c.id: c.gravity_cam for c in fleet.get_enabled_cameras()}
+
+    prev, prev_gravity = await sample()
+    still_checks = 0
     while True:
         await asyncio.sleep(0.3)
-        hold_leds()  # re-send inside WLED's 2.5 s live timeout so the lights stay a fixed reference
-        cur = await fleet.capture_all_enabled()
+        cur, gravity = await sample()
         moving = sorted(
             names.get(cid, cid)
             for cid in cur
-            if cid in prev and camera_shift_fraction(prev[cid][0], cur[cid][0]) > STEADY_MAX_SHIFT_FRAC
+            if cid in prev
+            and (
+                camera_shift_fraction(prev[cid][0], cur[cid][0]) > STEADY_MAX_SHIFT_FRAC
+                or tilt_change_deg(prev_gravity.get(cid), gravity.get(cid)) > STEADY_MAX_TILT_DEG
+            )
         )
+        prev, prev_gravity = cur, gravity
         if not moving:
-            return
+            still_checks += 1
+            if still_checks >= 2:
+                return
+            continue
+        still_checks = 0
         if time.monotonic() > deadline:
             raise RuntimeError(f"{', '.join(moving)} still moving — hold the cameras steady and scan again.")
         await on_waiting(f"Waiting for {', '.join(moving)} to hold steady...")
-        prev = cur
 
 
 async def run_scan_round(

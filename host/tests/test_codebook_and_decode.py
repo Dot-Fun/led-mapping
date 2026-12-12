@@ -175,14 +175,21 @@ async def test_wait_for_steady_cameras_waits_for_still_frames_then_times_out():
     frame = _textured_frame()
 
     class Fleet:
-        def __init__(self, shifts):
+        def __init__(self, shifts, tilts_deg=None, image=frame):
             self.shifts = iter(shifts)
+            self.tilts = iter(tilts_deg or [0] * 1000)
+            self.image = image
+            self.gravity = None
 
         def get_enabled_cameras(self):
-            return [SimpleNamespace(id="cam", name="Pixel 6a")]
+            return [SimpleNamespace(id="cam", name="Pixel 6a", gravity_cam=self.gravity)]
 
         async def capture_all_enabled(self):
-            return {"cam": (np.roll(frame, next(self.shifts), axis=1), 0)}
+            return {"cam": (np.roll(self.image, next(self.shifts), axis=1), 0)}
+
+        async def refresh_enabled_info(self):
+            t = np.radians(next(self.tilts))
+            self.gravity = [float(np.sin(t)), 0.0, float(np.cos(t))]
 
     waiting: list[str] = []
     holds: list[int] = []
@@ -190,10 +197,16 @@ async def test_wait_for_steady_cameras_waits_for_still_frames_then_times_out():
     async def on_waiting(message: str) -> None:
         waiting.append(message)
 
-    # Moving for two frame pairs, then still: the gate opens only on the still pair.
-    await wait_for_steady_cameras(Fleet([0, 20, 40, 40]), lambda: holds.append(1), on_waiting)
+    # Moving for two frame pairs, then still: the gate opens only after two still pairs in a row.
+    await wait_for_steady_cameras(Fleet([0, 20, 40, 40, 40]), lambda: holds.append(1), on_waiting)
     assert waiting == ["Waiting for Pixel 6a to hold steady..."] * 2
-    assert len(holds) == 4  # LEDs re-lit before every capture
+    assert len(holds) == 5  # LEDs re-lit before every capture
+
+    # Night: black frames show no motion, so the gravity sensor must hold the gate.
+    waiting.clear()
+    night = Fleet([0] * 9, tilts_deg=[0, 5, 10, 10.2, 10.3], image=np.zeros_like(frame))
+    await wait_for_steady_cameras(night, lambda: None, on_waiting)
+    assert waiting == ["Waiting for Pixel 6a to hold steady..."] * 2
 
     with pytest.raises(RuntimeError, match="Pixel 6a still moving"):
         await wait_for_steady_cameras(Fleet(range(0, 2000, 20)), lambda: None, on_waiting, timeout_sec=0.0)
