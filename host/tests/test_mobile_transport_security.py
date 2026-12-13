@@ -127,3 +127,20 @@ def test_camera_fleet_manager_and_server_share_public_origin_validator(
     mgr = CameraFleetManager()
     assert mgr._studio_host_url == "https://studio.example.ts.net"
     assert mgr._client.headers["X-Studio-Host"] == "https://studio.example.ts.net"
+
+
+def test_set_lan_https_fallback_headers_and_cert_sha256(tmp_path) -> None:
+    from ledmap.api.tls import cert_sha256_hex, ensure_self_signed_cert
+
+    cert_path, _ = ensure_self_signed_cert(tmp_path, ips=["192.168.1.44"])
+    sha = cert_sha256_hex(cert_path)
+    assert sha is not None and len(sha) == 64
+
+    mgr = CameraFleetManager()
+    mgr.set_lan_https_fallback(8443, sha)
+    assert mgr._client.headers["X-Studio-Lan-Port"] == "8443"
+    assert mgr._client.headers["X-Studio-Cert-Sha256"] == sha
+
+    mgr.set_lan_https_fallback(8443, None)
+    assert "X-Studio-Lan-Port" not in mgr._client.headers
+    assert "X-Studio-Cert-Sha256" not in mgr._client.headers

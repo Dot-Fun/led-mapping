@@ -7,10 +7,12 @@ iPhone scan the Studio QR code and stream its camera with zero app install.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -121,6 +123,16 @@ def ensure_self_signed_cert(tls_dir: Path, ips: list[str] | None = None) -> tupl
     return cert_path, key_path
 
 
+def cert_sha256_hex(cert_path: Path) -> str | None:
+    """Return lowercase SHA-256 hex digest of a PEM certificate's DER bytes, or None."""
+    try:
+        pem_text = cert_path.read_text(encoding="utf-8")
+        der = ssl.PEM_cert_to_DER_cert(pem_text)
+        return hashlib.sha256(der).hexdigest()
+    except Exception:
+        return None
+
+
 class HttpsSidecar:
     """Runs an HTTPS uvicorn listener alongside the main HTTP Studio server."""
 
@@ -130,6 +142,7 @@ class HttpsSidecar:
         self.port = port
         self.host = host
         self.bind_host: str = ""
+        self.cert_sha256: str | None = None
         self.server: uvicorn.Server | None = None
         self.task: asyncio.Task[None] | None = None
         self.active = False
@@ -154,12 +167,14 @@ class HttpsSidecar:
             with socket.socket(family, socket.SOCK_STREAM) as s:
                 s.settimeout(0.5)
                 if s.connect_ex((probe_host, self.port)) == 0:
+                    self.cert_sha256 = cert_sha256_hex(self.tls_dir / "studio-cert.pem")
                     self.active = True
                     return True
         except OSError:
             pass
         try:
             cert_path, key_path = ensure_self_signed_cert(self.tls_dir)
+            self.cert_sha256 = cert_sha256_hex(cert_path)
             config = uvicorn.Config(
                 self.app,
                 host=bind_host,
