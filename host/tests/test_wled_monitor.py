@@ -869,3 +869,30 @@ async def test_delete_controller_leaves_scene_and_list_and_stays_deleted_until_a
     back = await reg.probe_ip("192.168.0.11", unforget=True)  # the Add-by-IP path
     assert back is not None and back.id in reg.controllers and not reg.forgotten
     await reg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_daily_reboot_waits_for_noon_and_reboots_each_controller_in_order() -> None:
+    """The daily reboot fires at the next local noon and sends WLED's reboot request to each box."""
+    from datetime import datetime
+
+    from ledmap.wled.optimize import reboot_wled_controllers, seconds_until_daily_reboot
+
+    assert seconds_until_daily_reboot(datetime(2026, 12, 8, 11, 30)) == 1800.0
+    assert seconds_until_daily_reboot(datetime(2026, 12, 8, 12, 0)) == 86400.0
+    assert seconds_until_daily_reboot(datetime(2026, 12, 8, 23, 0)) == 13 * 3600.0
+
+    seen: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.content))
+        if request.url.host == "10.0.0.2":
+            raise httpx.ConnectTimeout("unreachable")
+        return httpx.Response(200, json={})
+
+    ctrls = [WLEDController(id=f"w{i}", name=f"Box {i}", ip=f"10.0.0.{i}", led_count=10) for i in (1, 2, 3)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await reboot_wled_controllers(ctrls, client, gap_s=0.0) == ["Box 1", "Box 3"]
+    assert [host for host, _ in seen] == ["10.0.0.1", "10.0.0.2", "10.0.0.2", "10.0.0.2", "10.0.0.3"]
+    assert all(body == b'{"rb":true}' for _, body in seen)
+

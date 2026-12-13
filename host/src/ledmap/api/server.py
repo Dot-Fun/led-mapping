@@ -11,6 +11,7 @@ import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -68,8 +69,10 @@ from ledmap.wled.optimize import (
     build_wled_2d_ledmap,
     inspect_wled_controller,
     optimize_wled_controller,
+    reboot_wled_controllers,
     remap_project_for_pin_trims,
     remove_controller_from_project,
+    seconds_until_daily_reboot,
     sync_project_controllers_with_live,
     upload_wled_2d_ledmap,
 )
@@ -706,6 +709,18 @@ class _StudioMdnsAdvertiser:
 _studio_mdns = _StudioMdnsAdvertiser()
 
 
+async def _daily_wled_reboot_loop() -> None:
+    """Reboot the scene's in-use WLED controllers once a day (see ``reboot_wled_controllers``)."""
+    while True:
+        await asyncio.sleep(seconds_until_daily_reboot(datetime.now()))
+        while state.busy or state.scanning:  # never interrupt a scan or a hardware job
+            await asyncio.sleep(600.0)
+        if not state.is_simulation_mode():
+            ctrls = [c for c in state.project.controllers if c.selected and not c.bridge_only and c.online]
+            await reboot_wled_controllers(ctrls, state._proxy_client)
+        await asyncio.sleep(60.0)  # step past the hour so a clock correction cannot fire it twice
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
@@ -738,6 +753,9 @@ async def lifespan(_app: FastAPI):
             https_port=state.https_port,
             https_active=bool(state.https_sidecar and state.https_sidecar.active),
         )
+    reboot_task = None
+    if not sim_env and "PYTEST_CURRENT_TEST" not in os.environ:
+        reboot_task = loop.create_task(_daily_wled_reboot_loop(), name="wled-daily-reboot")
     state.sync_engine_scene()
     if (
         "PYTEST_CURRENT_TEST" not in os.environ
@@ -755,6 +773,8 @@ async def lifespan(_app: FastAPI):
         except Exception:
             pass
     yield
+    if reboot_task is not None:
+        reboot_task.cancel()
     await state.stop_paint_hold()
     if state._effect_save_task is not None and not state._effect_save_task.done():
         state._effect_save_task.cancel()

@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import re
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -898,3 +899,38 @@ def remove_controller_from_project(project: ProjectData, controller_id: str) -> 
         "name": target.name,
         **compacted,
     }
+
+
+DAILY_REBOOT_HOUR = 12  # local time on the Studio host
+
+
+def seconds_until_daily_reboot(now: datetime) -> float:
+    """Seconds from ``now`` to the next ``DAILY_REBOOT_HOUR`` o'clock, local time."""
+    target = now.replace(hour=DAILY_REBOOT_HOUR, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+async def reboot_wled_controllers(
+    ctrls: list[WLEDController], client: httpx.AsyncClient, *, gap_s: float = 3.0
+) -> list[str]:
+    """Reboot each controller in turn and return the names that accepted the request.
+
+    A WLED that stays up for days can fall into a slow Wi-Fi state (seconds of latency, lost
+    packets, no frames drawn) that only a reboot clears. The gap between controllers keeps the
+    venue from going dark all at once.
+    """
+    rebooted: list[str] = []
+    for i, ctrl in enumerate(ctrls):
+        if i:
+            await asyncio.sleep(gap_s)
+        for _ in range(3):  # a controller in the slow state can take several seconds to answer
+            try:
+                r = await client.post(f"http://{ctrl.ip}/json/state", json={"rb": True}, timeout=10.0)
+            except Exception:
+                continue
+            if r.status_code == 200:
+                rebooted.append(ctrl.name)
+                break
+    return rebooted
