@@ -376,6 +376,43 @@ def test_lock_pauses_watcher_unlock_announces_new_and_auto_syncs(
 
 
 @pytest.mark.asyncio
+async def test_cancel_scan_stops_running_round(monkeypatch):
+    """POST /api/scan/cancel stops a scan mid-capture: the start call answers 409 and Studio is free again."""
+    from fastapi import HTTPException
+
+    led = LEDDescriptor(global_id=0, controller_id="wled-x", controller_name="X", led_index=0)
+    # An older round that already carries the id the new scan will get (ids repeat after a round is deleted).
+    kept = ScanRound(round_id="round_002", created_at=time.time())
+    monkeypatch.setattr(
+        server.state, "project", ProjectData(name="cancel-test", created_at=time.time(), led_table=[led], rounds=[kept])
+    )
+    monkeypatch.setattr(server.state, "is_simulation_mode", lambda: False)
+    monkeypatch.setattr(server.state.wled, "poll_nodes_gossip_once", AsyncMock())
+    monkeypatch.setattr(server.state.wled, "refresh_all", AsyncMock())
+    monkeypatch.setattr(server.state.fleet, "lock_all_for_leds", AsyncMock())
+    started = asyncio.Event()
+
+    async def hanging_scan(**kwargs) -> ScanRound:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "run_scan_round", hanging_scan)
+
+    with pytest.raises(HTTPException, match="No scan is running"):
+        await server.cancel_scan()
+    scan = asyncio.create_task(server.start_scan_round(server.ScanStartRequest()))
+    await asyncio.wait_for(started.wait(), 5)
+    assert server.state.status_dict()["scanning"] is True
+    assert (await server.cancel_scan())["ok"] is True
+    with pytest.raises(HTTPException) as exc:
+        await scan
+    assert (exc.value.status_code, exc.value.detail) == (409, "Scan cancelled")
+    assert server.state.status_dict()["busy"] is False
+    assert server.state.last_completion_message == "Scan cancelled"
+    assert server.state.project.rounds == [kept] and server.state.scan_task is None
+
+
+@pytest.mark.asyncio
 async def test_power_cycle_uptime_drop_auto_resyncs_online_callback():
     """Brief power cycle (<60s offline debounce) detected via uptime drop must fire on_controller_online."""
     reg = WLEDRegistry(enable_mdns=False, startup_warmup_sec=0.0)

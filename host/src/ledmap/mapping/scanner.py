@@ -362,6 +362,82 @@ def detect_unexplained_diffused_pixels(
     return unexplained, total_lit
 
 
+# A steady phone measures under 0.0005 of image width between frames; a hand-held one many times this.
+STEADY_MAX_SHIFT_FRAC = 0.003
+# Phones lock a short exposure for LEDs, so night frames are black and the image check sees nothing.
+# The gravity sensor still works: a resting phone reads up to 0.3 deg of noise between polls.
+STEADY_MAX_TILT_DEG = 0.75
+STEADY_TIMEOUT_SEC = 20.0
+
+
+def camera_shift_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    """Whole-image shift between two frames as a fraction of image width (phase correlation)."""
+    if a.shape != b.shape:  # phone rotated between the two frames
+        return float("inf")
+    scale = 320.0 / a.shape[1]
+    ga, gb = (
+        cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.float32)
+        for f in (a, b)
+    )
+    (dx, dy), response = cv2.phaseCorrelate(ga, gb, cv2.createHanningWindow(ga.shape[::-1], cv2.CV_32F))
+    if response < 0.1:  # featureless frames (lens covered, pitch dark): no shift can be measured
+        return 0.0
+    return float(np.hypot(dx, dy)) / ga.shape[1]
+
+
+def tilt_change_deg(a: list[float] | None, b: list[float] | None) -> float:
+    """Angle between two gravity readings; 0 when a camera reports none (Mac cameras)."""
+    if not a or not b:
+        return 0.0
+    cos = float(np.dot(a, b)) / (float(np.linalg.norm(a)) * float(np.linalg.norm(b)) or 1.0)
+    return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+
+
+async def wait_for_steady_cameras(
+    fleet: CameraFleetManager,
+    hold_leds: Callable[[], None],
+    on_waiting: Callable[[str], Awaitable[None]],
+    timeout_sec: float = STEADY_TIMEOUT_SEC,
+) -> None:
+    """Block until every enabled camera holds still for two checks in a row, so no scan starts on a moving phone.
+
+    A camera counts as moving when its image shifts or its gravity reading tilts between two samples.
+    """
+    names = {c.id: c.name for c in fleet.get_enabled_cameras()}
+    deadline = time.monotonic() + timeout_sec
+
+    async def sample() -> tuple[dict[str, tuple[np.ndarray, int]], dict[str, list[float] | None]]:
+        hold_leds()  # re-send inside WLED's 2.5 s live timeout so the lights stay a fixed reference
+        frames = await fleet.capture_all_enabled()
+        await fleet.refresh_enabled_info()  # replaces each CameraNode, so read gravity after it
+        return frames, {c.id: c.gravity_cam for c in fleet.get_enabled_cameras()}
+
+    prev, prev_gravity = await sample()
+    still_checks = 0
+    while True:
+        await asyncio.sleep(0.3)
+        cur, gravity = await sample()
+        moving = sorted(
+            names.get(cid, cid)
+            for cid in cur
+            if cid in prev
+            and (
+                camera_shift_fraction(prev[cid][0], cur[cid][0]) > STEADY_MAX_SHIFT_FRAC
+                or tilt_change_deg(prev_gravity.get(cid), gravity.get(cid)) > STEADY_MAX_TILT_DEG
+            )
+        )
+        prev, prev_gravity = cur, gravity
+        if not moving:
+            still_checks += 1
+            if still_checks >= 2:
+                return
+            continue
+        still_checks = 0
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{', '.join(moving)} still moving — hold the cameras steady and scan again.")
+        await on_waiting(f"Waiting for {', '.join(moving)} to hold steady...")
+
+
 async def run_scan_round(
     round_id: str,
     label: str,
@@ -422,6 +498,15 @@ async def run_scan_round(
                     "message": message,
                 }
             )
+
+    # 0. Steady gate: light the scan LEDs as a fixed reference and wait until no camera is moving
+    steady_rgb = np.zeros((total_leds, 3), dtype=np.uint8)
+    steady_rgb[target_ids] = (0, brightness // 2, 0)  # half power: this frame can be held for the whole wait
+    await wait_for_steady_cameras(
+        fleet,
+        lambda: ddp.send_global_frame(controllers, led_table, steady_rgb),
+        lambda message: emit("starting", 1, 100, message),
+    )
 
     # 1. Dark baseline frame (double-send blackout for Wi-Fi UDP drop immunity)
     ddp.blackout(controllers)

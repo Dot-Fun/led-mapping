@@ -96,6 +96,7 @@ class AppState:
         self.studio_settings.active_project = self.project.name
         self.ws_clients: set[WebSocket] = set()
         self.scan_lock = asyncio.Lock()
+        self.scan_task: asyncio.Task | None = None
         self.scanning = False
         self.scan_progress: dict[str, Any] | None = None
         self.busy: bool = False
@@ -266,6 +267,7 @@ class AppState:
                 self.engine.params = dict(es.params)
             self.engine.sync_fps = bool(es.sync_fps)
             self.engine.sync_latch = bool(es.sync_latch)
+            self.engine.mode_fade = bool(es.mode_fade)
 
     def capture_project_effect_settings(self) -> SceneEffectSettings:
         st = self.engine.state_dict()
@@ -276,6 +278,7 @@ class AppState:
             params=dict(st["params"]),
             sync_fps=bool(st["sync_fps"]),
             sync_latch=bool(st["sync_latch"]),
+            mode_fade=bool(st["mode_fade"]),
             running=bool(st["running"]),
         )
         self.project.effect_settings = es
@@ -895,6 +898,7 @@ class EffectStartRequest(BaseModel):
     params: dict[str, Any] | None = None
     sync_fps: bool | None = None
     sync_latch: bool | None = None
+    mode_fade: bool | None = None
 
 
 class BlinkLedRequest(BaseModel):
@@ -1988,13 +1992,35 @@ async def get_active_project(full: bool = False):
 
 @app.post("/api/scan/start")
 async def start_scan_round(req: ScanStartRequest):
+    # The scan runs as its own task so /api/scan/cancel can stop it without cancelling this request.
+    job = asyncio.create_task(_scan_round_job(req))
+    try:
+        return await job
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():  # this request itself is being torn down
+            raise
+        raise HTTPException(status_code=409, detail="Scan cancelled")
+
+
+@app.post("/api/scan/cancel")
+async def cancel_scan():
+    task = state.scan_task
+    if task is None:
+        raise HTTPException(status_code=409, detail="No scan is running")
+    task.cancel()
+    return {"ok": True, "summary_text": "Scan cancelled"}
+
+
+async def _scan_round_job(req: ScanStartRequest):
     state.require_live_hardware("run camera/WLED scans")
     state.require_not_busy()
     state.require_unlocked("run new scans")
 
     async with state.scan_lock:
         state.scanning = True
+        state.scan_task = asyncio.current_task()
         state.begin_work("scan", "Starting scan round...", stage="starting", pct=2)
+        rnd = None
         try:
             round_num = len(state.project.rounds) + 1
             round_id = f"round_{round_num:03d}"
@@ -2190,6 +2216,16 @@ async def start_scan_round(req: ScanStartRequest):
             state.finish_work("error", str(he.detail))
             await state.broadcast({"type": "scan_failed", "message": str(he.detail)})
             raise
+        except asyncio.CancelledError:
+            # Cancelled mid-solve: this job's round is already appended, so take it back out.
+            # Match by identity, because round ids repeat after a round is deleted.
+            if state.scanning and rnd is not None and state.project.rounds and state.project.rounds[-1] is rnd:
+                state.project.rounds.pop()
+            state.scanning = False
+            state.scan_progress = None
+            state.finish_work("error", "Scan cancelled")
+            await state.broadcast({"type": "scan_failed", "message": "Scan cancelled"})
+            raise
         except Exception as e:
             state.scanning = False
             state.scan_progress = None
@@ -2197,6 +2233,7 @@ async def start_scan_round(req: ScanStartRequest):
             await state.broadcast({"type": "scan_failed", "message": str(e)})
             raise HTTPException(status_code=500, detail=str(e))
         finally:
+            state.scan_task = None
             state.scanning = False
             state.scan_progress = None
             if state.busy:
@@ -2603,6 +2640,7 @@ async def start_effect(req: EffectStartRequest):
         has_ws_clients=lambda: bool(state.ws_clients),
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
+        mode_fade=req.mode_fade,
     )
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()
@@ -2618,6 +2656,7 @@ async def update_effect(req: EffectStartRequest):
         params=req.params,
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
+        mode_fade=req.mode_fade,
     )
     state.schedule_save_effect_settings()
     await state.broadcast_effect_state()

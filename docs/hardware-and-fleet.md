@@ -101,7 +101,7 @@ All Android (`android-cam/`), iOS (`ios-cam/`), and macOS (`macos-cam/`) camera 
 
 Once `X-Studio-Host` populates `studioHostUrl`, the bottom bar drives the Studio directly from the field:
 
-- **`⚡ SCAN ROUND`:** `POST /api/cameras/lock-all` → `POST /api/scan/start` (`mode: "ternary_ecc"`, `brightness: 165`, `settle_ms: 140`, 45 s timeout) → `POST /api/map/paint-coverage`.
+- **`⚡ SCAN ROUND`:** `POST /api/cameras/lock-all` → `POST /api/scan/start` (`mode: "ternary_ecc"`, `brightness: 165`, `settle_ms: 140`, 45 s timeout) → `POST /api/map/paint-coverage`. While `/api/status` reports `scanning: true`, the button reads `✕ CANCEL SCAN` on every phone (Web Cam page, Android, iOS) and sends `POST /api/scan/cancel`.
 - **`🎯 PAINT`:** Toggles Paint Unmapped. Off to on is `POST /api/map/paint-coverage` (paints Red = unmapped, Blue = interpolated, Off = measured onto the physical LEDs). On to off is `POST /api/map/paint-coverage/stop`. The button is green while `/api/status` reports `paint_holding`.
 - **`↩`:** `POST /api/rounds/undo-last`.
 - **`▶ FX`:** `POST /api/effects/toggle`.

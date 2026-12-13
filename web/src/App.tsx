@@ -534,6 +534,10 @@ export default function App() {
     }
   }, [apiPost, brightness, diffusedRecovery, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs])
 
+  const handleCancelScan = useCallback(async () => {
+    await apiPost('/api/scan/cancel').catch(() => {})
+  }, [apiPost])
+
   const togglePlay = useCallback(async () => {
     if (effState?.running) {
       const res = await apiPost('/api/effects/stop?blackout=false')
@@ -3217,6 +3221,19 @@ export default function App() {
                     <label className="check-row">
                       <input
                         type="checkbox"
+                        checked={effState.mode_fade !== false}
+                        onChange={async (e) => {
+                          const mode_fade = e.target.checked
+                          setEffState({ ...effState, mode_fade })
+                          const res = await apiPost('/api/effects/update', { mode_fade })
+                          if (res?.state) setEffState(res.state)
+                        }}
+                      />
+                      <span>Fade between modes (2 s dissolve)</span>
+                    </label>
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
                         checked={autoPausePip}
                         onChange={(e) => void patchStudioSettings({ auto_pause_pip: e.target.checked })}
                       />
@@ -3353,8 +3370,8 @@ export default function App() {
                       <strong>🔒 Scene Locked:</strong> Scanning and round edits are disabled for <b>{project?.name}</b>. Unlock it in the Scene Picker to add or edit rounds.
                     </div>
                   )}
-                  <button className="primary full-btn" disabled={scanning || sceneLocked} onClick={handleStartScan}>
-                    {scanning ? 'Scanning Fleet...' : sceneLocked ? '🔒 Scene Locked' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
+                  <button className="primary full-btn" disabled={!scanning && sceneLocked} onClick={scanning ? handleCancelScan : handleStartScan}>
+                    {scanning ? '✕ Cancel Scan' : sceneLocked ? '🔒 Scene Locked' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
                   </button>
                   <div className="inline-btns">
                     <button
@@ -3799,8 +3816,8 @@ export default function App() {
         </button>
         <button
           className="dock-btn primary"
-          disabled={scanning || sceneLocked || simulationMode}
-          onClick={handleStartScan}
+          disabled={!scanning && (sceneLocked || simulationMode)}
+          onClick={scanning ? handleCancelScan : handleStartScan}
           title={
             simulationMode
               ? 'Disabled in Simulation Mode'
@@ -3809,7 +3826,7 @@ export default function App() {
                 : 'S'
           }
         >
-          <span>{scanning ? 'Scanning...' : simulationMode ? 'Sim Mode' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
+          <span>{scanning ? '✕ Cancel Scan' : simulationMode ? 'Sim Mode' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
           <kbd>S</kbd>
         </button>
         <button

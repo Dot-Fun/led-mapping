@@ -262,6 +262,7 @@ export interface EffectState {
   recommended_fps?: number
   sync_fps?: boolean
   sync_latch?: boolean
+  mode_fade?: boolean
   bottleneck_controller?: string
   max_bus_latch_ms?: number
   brightness: number

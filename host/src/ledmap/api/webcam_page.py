@@ -34,7 +34,7 @@ def render_webcam_html() -> str:
     #txtRemote{margin-top:4px;font-size:12px;color:#4ade80;line-height:1.35}
     #busyBar{display:none;margin-top:6px;padding:7px 10px;border-radius:8px;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.55);color:#fde68a;font-size:12px;font-weight:700;line-height:1.35}
     .hud-bottom{position:fixed;bottom:0;left:0;right:0;padding:10px 10px calc(env(safe-area-inset-bottom, 10px) + 10px);background:rgba(16,15,15,0.88);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:10;display:flex;flex-direction:column;gap:6px}
-    .hud-bottom.is-busy button:not(#btnDim){opacity:0.35;pointer-events:none}
+    .hud-bottom.is-busy button:not(#btnDim):disabled{opacity:0.35;pointer-events:none}
     .row{display:flex;gap:6px}
     button{border:none;border-radius:10px;font-family:inherit;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0 8px;transition:opacity 0.15s ease}
     button:active{transform:scale(0.97)}
@@ -143,6 +143,7 @@ def render_webcam_html() -> str:
   let lastGravity = null;
   let frameCount = 0;
   let studioBusy = false;
+  let studioScanning = false;
   let localBusy = false;
   let paintHolding = false;
   let lastWorkSeq = null;
@@ -256,6 +257,9 @@ def render_webcam_html() -> str:
   function updateUiBusyState() {
     const locked = studioBusy || localBusy;
     lockableButtons.forEach(function(b) { b.disabled = locked; });
+    // While a scan runs, the scan button stays live and cancels it.
+    btnScan.disabled = locked && !studioScanning;
+    btnScan.textContent = studioScanning ? '✕ CANCEL SCAN' : '⚡ SCAN ROUND';
     if (hudBottom) hudBottom.classList.toggle('is-busy', locked);
   }
 
@@ -267,6 +271,7 @@ def render_webcam_html() -> str:
   function applyStudioStatus(st) {
     if (!st || typeof st !== 'object') return;
     studioBusy = !!st.busy;
+    studioScanning = !!st.scanning;
     updateUiBusyState();
     setPaintHolding(!!st.paint_holding);
     if (typeof st.work_seq === 'number') {
@@ -592,6 +597,7 @@ def render_webcam_html() -> str:
   btnStartCam.addEventListener('click', startCamera);
 
   btnScan.addEventListener('click', async function() {
+    if (studioScanning) { postJson('/api/scan/cancel', {}).catch(function() {}); return; }
     if (studioBusy || localBusy) return;
     unlockAudio();
     localBusy = true;
