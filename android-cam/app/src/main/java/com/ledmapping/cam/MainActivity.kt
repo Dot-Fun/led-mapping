@@ -36,6 +36,15 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -55,6 +64,13 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var studioHostUrl: String? = null
+    @Volatile
+    private var lastStudioHint: StudioHostHint? = null
+    @Volatile
+    private var pinnedHost: String? = null
+    @Volatile
+    private var pinnedSslFactory: SSLSocketFactory? = null
+    private var resolveHostJob: Job? = null
     @Volatile
     private var studioBusy: Boolean = false
     @Volatile
@@ -137,15 +153,10 @@ class MainActivity : AppCompatActivity() {
             preferredHttpPort,
             controller,
             infoProvider = { controller.buildInfoJson(deviceId, getLocalIp(), activeHttpPort, getBatteryPct()) },
-            onHostDiscovered = { hostUrl ->
-                if (studioHostUrl != hostUrl) {
-                    studioHostUrl = hostUrl
-                    runOnUiThread {
-                        txtRemote.setTextColor(0xFF4ADE80.toInt())
-                        txtRemote.text = "Connected to Studio: $hostUrl"
-                    }
-                    checkForUpdate(hostUrl)
-                    startStatusPolling(hostUrl)
+            onHostDiscovered = { hint ->
+                if (lastStudioHint != hint || (studioHostUrl == null && resolveHostJob?.isActive != true)) {
+                    lastStudioHint = hint
+                    resolveAndConnectStudio(hint)
                 }
             }
         )
@@ -309,19 +320,144 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private data class StudioCandidate(
+        val url: String,
+        val isFallback: Boolean,
+        val pinnedHost: String? = null,
+        val sslFactory: SSLSocketFactory? = null
+    )
+
+    private fun formatHostForUrl(ip: String): String {
+        return if (ip.contains(':') && !ip.startsWith("[")) "[$ip]" else ip
+    }
+
+    private fun buildPinnedSslFactory(expectedSha256: String): SSLSocketFactory {
+        val tm = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull() ?: throw CertificateException("Empty certificate chain")
+                val digest = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+                val actualHex = digest.joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(expectedSha256, ignoreCase = true)) {
+                    throw CertificateException("Studio LAN cert fingerprint mismatch")
+                }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        return SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(tm), SecureRandom())
+        }.socketFactory
+    }
+
+    private fun openStudioConnection(
+        urlStr: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        overrideSslHost: String? = pinnedHost,
+        overrideSslFactory: SSLSocketFactory? = pinnedSslFactory
+    ): HttpURLConnection {
+        val parsed = URL(urlStr)
+        val conn = (parsed.openConnection() as HttpURLConnection).apply {
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+        }
+        if (conn is HttpsURLConnection && overrideSslFactory != null && overrideSslHost != null && parsed.host == overrideSslHost) {
+            conn.sslSocketFactory = overrideSslFactory
+            conn.hostnameVerifier = HostnameVerifier { hostname, _ -> hostname == overrideSslHost }
+        }
+        return conn
+    }
+
+    private fun resolveAndConnectStudio(hint: StudioHostHint) {
+        resolveHostJob?.cancel()
+        resolveHostJob = uiScope.launch {
+            val candidates = mutableListOf(StudioCandidate(hint.primaryUrl, isFallback = false))
+            val peerIp = hint.peerIp
+            if (!peerIp.isNullOrBlank()) {
+                val urlHost = formatHostForUrl(peerIp)
+                val lanPort = hint.lanHttpsPort
+                val certSha = hint.certSha256
+                if (lanPort != null && certSha != null) {
+                    val lanHttpsUrl = "https://$urlHost:$lanPort"
+                    if (lanHttpsUrl != hint.primaryUrl) {
+                        candidates.add(
+                            StudioCandidate(
+                                url = lanHttpsUrl,
+                                isFallback = true,
+                                pinnedHost = peerIp,
+                                sslFactory = buildPinnedSslFactory(certSha)
+                            )
+                        )
+                    }
+                }
+                val lanHttpUrl = "http://$urlHost:8780"
+                if (lanHttpUrl != hint.primaryUrl && CameraHttpServer.isValidStudioHostUrl(lanHttpUrl)) {
+                    candidates.add(StudioCandidate(url = lanHttpUrl, isFallback = true))
+                }
+            }
+
+            var firstError: String? = null
+            for (cand in candidates) {
+                try {
+                    val conn = openStudioConnection(
+                        "${cand.url}/api/status",
+                        connectTimeoutMs = 2000,
+                        readTimeoutMs = 2500,
+                        overrideSslHost = cand.pinnedHost,
+                        overrideSslFactory = cand.sslFactory
+                    )
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code in 200..299) {
+                        pinnedHost = cand.pinnedHost
+                        pinnedSslFactory = cand.sslFactory
+                        val changed = studioHostUrl != cand.url
+                        studioHostUrl = cand.url
+                        runOnUiThread {
+                            txtRemote.setTextColor(0xFF4ADE80.toInt())
+                            txtRemote.text = if (cand.isFallback) {
+                                "Connected to Studio (LAN): ${cand.url}"
+                            } else {
+                                "Connected to Studio: ${cand.url}"
+                            }
+                        }
+                        if (changed || statusPollJob?.isActive != true) {
+                            checkForUpdate(cand.url)
+                            startStatusPolling(cand.url)
+                        }
+                        return@launch
+                    }
+                    if (firstError == null) firstError = "HTTP $code"
+                } catch (t: Throwable) {
+                    if (firstError == null) firstError = t.message ?: t.javaClass.simpleName
+                }
+            }
+
+            studioHostUrl = null
+            pinnedHost = null
+            pinnedSslFactory = null
+            statusPollJob?.cancel()
+            if (!localBusy) {
+                runOnUiThread {
+                    txtRemote.setTextColor(0xFFF87171.toInt())
+                    txtRemote.text = "Studio unreachable (${firstError ?: "network error"}) — enable Tailscale or use --lan-cam"
+                }
+            }
+        }
+    }
+
     private fun startStatusPolling(host: String) {
         statusPollJob?.cancel()
         statusPollJob = uiScope.launch {
+            var consecutiveFailures = 0
             while (isActive) {
                 try {
-                    val conn = (URL("$host/api/status").openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 2000
-                        readTimeout = 2500
-                    }
+                    val conn = openStudioConnection("$host/api/status", connectTimeoutMs = 2000, readTimeoutMs = 2500)
                     val code = conn.responseCode
                     val text = if (code in 200..299) conn.inputStream.bufferedReader().readText() else ""
                     conn.disconnect()
                     if (code in 200..299 && text.isNotEmpty()) {
+                        consecutiveFailures = 0
                         val obj = JSONObject(text)
                         val busy = obj.optBoolean("busy", false)
                         val scanning = obj.optBoolean("scanning", false)
@@ -373,8 +509,21 @@ class MainActivity : AppCompatActivity() {
                                 playDoneChime(isErr)
                             }
                         }
+                    } else {
+                        consecutiveFailures++
                     }
                 } catch (_: Throwable) {
+                    consecutiveFailures++
+                }
+                if (consecutiveFailures >= 3) {
+                    if (!localBusy) {
+                        runOnUiThread {
+                            txtRemote.setTextColor(0xFFFDE68A.toInt())
+                            txtRemote.text = "Studio connection lost — reconnecting..."
+                        }
+                    }
+                    lastStudioHint?.let { resolveAndConnectStudio(it) }
+                    return@launch
                 }
                 delay(1000L)
             }
@@ -456,10 +605,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun postJson(urlStr: String, body: String, timeoutMs: Int = 10_000): JSONObject {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val conn = openStudioConnection(urlStr, connectTimeoutMs = 5000, readTimeoutMs = timeoutMs).apply {
             requestMethod = "POST"
-            connectTimeout = 5000
-            readTimeout = timeoutMs
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
@@ -478,10 +625,7 @@ class MainActivity : AppCompatActivity() {
     private fun checkForUpdate(host: String) {
         uiScope.launch {
             try {
-                val conn = (URL("$host/api/apk-version").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 3000
-                    readTimeout = 3000
-                }
+                val conn = openStudioConnection("$host/api/apk-version", connectTimeoutMs = 3000, readTimeoutMs = 3000)
                 val text = conn.inputStream.bufferedReader().readText()
                 conn.disconnect()
                 val obj = JSONObject(text)
@@ -513,7 +657,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 // Record server build_id before launching installer
                 try {
-                    val vConn = URL("$host/api/apk-version").openConnection() as HttpURLConnection
+                    val vConn = openStudioConnection("$host/api/apk-version", connectTimeoutMs = 3000, readTimeoutMs = 3000)
                     val vObj = JSONObject(vConn.inputStream.bufferedReader().readText())
                     vConn.disconnect()
                     val bid = vObj.optString("build_id", "")
@@ -525,10 +669,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val apkFile = File(cacheDir, "ledmap-cam-update.apk")
-                val conn = (URL("$host/download/ledmap-cam.apk").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 20_000
-                }
+                val conn = openStudioConnection("$host/download/ledmap-cam.apk", connectTimeoutMs = 5000, readTimeoutMs = 20_000)
                 conn.inputStream.use { input ->
                     apkFile.outputStream().use { output -> input.copyTo(output) }
                 }

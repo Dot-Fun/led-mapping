@@ -196,6 +196,15 @@ class CameraFleetManager:
 
         self._load_profiles()
 
+    def set_lan_https_fallback(self, port: int, cert_sha256: str | None) -> None:
+        """Advertise the companion LAN HTTPS sidecar port and cert fingerprint to mobile nodes."""
+        if cert_sha256 and 1 <= port <= 65535:
+            self._client.headers["X-Studio-Lan-Port"] = str(port)
+            self._client.headers["X-Studio-Cert-Sha256"] = cert_sha256
+        else:
+            self._client.headers.pop("X-Studio-Lan-Port", None)
+            self._client.headers.pop("X-Studio-Cert-Sha256", None)
+
     @staticmethod
     def _detect_studio_host_url(port: int = 8780) -> str:
         # 1. Prefer validated deployment-configured HTTPS public origin (e.g. Tailscale Serve).

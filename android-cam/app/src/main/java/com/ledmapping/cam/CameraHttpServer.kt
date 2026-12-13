@@ -12,11 +12,18 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 
+data class StudioHostHint(
+    val primaryUrl: String,
+    val peerIp: String?,
+    val lanHttpsPort: Int?,
+    val certSha256: String?
+)
+
 class CameraHttpServer(
     private val preferredPort: Int,
     private val controller: CameraController,
     private val infoProvider: () -> JSONObject,
-    private val onHostDiscovered: (String) -> Unit = {}
+    private val onHostDiscovered: (StudioHostHint) -> Unit = {}
 ) {
     companion object {
         private const val MAX_STUDIO_HOST_URL_LENGTH = 256
@@ -230,6 +237,8 @@ class CameraHttpServer(
             var contentLength = 0
             var rejectOrigin = false
             var studioHostCandidate: String? = null
+            var studioLanPort: Int? = null
+            var studioCertSha256: String? = null
             for (line in lines.drop(1)) {
                 val idx = line.indexOf(':')
                 if (idx > 0) {
@@ -243,6 +252,13 @@ class CameraHttpServer(
                         }
                     } else if (hName.equals("X-Studio-Host", ignoreCase = true)) {
                         studioHostCandidate = hVal
+                    } else if (hName.equals("X-Studio-Lan-Port", ignoreCase = true)) {
+                        studioLanPort = hVal.toIntOrNull()?.takeIf { it in 1..65535 }
+                    } else if (hName.equals("X-Studio-Cert-Sha256", ignoreCase = true)) {
+                        val cleaned = hVal.lowercase()
+                        if (cleaned.length == 64 && cleaned.all { it in '0'..'9' || it in 'a'..'f' }) {
+                            studioCertSha256 = cleaned
+                        }
                     }
                 }
             }
@@ -254,7 +270,20 @@ class CameraHttpServer(
 
             studioHostCandidate?.let { raw ->
                 normalizeStudioHostUrl(raw)?.let { normalized ->
-                    onHostDiscovered(normalized)
+                    val peerAddr = sock.inetAddress
+                    val peerIp = if (peerAddr != null && !peerAddr.isLoopbackAddress) {
+                        peerAddr.hostAddress?.substringBefore('%')
+                    } else {
+                        null
+                    }
+                    onHostDiscovered(
+                        StudioHostHint(
+                            primaryUrl = normalized,
+                            peerIp = peerIp,
+                            lanHttpsPort = studioLanPort,
+                            certSha256 = studioCertSha256
+                        )
+                    )
                 }
             }
 

@@ -716,6 +716,9 @@ async def lifespan(_app: FastAPI):
         await state.fleet.start()
         state.https_sidecar = HttpsSidecar(_app, tls_dir=PROJECTS_DIR / ".tls", port=state.https_port)
         await state.https_sidecar.start()
+        if state.https_sidecar.active and state.https_sidecar.cert_sha256:
+            if state.https_sidecar.bind_host not in ("127.0.0.1", "::1", "localhost"):
+                state.fleet.set_lan_https_fallback(state.https_port, state.https_sidecar.cert_sha256)
         await _studio_mdns.start(
             port=int(os.environ.get("LEDMAP_PORT", "8780")),
             boot_id=state.server_boot_id,
