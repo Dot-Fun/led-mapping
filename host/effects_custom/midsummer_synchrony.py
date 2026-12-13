@@ -296,8 +296,9 @@ def _build_topology(xyz: np.ndarray, ctx: Any) -> dict[str, Any]:
     for c0 in range(0, n, 512):
         blk = pts_sq[c0 : c0 + 512, None] + pts_sq[None, :] - 2.0 * (pts[c0 : c0 + 512] @ pts.T)
         count[c0 : c0 + 512] = (blk < 0.06**2).sum(axis=1)
-    sigma = 0.06 * np.clip(np.sqrt(np.median(count) / np.maximum(count, 1.0)), 0.35, 1.0)
+    sigma = 0.021 * np.clip(np.sqrt(np.median(count) / np.maximum(count, 1.0)), 0.32, 1.0)
     return {
+        "ver": 3,
         "n": n,
         "pts": pts,
         "pts_sq": pts_sq,
@@ -373,7 +374,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         return np.zeros((0, 3), dtype=np.float32 if params.get("_float32") else np.uint8)
 
     st = ctx.state
-    if st.get("n") != n or "theta" not in st or (st.get("last_t") is not None and t < st["last_t"] - 1e-6):
+    if st.get("ver") != 3 or st.get("n") != n or "theta" not in st or (st.get("last_t") is not None and t < st["last_t"] - 1e-6):
         st.clear()
         st.update(_build_topology(xyz, ctx))
     dt = float(np.clip(getattr(ctx, "dt", 0.033), 0.0, 0.10))
@@ -437,33 +438,40 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     lit = np.flatnonzero(pulse > 0.01)
     if len(lit):
         p_frac = np.mod(theta_r[lit], 2.0 * np.pi) / (2.0 * np.pi)
-        drift = 0.16 * np.sin(st["drift_f"][lit] * t * 2.0 * np.pi + st["drift_p"][lit])
-        drift[:, 1] += 0.5 * np.minimum(p_frac, 0.25)  # J-stroke: rise while glowing
+        drift = 0.09 * np.sin(st["drift_f"][lit] * t * 2.0 * np.pi + st["drift_p"][lit])
+        drift[:, 1] += 0.22 * np.minimum(p_frac, 0.22)  # J-stroke: compact lift while glowing
         flies = st["homes"][lit] + drift
         rows = st["fly_rows"]
         fp = pts[rows]
         d2 = st["pts_sq"][rows][:, None] + (flies**2).sum(axis=1)[None, :] - 2.0 * (fp @ flies.T)
-        glow = np.exp(-np.maximum(d2, 0.0) * st["inv_2s2"][rows][:, None]).astype(np.float32)
+        d2 = np.maximum(d2, 0.0)
+        d2_min = d2.min(axis=0, keepdims=True)
+        d2_rel = np.maximum(d2 - np.float32(0.94) * d2_min, 0.0)
+        reach = np.exp(-d2_min * np.float32(1.0 / (2.0 * 0.11 * 0.11))).astype(np.float32)
+        raw_glow = (np.exp(-d2_rel * st["inv_2s2"][rows][:, None]) * reach).astype(np.float32)
+        g = np.clip((raw_glow - np.float32(0.07)) / np.float32(0.93), 0.0, 1.0)
+        glow = (g * g).astype(np.float32)
         warm = np.clip(0.15 + 0.6 * r * r + 0.25 * st["tint"][lit], 0.0, 1.0)
         fly_col = _C_FIREFLY[None, :] * (1.0 - warm[:, None]) + _C_EMBER_GOLD[None, :] * warm[:, None]
-        fly_light[rows] = glow @ (fly_col * pulse[lit][:, None] * (0.7 + 0.5 * swarm))
+        fly_light[rows] = glow @ (fly_col * pulse[lit][:, None] * (1.55 + 0.95 * swarm))
 
     # Art Space ribbon: its nearest fireflies glide along the strand itself instead of lighting it as a blob.
     art = st["art_idxs"]
     if len(art):
         af = st["art_flies"]
         pos = 0.5 + 0.48 * np.sin(t * (0.21 + 0.05 * np.arange(len(af))) + 1.9 * np.arange(len(af)))
-        beads = np.exp(-(((st["art_u"][:, None] - pos[None, :]) / 0.035) ** 2))
-        fly_light[art] = (beads @ pulse[af])[:, None] * (_C_FIREFLY * (1.0 - r) + _C_EMBER_GOLD * r)[None, :]
+        beads = np.exp(-(((st["art_u"][:, None] - pos[None, :]) / 0.014) ** 2)) ** 1.5
+        fly_light[art] = (beads @ pulse[af])[:, None] * ((_C_FIREFLY * (1.0 - r) + _C_EMBER_GOLD * r) * 1.85)[None, :]
 
-    decay = np.float32(np.exp(-dt / (0.22 + 0.5 * lock)))
+    decay = np.float32(np.exp(-dt / (0.11 + 0.22 * lock)))
     trail = np.maximum(st["trail"] * decay, fly_light)
     st["trail"] = trail
     # Synchronized flashes leave warm embers that fade over seconds, so the pauses glow instead of going black.
-    ember = np.maximum(st["ember"] * np.float32(np.exp(-dt / 2.2)), fly_light * (0.22 * lock))
+    ember_src = fly_light * np.clip(fly_light.max(axis=1, keepdims=True), 0.0, 1.0) * np.float32(0.24 * lock)
+    ember = np.maximum(st["ember"] * np.float32(np.exp(-dt / 1.5)), ember_src)
     st["ember"] = ember
-    heat = np.clip(trail.max(axis=1) - 0.75, 0.0, 1.0)
-    rgb += trail + ember + _C_CORE[None, :] * (heat * 0.6)[:, None]
+    heat = np.clip(trail.max(axis=1) - 0.35, 0.0, 1.0)
+    rgb += trail + ember + _C_CORE[None, :] * (heat * 1.10)[:, None]
 
     # ── Burst-opening events: canopy cascade, halo flare, stair climb, tree crown, and a moon-shell from the leader ──
     st["events"] = [e for e in st["events"] if t - e < 4.0]
