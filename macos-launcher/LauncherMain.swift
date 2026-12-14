@@ -776,11 +776,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         discGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             let env = self.buildEnvironment()
-            let res = self.runCommand("/usr/bin/env", ["tailscale", "status", "--json"], env: env)
-            if res.status == 0,
-               let idx = res.stdout.firstIndex(of: "{"),
-               let data = String(res.stdout[idx...]).data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            if let obj = self.tailscaleStatusJSON(env: env),
                let peers = obj["Peer"] as? [String: Any] {
                 discLock.lock()
                 for (_, rawPeer) in peers {
@@ -1157,13 +1153,33 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func tailscaleStatusJSON(env: [String: String]) -> [String: Any]? {
+        let attempts: [[String]] = {
+            var cmds = [["tailscale", "status", "--json"]]
+            let brewSocket = "/var/run/tailscaled.socket"
+            if FileManager.default.fileExists(atPath: brewSocket) {
+                cmds.append(["tailscale", "--socket=\(brewSocket)", "status", "--json"])
+            }
+            return cmds
+        }()
+        for args in attempts {
+            let res = runCommand("/usr/bin/env", args, env: env)
+            guard res.status == 0,
+                  let idx = res.stdout.firstIndex(of: "{"),
+                  let data = String(res.stdout[idx...]).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            if (obj["BackendState"] as? String) == "Running" {
+                return obj
+            }
+        }
+        return nil
+    }
+
     private func resolveTailnetURL() -> URL? {
         let env = buildEnvironment()
-        let res = runCommand("/usr/bin/env", ["tailscale", "status", "--json"], env: env)
-        guard res.status == 0,
-              let idx = res.stdout.firstIndex(of: "{"),
-              let data = String(res.stdout[idx...]).data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let obj = tailscaleStatusJSON(env: env),
               let selfObj = obj["Self"] as? [String: Any],
               let rawDns = selfObj["DNSName"] as? String else {
             return nil

@@ -50,7 +50,7 @@ scp -q "$BIN" "$HOST:~/ledmap-macos-cam.tmp"
 ssh "$HOST" "chmod +x ~/ledmap-macos-cam.tmp && mv -f ~/ledmap-macos-cam.tmp ~/ledmap-macos-cam"
 
 AUTH=$(ssh "$HOST" 'swift -e "import AVFoundation; print(AVCaptureDevice.authorizationStatus(for: .video).rawValue)"' 2>/dev/null || echo "0")
-TS_IP=$(ssh "$HOST" 'tailscale ip -4 2>/dev/null || ipconfig getifaddr en0 2>/dev/null || echo ""')
+TS_IP=$(ssh "$HOST" 'tailscale ip -4 2>/dev/null || ([ -S /var/run/tailscaled.socket ] && tailscale --socket=/var/run/tailscaled.socket ip -4 2>/dev/null) || ipconfig getifaddr en0 2>/dev/null || echo ""')
 LIVE_HOST=$(ssh "$HOST" bash -s -- "$PORT" "$TS_IP" <<'LIVE_EOF'
 PORT="$1"
 TS_IP="$2"

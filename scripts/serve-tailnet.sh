@@ -15,10 +15,23 @@ for arg in "$@"; do
   esac
 done
 
+TS_SOCKET=""
 if ! tailscale ip -4 >/dev/null 2>&1; then
-  echo "Tailscale is not connected. Log in with the Tailscale app, then retry." >&2
-  exit 1
+  if [[ -S /var/run/tailscaled.socket ]] && tailscale --socket=/var/run/tailscaled.socket ip -4 >/dev/null 2>&1; then
+    TS_SOCKET="/var/run/tailscaled.socket"
+  else
+    echo "Tailscale is not connected. Log in with the Tailscale app, then retry." >&2
+    exit 1
+  fi
 fi
+
+run_tailscale() {
+  if [[ -n "$TS_SOCKET" ]]; then
+    tailscale --socket="$TS_SOCKET" "$@"
+  else
+    tailscale "$@"
+  fi
+}
 
 if [[ "$LAN_CAM" == "1" ]]; then
   export LEDMAP_DISABLE_HTTPS=0
@@ -30,7 +43,7 @@ cd "$ROOT_DIR/host"
 
 if [[ -z "${LEDMAP_PUBLIC_ORIGIN:-}" ]]; then
   TS_DNS_NAME="$(
-    tailscale status --json 2>/dev/null | uv run python -c '
+    run_tailscale status --json 2>/dev/null | uv run python -c '
 import json, re, sys
 raw = sys.stdin.read()
 idx = raw.find("{")
@@ -61,7 +74,7 @@ trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
 
 for _ in {1..50}; do
   if curl --fail --silent "http://127.0.0.1:$PORT/api/status" >/dev/null; then
-    tailscale serve --bg "$PORT"
+    run_tailscale serve --bg "$PORT"
     if [[ "$LAN_CAM" == "1" ]]; then
       echo "LED Mapping is available at the Tailnet HTTPS URL above (main HTTP is loopback-only; LAN Web Cam HTTPS active on :8443)."
     else
