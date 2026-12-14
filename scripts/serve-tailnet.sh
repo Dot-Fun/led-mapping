@@ -16,8 +16,8 @@ for arg in "$@"; do
 done
 
 TS_SOCKET=""
-if ! tailscale ip -4 >/dev/null 2>&1; then
-  if [[ -S /var/run/tailscaled.socket ]] && tailscale --socket=/var/run/tailscaled.socket ip -4 >/dev/null 2>&1; then
+if ! tailscale status >/dev/null 2>&1; then
+  if [[ -S /var/run/tailscaled.socket ]] && tailscale --socket=/var/run/tailscaled.socket status >/dev/null 2>&1; then
     TS_SOCKET="/var/run/tailscaled.socket"
   else
     echo "Tailscale is not connected. Log in with the Tailscale app, then retry." >&2

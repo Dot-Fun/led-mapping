@@ -17,7 +17,7 @@ fi
 # On cold boot right after macOS login, give Tailscale a few seconds to come up
 TS_READY=0
 for _ in {1..16}; do
-  if tailscale ip -4 >/dev/null 2>&1 || { [[ -S /var/run/tailscaled.socket ]] && tailscale --socket=/var/run/tailscaled.socket ip -4 >/dev/null 2>&1; }; then
+  if tailscale status >/dev/null 2>&1 || { [[ -S /var/run/tailscaled.socket ]] && tailscale --socket=/var/run/tailscaled.socket status >/dev/null 2>&1; }; then
     TS_READY=1
     break
   fi
