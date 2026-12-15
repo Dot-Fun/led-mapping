@@ -16,6 +16,7 @@ enum WindowHistoryTestRunner {
         testClosingWindowsPreservesLastServerAndFallsBack()
         testUpdateServerURLAndPreferredNewWindowResolution()
         testNormalizeServerURL()
+        testIsPrivateLANHost()
         print("ALL_WINDOW_HISTORY_TESTS_PASSED")
     }
 
@@ -106,5 +107,24 @@ enum WindowHistoryTestRunner {
     private static func testNormalizeServerURL() {
         check(WindowHistory.normalizeServerURL("  https://host.ts.net/// \n") == "https://host.ts.net", "Strip whitespace and slashes")
         check(WindowHistory.normalizeServerURL("") == "", "Empty remains empty")
+    }
+
+    private static func testIsPrivateLANHost() {
+        check(WindowHistory.isPrivateLANHost("192.168.0.48"), "RFC1918 192.168/16 allowed")
+        check(WindowHistory.isPrivateLANHost("10.0.1.5"), "RFC1918 10/8 allowed")
+        check(WindowHistory.isPrivateLANHost("172.16.0.1"), "RFC1918 172.16/12 lower bound allowed")
+        check(WindowHistory.isPrivateLANHost("172.31.255.254"), "RFC1918 172.16/12 upper bound allowed")
+        check(WindowHistory.isPrivateLANHost("100.107.167.10"), "Tailscale CGNAT allowed")
+        check(WindowHistory.isPrivateLANHost("127.0.0.1"), "Loopback IPv4 allowed")
+        check(WindowHistory.isPrivateLANHost("::1"), "Loopback IPv6 allowed")
+        check(WindowHistory.isPrivateLANHost("localhost"), "localhost allowed")
+        check(WindowHistory.isPrivateLANHost("shuttlebay-1.local."), "mDNS .local allowed")
+        check(!WindowHistory.isPrivateLANHost("172.15.0.1"), "172.15 is public")
+        check(!WindowHistory.isPrivateLANHost("172.32.0.1"), "172.32 is public")
+        check(!WindowHistory.isPrivateLANHost("100.63.0.1"), "100.63 is public")
+        check(!WindowHistory.isPrivateLANHost("100.128.0.1"), "100.128 is public")
+        check(!WindowHistory.isPrivateLANHost("8.8.8.8"), "Public IPv4 rejected")
+        check(!WindowHistory.isPrivateLANHost("example.com"), "Public domain rejected")
+        check(!WindowHistory.isPrivateLANHost("sb1.tail03304a.ts.net"), "Tailnet MagicDNS uses real CA cert, not self-signed")
     }
 }

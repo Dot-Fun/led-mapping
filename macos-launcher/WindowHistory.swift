@@ -26,6 +26,32 @@ final class WindowHistory {
         return clean
     }
 
+    /// Returns true only for loopback, `.local`, RFC1918 LAN, or Tailscale CGNAT (`100.64.0.0/10`) hosts
+    /// where Studio's self-signed `:8443` sidecar certificate is expected.
+    static func isPrivateLANHost(_ rawHost: String) -> Bool {
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n."))
+            .lowercased()
+        guard !host.isEmpty else { return false }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") {
+            return true
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [Int] = []
+        octets.reserveCapacity(4)
+        for p in parts {
+            guard !p.isEmpty, let v = Int(p), v >= 0, v <= 255 else { return false }
+            octets.append(v)
+        }
+        let a = octets[0], b = octets[1]
+        if a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        return false
+    }
+
     /// Registers a newly created window at the head of MRU order.
     func register(id: UUID, serverURL: String) {
         let normalized = Self.normalizeServerURL(serverURL)

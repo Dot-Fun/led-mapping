@@ -679,16 +679,17 @@ class _StudioMdnsAdvertiser:
                 "host": host_label,
             }
             adv_port = 443 if primary_url.startswith("https://") and f":{https_port}" not in primary_url else port
+            service_label = host_label if port == 8780 else f"{host_label}-{port}"
             self._info = ServiceInfo(
                 self.SERVICE_TYPE,
-                f"{host_label}-{boot_id[:6]}.{self.SERVICE_TYPE}",
+                f"{service_label}.{self.SERVICE_TYPE}",
                 addresses=[socket.inet_aton(lan_ip)],
                 port=adv_port,
                 properties={k: v.encode("utf-8") for k, v in props.items() if v},
                 server=f"{host_label}.local.",
             )
             self._azc = AsyncZeroconf()
-            await self._azc.async_register_service(self._info)
+            await self._azc.async_register_service(self._info, allow_name_change=True)
         except Exception:
             self._azc = None
             self._info = None

@@ -105,6 +105,28 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private final class PrivateLANTLSDelegate: NSObject, URLSessionDelegate {
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               WindowHistory.isPrivateLANHost(challenge.protectionSpace.host),
+               let trust = challenge.protectionSpace.serverTrust {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+                return
+            }
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    private lazy var probeSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg, delegate: PrivateLANTLSDelegate(), delegateQueue: nil)
+    }()
+
     private let bundleID: String
     private let repoRoot: String
     private let port: Int
@@ -250,12 +272,6 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             if let lastURL = windowHistory.lastUsedServerURL, !lastURL.isEmpty {
-                if lastURL == localURLString {
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        self?.startOrOpenLocalSync(mode: .openOrFocus)
-                    }
-                    return
-                }
                 if launchInFlight { return }
                 launchInFlight = true
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -693,15 +709,20 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             // 2. Auto-discover local + LAN Bonjour + Tailnet Studio servers in parallel
             let discovered = self.discoverServersSync()
             let remoteServers = discovered.filter { !$0.isLocal }
-            if !remoteServers.isEmpty {
+            if remoteServers.isEmpty, discovered.contains(where: { $0.isLocal }) {
+                // Only an already-running local server exists -> connect to it directly.
+                self.activeURLOverride = self.localURLString
                 DispatchQueue.main.async {
-                    self.promptAndConnectServer(discovered: discovered, mode: mode)
+                    self.openStudio(targetURL: self.localURLString, mode: mode)
                 }
                 return
             }
 
-            // 3. No remote servers found -> start/open local server automatically
-            self.startOrOpenLocalSync(mode: mode)
+            // 3. Always show the server picker when remote servers exist OR no server is running
+            //    (never silently auto-spawn a local server, which can collide on DDP with a remote host).
+            DispatchQueue.main.async {
+                self.promptAndConnectServer(discovered: discovered, mode: mode)
+            }
         }
     }
 
@@ -728,7 +749,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         var bootId: String? = nil
         var req = URLRequest(url: url)
         req.timeoutInterval = timeoutSec
-        let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let task = probeSession.dataTask(with: req) { data, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -816,13 +837,19 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
         _ = group.wait(timeout: .now() + 2.0)
 
-        // Deduplicate by server_boot_id (prefer Local > HTTPS > HTTP)
+        // Deduplicate by server_boot_id (prefer Local > CA-trusted HTTPS > self-signed LAN HTTPS > HTTP)
+        func urlRank(_ srv: DiscoveredServer) -> Int {
+            if srv.isLocal { return 4 }
+            if srv.url.hasPrefix("https://") {
+                let host = URL(string: srv.url)?.host ?? ""
+                return WindowHistory.isPrivateLANHost(host) ? 2 : 3
+            }
+            return 1
+        }
         var byBoot: [String: DiscoveredServer] = [:]
         for srv in live {
             if let existing = byBoot[srv.bootId] {
-                let preferNew = (srv.isLocal && !existing.isLocal)
-                    || (!existing.isLocal && srv.url.hasPrefix("https://") && !existing.url.hasPrefix("https://"))
-                if preferNew {
+                if urlRank(srv) > urlRank(existing) {
                     byBoot[srv.bootId] = srv
                 }
             } else {
