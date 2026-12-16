@@ -9,7 +9,7 @@
 </p>
 
 <p align="left">
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-FF3C00?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-FF3C00?style=flat-square" /></a>
   <a href="https://www.dotfun.co"><img alt="Built by dotfun" src="https://img.shields.io/badge/built%20by-dotfun-100F0F?style=flat-square" /></a>
   <img alt="WLED DDP" src="https://img.shields.io/badge/WLED-DDP%20%3A4048-100F0F?style=flat-square" />
 </p>
@@ -203,7 +203,10 @@ Verify every component you touch:
 
 ## License & No-Babysitting Disclaimer
 
-Released under the **[MIT License](LICENSE)**.
+Copyright © 2026 **dotfun LLC**. Released under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)).
+
+- **Free for personal & non-commercial use:** You may use, modify, and share this software for hobby projects, personal study, private entertainment, research, and qualifying noncommercial organizations.
+- **Commercial / paid professional use requires a license:** Neither this software nor any modifications or derivative works based on it may be used for paid professional, client, event, or commercial purposes without a separate commercial license from **dotfun LLC**. To inquire about commercial licensing, email **[connect@dotfun.co](mailto:connect@dotfun.co)**.
 
 **Use this at your own risk.** We aren't in charge of your rig, and we aren't responsible for what happens when you run it. This software comes strictly **"AS IS"** with zero warranty and zero liability. If you overload a 5V power supply, drop a phone off a ladder, point a tripod into a puddle in the woods, or blast 2,000 LEDs at 100% white into your neighbor's bedroom at midnight—that's on you.
 
