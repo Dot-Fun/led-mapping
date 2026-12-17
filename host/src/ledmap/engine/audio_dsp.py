@@ -1,5 +1,6 @@
 """Smooth live band levels and measure acoustic delay from RMS histories."""
 import math
+from collections import deque
 
 import numpy as np
 
@@ -7,14 +8,75 @@ import numpy as np
 ENVELOPE_DELAY_MS = 60.0  # Time to half amplitude on a rising edge.
 
 
+class BeatTracker:
+    """Find attacks in the three 10 ms meter bands and favor a repeating pulse."""
+
+    def __init__(self):
+        self._background = [0.] * 3
+        self._flux = deque(maxlen=600)
+        self._mean = 0.04
+        self._power = 0.004
+        self._next_fit = 0.
+        self._period = self._phase = 0.
+
+    def _fit(self, t: float):
+        # Autocorrelate a short history of attacks. Reward repetition at multiples
+        # of the period too, so alternating kicks and snares share one pulse.
+        x = np.convolve(self._flux, [1., 2., 3., 2., 1.], mode="same")
+        x -= x.mean()
+        corr = np.correlate(x, x, mode="full")[len(x) - 1:]
+        periods = np.arange(32, 86)
+        scores = corr[periods] + 0.6 * corr[2 * periods] + 0.4 * corr[3 * periods]
+        # Favor 125 BPM when subdivisions have comparable support.
+        scores *= np.exp(-2.0 * np.log(periods / 48.) ** 2)
+        scores[np.abs(periods - self._period * 100) <= 1] *= 1.2
+        period = int(periods[scores.argmax()])
+        if scores.max() < 0.22 * corr[0] or corr[0] < 1e-6:
+            self._period = 0.
+            return
+        # Fold up to eight beats by age and favor the previous phase within 40 ms.
+        n = min(len(x) // period, 8) * period
+        phase = x[-n:][::-1].reshape(-1, period).sum(axis=0)
+        if abs(period / 100 - self._period) < 0.02:
+            expected = round((t - self._phase) * 100)
+            phase[(expected + np.arange(-4, 5)) % period] *= 1.5
+        self._period = period / 100
+        self._phase = t - int(phase.argmax()) / 100
+
+    def push(self, t: float, levels: list[float], age: float) -> float:
+        flux = 0.
+        for i, weight in enumerate((0.5, 0.4, 0.4)):
+            delta = levels[i] - self._background[i]
+            self._background[i] += 0.15 * delta
+            flux += weight * max(0., delta)
+        self._mean += 0.01 * (flux - self._mean)
+        self._power += 0.01 * (flux * flux - self._power)
+        deviation = math.sqrt(max(0., self._power - self._mean ** 2))
+        self._flux.append(max(0., flux - self._mean))
+        if t >= self._next_fit and len(self._flux) >= 260:
+            self._fit(t)
+            self._next_fit = t + 0.25
+        if age < 0.23:
+            return 0.
+        threshold = max(0.06, self._mean + 1.9 * deviation)
+        if self._period:
+            distance = abs(math.remainder(t - self._phase, self._period))
+            if distance < 0.022:
+                threshold = max(0.018, self._mean * 0.65)
+            elif age < 1.35 * self._period:
+                threshold *= 3.3
+        return min(1., 0.56 + 2.5 * flux) if flux > threshold else 0.
+
+
 class Envelope:
     def __init__(self):
         self._last: float | None = None
         self._mean = [0.03] * 3
         self._value = [0.0] * 3
-        self._recent = [0.0] * 3
+        self._recent_high = 0.
+        self._tracker = BeatTracker()
         self._last_hit = -math.inf
-        self._hit = 0.0
+        self._hit = self._start = 0.
         self._swell = self._air = 0.0
         self.motion = (0., 0., 0.)
         self.trace = (0., 0., 0.)
@@ -23,40 +85,42 @@ class Envelope:
         """Normalize against each band's recent energy, then ease into changes."""
         if not math.isfinite(t) or (self._last is not None and t <= self._last):
             return tuple(self._value)
+        if self._last is not None and t - self._last > 0.05:
+            self._tracker = BeatTracker()
         dt = 0.01 if self._last is None else min(0.05, t - self._last)
         self._last = t
         adapt = 1 - math.exp(-dt / 3)
         attack = 1 - 2 ** (-dt * 1000 / ENVELOPE_DELAY_MS)
         release = 1 - math.exp(-dt / 0.32)
         follow = 1 - math.exp(-dt / 0.14)
-        levels, rises = [], []
+        levels = []
         for i, level in enumerate((bass, mid, high)):
             rms = max(0, level - 0.0005) if math.isfinite(level) else 0
             self._mean[i] += adapt * (rms - self._mean[i])
             target = rms / (rms + max(0.005, self._mean[i]))
             levels.append(target)
-            rises.append(max(0., target - self._recent[i]))
-            self._recent[i] += follow * (target - self._recent[i])
             value = self._value[i]
             value += (attack if target > value else release) * (target - value)
             self._value[i] = value if value > 0.0001 else 0.0
 
-        # Detect an attack before smoothing. A sustained bass note should not keep
-        # retriggering, and adjacent windows from one kick count as a single hit.
-        impact = 0.78 * rises[0] + 0.22 * rises[1]
-        beat = 0.
-        if impact > 0.16 and levels[0] > 0.32 and t - self._last_hit >= 0.21:
+        beat = self._tracker.push(t, levels, t - self._last_hit)
+        if beat:
+            # A fast beat can arrive while the previous pulse is still fading.
+            self._start = self.motion[0] if dt < 0.05 else 0.
             self._last_hit = t
-            self._hit = beat = min(1., 0.42 + 1.65 * impact)
+            self._hit = beat
         self.trace = (max(levels), beat, levels[2])
 
         # Halfway up the arc at ENVELOPE_DELAY_MS, with a longer, soft landing.
         age = t - self._last_hit
         rise = 2 * ENVELOPE_DELAY_MS / 1000
         x = age / rise if age < rise else max(0., 1 - (age - rise) / 0.29)
-        pulse = self._hit * x * x * (3 - 2 * x)
+        start = self._start if age < rise else 0.
+        pulse = start + (self._hit - start) * x * x * (3 - 2 * x)
         self._swell += follow * (levels[1] - self._swell)
-        self._air += attack * (min(1., 3.5 * rises[2]) - self._air)
+        high_rise = max(0., levels[2] - self._recent_high)
+        self._recent_high += follow * (levels[2] - self._recent_high)
+        self._air += attack * (min(1., 3.5 * high_rise) - self._air)
         self.motion = (pulse, self._swell if self._swell > 0.001 else 0.,
                        self._air if self._air > 0.001 else 0.)
         return tuple(self._value)
