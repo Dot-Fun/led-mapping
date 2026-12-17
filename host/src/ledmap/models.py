@@ -1,7 +1,7 @@
 """Core Pydantic models for controllers, cameras, scan rounds, and 3D maps."""
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -255,7 +255,32 @@ class LEDGroup(BaseModel):
     )
 
 
+AcousticCoordinate = Annotated[float, Field(ge=-1e9, le=1e9)]
+AcousticPoint = tuple[AcousticCoordinate, AcousticCoordinate]
+
+
+class Microphone(BaseModel, extra="forbid", allow_inf_nan=False):
+    installed: bool = True
+    muted: bool = False
+    sensitivity: float = Field(default=1, ge=0, le=2)
+    spread: float = Field(default=1, ge=0.25, le=3)
+    point: AcousticPoint | None = None
+    frame: str = ""
+
+
+class AcousticSettings(BaseModel, extra="forbid", allow_inf_nan=False):
+    enabled: bool = False
+    port: int = Field(default=11988, ge=1024, le=65535)
+    sensitivity: float = Field(default=0.5, ge=0, le=1)
+    suppression: float = Field(default=0.65, ge=0, le=1)
+    spread: float = Field(default=1, ge=0.25, le=3)
+    strength: float = Field(default=0.8, ge=0, le=1)
+    release: float = Field(default=4, ge=0.25, le=15)
+    microphones: dict[str, Microphone] = Field(default_factory=dict, max_length=64)
+
+
 class ProjectData(BaseModel):
+    acoustic: AcousticSettings = Field(default_factory=AcousticSettings)
     name: str
     created_at: float
     locked: bool = False

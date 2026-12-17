@@ -206,6 +206,60 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
     return _finalize_rgb(np.stack([r, g, b], axis=1).astype(np.float32) * np.float32(255.0), params)
 
 
+def effect_living_forest(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
+    """Slow waves of jade foliage opening to amber near an active microphone."""
+    x, y, z = _normalize_bbox(xyz).T
+    t *= float(params.get("speed", 1.0))
+    beat, swell, air = params.get("_music", (0., 0., 0.))
+    idle = np.clip(float(params.get("idle_brightness", 0.12)), 0., 1.)
+    canopy = 0.5 + 0.5 * np.sin(2.3 * x + 1.6 * z + 0.68 * t + swell + np.cos(3 * y - t * 0.42))
+    leaves = 0.5 + 0.5 * np.cos(8 * x - 5 * z + 2 * y - t * 1.25 + air)
+    green = idle * (0.45 + 0.55 * canopy)
+    amber = params.get("_activity", 0.) * (0.68 + 0.26 * leaves + 0.06 * beat)
+    rgb = np.column_stack((0.09 * green + amber, green + 0.61 * amber, green * (0.6 - 0.4 * canopy) + 0.14 * amber))
+    return _finalize_rgb(255 * rgb, params)
+
+
+def effect_echoes(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: EffectContext | None = None) -> np.ndarray:
+    """Send a luminous front from strong to weak contours of each active region."""
+    t *= float(params.get("speed", 1.0))
+    beat, swell, air = params.get("_music", (0., 0., 0.))
+    activity = params.get("_activity")
+    tide = 0.065 + 0.03 * np.sin(3 * _normalize_bbox(xyz)[:, 2] - t + swell)
+    wave = np.zeros_like(tide)
+    if activity is not None:
+        # Local clocks let two sounds launch independent ripples without inventing a midpoint.
+        state = ctx.state if ctx is not None else {}
+        if ctx is not None and not np.array_equal(state.get("echo_ids"), ctx.global_ids):
+            state["echo_ids"] = ctx.global_ids
+            state["echo_start"] = np.full(len(xyz), t)
+            state["echo_level"] = 0.
+        previous = state.get("echo_level", 0.)
+        trigger = ((previous < 0.025) & (activity >= 0.025)) | (activity - previous > 0.25)
+        start = np.where(trigger, t, state.get("echo_start", 0.))
+        state["echo_start"], state["echo_level"] = start, activity
+        delay = 1.25 * (1 - activity) ** 2
+        phase = (t - start - delay) * (2 * np.pi / 1.8)
+        pulse = (0.5 + 0.5 * np.cos(phase)) ** (10 - 4 * beat)
+        wave = np.sqrt(activity) * (0.12 + 0.76 * pulse)
+    rgb = np.column_stack((0.13 * tide + 0.68 * wave ** 2, 0.6 * tide + 0.93 * wave, tide + wave * (0.8 + 0.1 * air)))
+    return _finalize_rgb(255 * rgb, params)
+
+
+def effect_fireflies(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.ndarray:
+    """Warm flecks with stable independent phases and a slower shared drift."""
+    x, y, z = _normalize_bbox(xyz).T
+    t *= float(params.get("speed", 1.0))
+    beat, swell, air = params.get("_music", (0., 0., 0.))
+    seed = 177 * x + 313 * y + 241 * z
+    drift = 0.5 + 0.5 * np.cos(4 * x + 6 * z - 0.9 * t + swell)
+    blink = 0.5 + 0.5 * np.sin(seed + t * (1.85 + 0.75 * np.cos(seed * 0.73)) + 0.35 * air)
+    glow = params.get("_activity", 0.) * (0.62 + 0.25 * drift + 0.12 * beat)
+    light = 0.015 + 0.10 * blink ** 14 + glow * (0.10 + 0.90 * blink ** 5)
+    rgb = np.column_stack((light, light * (0.5 + 0.35 * drift), light * (0.04 + 0.24 * light)))
+    return _finalize_rgb(255 * rgb, params)
+
+
 def effect_axis_test(xyz: np.ndarray, _t: float, _params: dict[str, Any]) -> np.ndarray:
     """Direct spatial XYZ -> RGB mapping for instant visual calibration sanity checks."""
     p = _normalize_bbox(xyz)
@@ -278,6 +332,28 @@ BUILTIN_EFFECTS: dict[str, dict[str, Any]] = {
         "description": "Maps X->Red, Y->Green, Z->Blue directly across the 3D bounding box.",
         "fn": effect_axis_test,
         "defaults": {},
+    },
+    "living_forest": {
+        "id": "living_forest",
+        "name": "Living Forest",
+        "description": "A canopy of breathing jade opens into amber where Acoustic Field hears activity.",
+        "fn": effect_living_forest,
+        "defaults": {"speed": 1.0, "idle_brightness": 0.12},
+    },
+    "echoes": {
+        "id": "echoes",
+        "name": "Echoes",
+        "description": "Sound sends ripples of light across the contours of the Acoustic Field.",
+        "fn": effect_echoes,
+        "defaults": {"speed": 1.0},
+        "wants_ctx": True,
+    },
+    "fireflies": {
+        "id": "fireflies",
+        "name": "Fireflies",
+        "description": "Soft clusters of gold wink awake near active microphones.",
+        "fn": effect_fireflies,
+        "defaults": {"speed": 1.0},
     },
 }
 

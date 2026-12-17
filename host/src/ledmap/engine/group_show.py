@@ -236,6 +236,9 @@ def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: An
             g_params.pop(key, None)
             if key in params:
                 g_params[key] = params[key]
+        g_params.pop("_activity", None)
+        if "_activity" in params:
+            g_params["_activity"] = params["_activity"][pos]
         g_speed = float(g_params.get("speed", 1.0))
         g_bri = float(np.clip(grp.get("brightness", 1.0), 0.0, 1.0))
         dt_g = base_dt * max(0.05, g_speed)

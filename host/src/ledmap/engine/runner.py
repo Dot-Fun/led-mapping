@@ -24,6 +24,13 @@ MODE_FADE_S = 2.0  # length of the dissolve into a newly started or hot-reloaded
 SILENCE = (0.0, 0.0, 0.0)
 
 
+def _editing(eid: str, params: dict[str, Any]) -> bool:
+    return bool(
+        (eid == "plane_corridor" and params.get("preview_planes"))
+        or (eid == "group_show" and params.get("preview_group_id") and params.get("preview_mode") in ("planes", "paint"))
+    )
+
+
 def _motion_scale(audio: tuple[float, ...]) -> float:
     # All modes, including imported shaders using only t or ctx.dt, ride the beat.
     beat = audio[3] if len(audio) >= 6 else 0.
@@ -36,6 +43,7 @@ class EffectEngine:
     def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None, scene_effects_dir: Path | None = None) -> None:
         self.ddp = ddp
         self.audio_source: Callable[[float, float], tuple[float, ...]] | None = None
+        self.acoustic_source: Callable[[], tuple[np.ndarray, float] | None] | None = None
         self.custom_dir = custom_dir
         self.scene_effects_dir = scene_effects_dir
         self.scene_name: str = ""
@@ -461,9 +469,7 @@ class EffectEngine:
         params.pop("_music", None)
         params.pop("_music_tail", None)
         source = self.audio_source
-        if source is None or (eid == "plane_corridor" and params.get("preview_planes")):
-            return SILENCE
-        if eid == "group_show" and params.get("preview_group_id") and params.get("preview_mode") in ("planes", "paint"):
+        if source is None or _editing(eid, params):
             return SILENCE
         try:
             audio = frozen if frozen is not None else source(time.monotonic(), latency_ms)
@@ -482,6 +488,38 @@ class EffectEngine:
                 params["_music_tail"] = audio[6:]
         return audio
 
+    def _sample_activity(
+        self, eid: str, params: dict[str, Any], capacity: int, gids: np.ndarray,
+        *, dt: float = 0., paused: bool = False, previous: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        params.pop("_activity", None)
+        source = self.acoustic_source
+        if source is None or _editing(eid, params):
+            return None
+        if paused:
+            if previous is not None:
+                params["_activity"] = previous
+            return previous
+        try:
+            sample = source()
+            if sample is None:
+                return None
+            field, strength = sample
+            if field.shape != (capacity,) or not 0.0 < strength <= 1.0:
+                return None
+            activity = field[gids] * np.float32(strength)
+            if not np.isfinite(activity).all():
+                return None
+            activity = np.clip(activity, 0.0, 1.0)
+            if previous is not None:
+                # Bridge the 25 Hz sensor clock to the faster LED refresh.
+                activity += (previous - activity) * np.float32(np.exp(-dt / 0.025))
+            params["_activity"] = activity
+            return activity
+        except Exception:
+            # Receiver restarts and stale scene snapshots must never interrupt DDP.
+            return None
+
     def _invoke_effect(
         self,
         eff: dict[str, Any],
@@ -493,6 +531,7 @@ class EffectEngine:
         all_effects: dict[str, dict[str, Any]] | None = None,
     ) -> np.ndarray:
         audio = params.get("_audio")
+        activity = params.get("_activity")
         if eff.get("wants_ctx"):
             eid = str(eff["id"])
             st = self._effect_states.setdefault(eid, {})
@@ -519,8 +558,12 @@ class EffectEngine:
             amount = ctx_template.audio_weights @ np.asarray(audio, dtype=np.float32)
             peak = np.max(rgb, axis=1).astype(np.float32)
             rgb = rgb * (1.0 + amount * (0.24 - (0.28 / 255.0) * peak))[:, None]
-            if not params.get("_float32"):
-                rgb = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+        if activity is not None and np.any(activity):
+            # Apply once after group compositing. A shared channel gain keeps black off and hue intact.
+            peak = np.maximum(np.maximum(rgb[:, 0], rgb[:, 1]), rgb[:, 2])
+            rgb = rgb * (1.0 + activity * (1.0 - peak * np.float32(1 / 255.0)))[:, None]
+        if (audio is not None or activity is not None) and not params.get("_float32"):
+            rgb = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
         return rgb
 
     def render_once(self, t: float, dt: float = 0.033) -> np.ndarray:
@@ -534,6 +577,7 @@ class EffectEngine:
         if n == 0:
             return np.zeros((0, 3), dtype=np.uint8)
         dt *= _motion_scale(self._sample_audio(eid, params, 0.0))
+        self._sample_activity(eid, params, n, ctx_template.global_ids)
         effs = self._all_effects(force_custom=False)
         eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
         rgb = np.zeros((n, 3), dtype=np.uint8)
@@ -560,6 +604,8 @@ class EffectEngine:
         fade_from: np.ndarray | None = None
         fade_t0: float | None = None
         audio = SILENCE
+        activity = None
+        activity_context = None
         pre_push_ms = 0.0
 
         while not self._stop_evt.is_set():
@@ -591,6 +637,7 @@ class EffectEngine:
             if reset_req:
                 phase_t = 0.0
                 audio = SILENCE
+                activity = None
 
             # Integrate continuous phase so dragging the Speed slider smoothly accelerates/decelerates
             # without phase-teleporting t * speed by dozens of seconds!
@@ -601,6 +648,11 @@ class EffectEngine:
             audio = self._sample_audio(
                 eid, params, 0.0 if sim_mode else pre_push_ms + latch_ms, audio if paused else None
             )
+            activity = self._sample_activity(
+                eid, params, n, ctx_template.global_ids, dt=dt_phase, paused=paused,
+                previous=activity if activity_context is ctx_template else None,
+            )
+            activity_context = ctx_template
             dt_scaled = (step_dt if paused else dt_phase) * speed_mult * _motion_scale(audio)
             phase_t += dt_scaled
             render_params = dict(params)

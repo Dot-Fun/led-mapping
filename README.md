@@ -73,6 +73,15 @@ Install the native macOS Dock launcher (`~/Applications/LED Mapping Studio.app`)
 
 Clicking the Dock icon probes localhost, your local Wi-Fi/LAN (via Bonjour `_ledmap._tcp.local.`), and online Tailnet peers for any running Studio server—if one is already live on your network, it pops a native **Server Picker** letting you connect to it, enter a custom URL, or start a local server here (with an optional **Remember this server** checkbox and **Switch Server...**). Studio runs inside native single-instance macOS `WKWebView` windows: clicking the Dock icon again focuses your most recently active window instead of spawning duplicates, **`⌘N`** opens an additional window connected to the current server (**`⇧⌘N`** opens a new window on another server, **`⌥⌘B`** opens in the default browser), and local runs manage the background server via `./scripts/run-server.sh` (Tailnet HTTPS + `--lan-cam` when Tailscale is connected, loopback fallback otherwise). Pass `--no-dock`, `--no-boot`, `--open-mode=browser|chrome-app`, or `--remote-url=https://<studio-host>` (pin directly to a remote server with zero local backend) to customize.
 
+### Acoustic Field
+
+Light up the mapped LEDs near boxes that hear a sound. Boxes can go wherever the installation needs them. A bright patch shows local sound activity. Silent people and animals can go undetected, and music or wind can trigger the lights.
+
+- **Try it offline.** Open a solved scene in Studio Simulation Mode. Click **Field**, switch it on, then choose **Simulate** and tap or drag near the pins. Start **Living Forest**, **Echoes** or **Fireflies** to see the LED response. Return to **Sound map** to test another spot.
+- **Set up the boxes.** Follow the [INMP441 wiring and WLED checklist](docs/hardware-and-fleet.md#acoustic-field-microphone-setup). Use AudioReactive firmware in **Audio Sync → Send** mode on a trusted network. Studio receives levels and frequency bands without recording audio. Turning Field off stops reception only. Senders continue broadcasting until disabled in WLED.
+- **Check placement.** Studio assumes one mic at each selected box’s first LED. Verify estimated pins, use **Place** for missing or displaced boxes and select **No mic on this box** for lighting-only controllers. Recheck after a new solve.
+- **Test coverage.** In live mode, let the background learn for 15 seconds. Choose **Walk test**, make the selected sound and tap your position within two seconds. Repeat with music playing. **Spread** changes only the illuminated area. See the [research and field test guide](docs/acoustic-field-research.md).
+
 ### Audio Reactive (macOS 15 or later)
 
 Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then click **Audio** in the top bar and turn on **Audio Reactive**. Allow System Audio Recording for **StudioAudio** on that Mac. Play and pause music in VLC or any app using the default output. Studio follows the whole mix, including notifications. Silence lets the original animation continue.
