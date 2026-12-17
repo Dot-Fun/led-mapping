@@ -70,7 +70,7 @@ class EffectEngine:
         self._custom_sig: tuple[tuple[str, int], ...] = ()
         self._custom_errors: dict[str, str] = {}
         self._scene_cache: dict[str, dict[str, Any]] = {}
-        self._scene_sig: tuple[tuple[str, int], ...] = ()
+        self._scene_sig: tuple[tuple[str, int], ...] | None = None
         self._scene_errors: dict[str, str] = {}
         self._runtime_errors: dict[str, str] = {}
         self._last_custom_check = 0.0
@@ -113,7 +113,9 @@ class EffectEngine:
         self._last_custom_check = now
 
         c_sig = self._dir_sig(self.custom_dir)
-        if force or c_sig != self._custom_sig:
+        # UI refreshes force an immediate file check. Recompiling unchanged modes
+        # would reset their animation state and stall the audio reader.
+        if c_sig != self._custom_sig:
             c_errs: dict[str, str] = {}
             self._custom_cache = (
                 load_custom_effects(self.custom_dir, scope="custom", errors_out=c_errs)
@@ -130,7 +132,7 @@ class EffectEngine:
                     self._runtime_errors.pop(eid, None)
 
         s_sig = self._dir_sig(self.scene_effects_dir)
-        if force or s_sig != self._scene_sig:
+        if s_sig != self._scene_sig:
             s_errs: dict[str, str] = {}
             self._scene_cache = (
                 load_custom_effects(self.scene_effects_dir, scope="scene", errors_out=s_errs)
@@ -301,7 +303,7 @@ class EffectEngine:
                 self.scene_name = scene_name
             if scene_effects_dir is not None and scene_effects_dir != self.scene_effects_dir:
                 self.scene_effects_dir = scene_effects_dir
-                self._scene_sig = ()
+                self._scene_sig = None
                 self._scene_cache = {}
             self.simulation_mode = sim_active
             self._controllers = ctrls

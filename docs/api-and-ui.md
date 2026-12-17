@@ -90,7 +90,7 @@ Server entry: `host/src/ledmap/api/server.py` (port `8780`). Lifespan starts `WL
 | | `POST /api/map/paint-coverage/stop` | Releases the Paint Unmapped hold and returns `holding: false`. Sends no blackout frame, so WLED returns to its own preset after its live timeout. Has no busy guard. |
 | | `POST /api/map/blink-led` | `{global_id, duration_ms=1200}` (max 3s). Pauses engine if running, lights single LED white, restores engine or blackouts. |
 | | `GET /api/map/export` | Returns raw `Map3DResult` JSON. |
-| **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects, `sync_fps`, `sync_latch`, `mode_fade`, `recommended_fps`, `effective_fps`, `bottleneck_controller`, `max_bus_latch_ms`). |
+| **Effects** | `GET /api/effects` | Returns `{effects, state}` (includes hot-loaded custom effects, `sync_fps`, `sync_latch`, `mode_fade`, `recommended_fps`, `effective_fps`, `bottleneck_controller`, `max_bus_latch_ms`). Checks both shader directories immediately and preserves animation state for unchanged directories. |
 | | `POST /api/effects/start` | `{effect_id?, fps?, brightness?, params?, sync_fps?, sync_latch?, mode_fade?}` — Syncs scene and starts DDP render loop. |
 | | `POST /api/effects/update` | Live-updates `effect_id`, `fps` (5–120), `brightness` (0.05–1.0), `sync_fps`, `sync_latch`, `mode_fade`, and merges `params` via thread-safe `update_live()`. |
 | | `POST /api/effects/stop?blackout=false` | Stops loop; optionally blackouts WLEDs (skipped in Simulation Mode). |
