@@ -36,6 +36,41 @@ def test_distinct_beats_without_retriggering_sustained_notes():
     assert env.motion == (0., 0., 0.)
 
 
+@pytest.mark.parametrize("mid, high", [(0.08, 0.), (0., 0.08)])
+def test_fast_beats_without_bass_drive_trace_and_smooth_motion(mid, high):
+    env = Envelope()
+    hits, motion = [], []
+    for i in range(100):
+        env.push(i / 100, 0., mid if i in (0, 25) else 0., high if i in (0, 25) else 0.)
+        if env.trace[1]:
+            hits.append(i)
+        motion.append(env.motion[0])
+    assert hits == [0, 25]
+    assert motion[12] > 0.9 and motion[37] > 0.9
+    assert max(abs(np.diff(motion))) < 0.13
+
+
+@pytest.mark.parametrize("period", [40, 50, 60])
+def test_tracks_soft_beats_through_offbeat_treble_then_stops(period):
+    env = Envelope()
+    hits = []
+    for i in range(24 * period):
+        beat, tick = divmod(i, period)
+        mid = 0.015
+        high = 0.01
+        if tick < 4:
+            mid += 0.1 if beat < 8 else 0.01
+        if beat >= 10 and period // 2 <= tick < period // 2 + 3:
+            high += 0.005
+        if beat >= 20:
+            mid = high = 0.
+        env.push(i / 100, 0., mid, high)
+        if env.trace[1]:
+            hits.append(i)
+    assert hits == list(range(0, 20 * period, period))
+    assert env.motion[0] == 0.
+
+
 @pytest.mark.parametrize("delay", [0.0, 0.187, 0.85, 1.24])
 def test_delay_matches_noisy_unevenly_sampled_music(delay):
     rng = np.random.default_rng(13)
