@@ -202,6 +202,8 @@ export interface ProjectSummary {
 }
 
 export interface StudioSettings {
+  audio_enabled?: boolean
+  audio_strength?: number
   active_project: string
   color_mode: 'live' | 'coverage' | 'controller'
   show_cameras: boolean

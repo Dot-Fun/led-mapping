@@ -433,6 +433,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
                 alive.append((-(epoch - _OFFSETS[slot]) * period, slot, epoch, u))
     alive.sort()
 
+    _, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
     stars = []
     for _, slot, epoch, u in alive:
         q = _question(topo, slot, epoch)
@@ -475,7 +476,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         # less than four LEDs, so a shrinking edge never jumps a strand in one frame.
         alpha = (np.float32(1.0) - _ss(r, r + max(0.25 * r, 4.0 * pitch), dist)) * tables[0]
         col = tables[1].take(ix, axis=0)
-        size = np.float32(-1.0 / (0.28 * r + 1.5 * pitch) ** 2)
+        size = np.float32(-1.0 / ((0.28 + 0.02 * mid) * r + 1.5 * pitch) ** 2)
         for k, (knot, side, w) in enumerate(knots):
             if w > 0.01:
                 glow = np.exp((q["rel2"] - 2.0 * dots[:, k + 1] + np.float32(knot @ knot)) * size) * np.float32(w)
@@ -496,6 +497,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             # When the counted search answers, the star bursts out to the cloud's old size and settles back.
             burst = _s1(found - 0.4, found + 0.3, since_lock) * (1.0 - _s1(found + 0.6, found + 3.2, since_lock)) * (1.0 - gone)
             size = q["flare_r"] * (0.35 + 0.35 * lit + 1.1 * burst) * min(1.0, flare / 0.7)
+            size *= 1.0 + 0.055 * high
             glow = np.float32(min(1.0, 1.5 * lit + burst)) * np.exp(np.square(q["fd"]) * np.float32(-1.0 / size**2))
             white = np.float32(lit) * (0.65 * np.exp(np.square(q["fd"]) * np.float32(-1.0 / q["core_r"] ** 2)) + (0.3 + 0.15 * burst) * np.exp(np.square(q["fd"]) * np.float32(-1.0 / ((3.5 + 0.25 * q["radius"] / q["core_r"] * burst) * q["core_r"]) ** 2)))  # a white core of a few LEDs in a pale halo
             fidx = q["fidx"]

@@ -22,7 +22,7 @@ import qrcode
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ledmap.api.tls import HttpsSidecar
 from ledmap.api.webcam_page import render_webcam_html
@@ -40,6 +40,7 @@ from ledmap.cameras.manager import (
     CameraFleetManager,
     configured_public_origin as _configured_public_origin,
 )
+from ledmap.engine.audio import AudioReactive
 from ledmap.engine.group_show import capture_led_ids_in_shape
 from ledmap.engine.runner import EffectEngine
 from ledmap.mapping.calibration import calibrate_camera_from_frames, render_charuco_png
@@ -93,6 +94,8 @@ class AppState:
         self.fleet = CameraFleetManager(profiles_path=PROJECTS_DIR / "camera_profiles.json")
         self.engine = EffectEngine(self.ddp, custom_dir=CUSTOM_EFFECTS_DIR)
         self.studio_settings: StudioSettings = self.store.load_studio_settings()
+        self.audio = AudioReactive(lambda: self.studio_settings, lambda: self.store.save_studio_settings(self.studio_settings))
+        self.engine.audio_source = self.audio.sample
         if os.environ.get("LEDMAP_SIMULATION", "").strip().lower() in ("1", "true", "yes", "on"):
             self.studio_settings.simulation_mode = True
         self.project: ProjectData = self.store.load_last_active_or_default(self.studio_settings)
@@ -741,6 +744,8 @@ async def lifespan(_app: FastAPI):
                     state.store.save_studio_settings(state.studio_settings)
             except Exception:
                 pass
+    if state.studio_settings.audio_enabled:
+        await state.audio.start()
     state.announcer.start(loop)
     state.sync_wled_watcher(loop)
     if not sim_env:
@@ -777,6 +782,7 @@ async def lifespan(_app: FastAPI):
         except Exception:
             pass
     yield
+    await state.audio.stop()
     if reboot_task is not None:
         reboot_task.cancel()
     await state.stop_paint_hold()
@@ -887,7 +893,15 @@ class ResetControllerRequest(BaseModel):
     controller_id: str
 
 
+class AudioSyncRequest(BaseModel):
+    uid: str
+    trim_ms: int | None = Field(default=None, ge=-500, le=500)
+    calibrate: bool = False
+
+
 class StudioSettingsPatch(BaseModel):
+    audio_enabled: bool | None = None
+    audio_strength: float | None = Field(default=None, ge=0, le=1)
     color_mode: str | None = None
     show_cameras: bool | None = None
     show_pip: bool | None = None
@@ -1634,6 +1648,8 @@ async def update_studio_settings(req: StudioSettingsPatch):
     data.update(patch)
     state.studio_settings = StudioSettings(**data)
     state.store.save_studio_settings(state.studio_settings)
+    if "audio_enabled" in patch:
+        await state.audio.set_enabled(state.studio_settings.audio_enabled)
     if state.is_simulation_mode() != prev_sim:
         if state.is_simulation_mode():
             await state.stop_paint_hold()
@@ -2646,9 +2662,27 @@ async def export_map():
 
 # ── 3D Spatial Effect Engine ────────────────────────────────────────────────
 
+@app.get("/api/audio-reactive")
+async def get_audio_reactive():
+    return state.audio.state()
+
+
+@app.post("/api/audio-reactive")
+async def update_audio_reactive(req: AudioSyncRequest, request: Request):
+    # The LAN camera listener shares this app. Use the socket, never forwarded headers.
+    listener = request.scope.get("server")
+    if req.calibrate and (not listener or listener[0] not in ("127.0.0.1", "::1")):
+        raise HTTPException(status_code=403, detail="Start microphone sync from local Studio or Tailscale Serve.")
+    try:
+        state.audio.update(req.uid, req.trim_ms, req.calibrate)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return state.audio.state()
+
+
 @app.get("/api/effects")
 async def get_effects():
-    return {"effects": state.engine.list_effects(), "state": state.engine.state_dict()}
+    return {"effects": state.engine.list_effects(), "state": {**state.engine.state_dict(), "audio": state.audio.state()}}
 
 
 @app.post("/api/effects/start")

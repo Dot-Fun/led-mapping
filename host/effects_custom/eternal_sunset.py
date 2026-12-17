@@ -262,7 +262,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     lit_rgb = _ramp(u_lit, _LIT_STOPS, col[6:9]) * ((0.38 + 0.62 * glow) * (0.84 + 0.16 * np.cos(fld[:, 4])))[:, None]
     hot = (_smoothstep(0.68, 0.94, glow) * np.clip(0.55 + 0.60 * (1.0 - u_lit), 0.0, 1.0))[:, None]
     lit_rgb = lit_rgb * (1.0 - hot) + col[9][None, :] * hot
-    lit_rgb *= np.float32(0.75 + 0.65 * fire)
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    lit_rgb *= np.float32(0.75 + (0.65 + 0.06 * mid) * fire)
 
     lit = _smoothstep(0.0, 0.26, glow)
     cloud_rgb = col[5][None, :] * (1.0 - lit)[:, None] + lit_rgb * lit[:, None]
@@ -289,7 +290,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     if sun_vis > 0.01:
         dh = topo["sun_h"] - np.float32(0.2)
         d2 = da * da + db * db + np.float32(0.5) * dh * dh
-        corona = np.exp(-d2 / np.float32(0.14)) * np.float32(sun_vis)
+        corona = np.exp(-d2 / np.float32(0.14 + 0.018 * bass)) * np.float32(sun_vis)
         heart = np.exp(-d2 / np.float32(0.022)) * np.float32(sun_vis)
         rgb *= (1.0 - np.float32(0.85) * np.clip(corona + heart, 0.0, 1.0))[:, None]
         rgb += col[6][None, :] * (corona * np.float32(1.05))[:, None] + _C_SUN_CORE[None, :] * heart[:, None]

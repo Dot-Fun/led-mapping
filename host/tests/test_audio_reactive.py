@@ -1,0 +1,111 @@
+import asyncio
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ledmap.api import server
+from ledmap.engine import audio
+from ledmap.models import StudioSettings
+from ledmap.storage import ProjectStore
+
+
+def route(uid):
+    return dict(type="route", uid=uid, name=uid, transport="bluetooth", latency_ms=180)
+
+
+async def test_sync_is_repeatable_per_device_and_failure_preserves_profile(tmp_path, monkeypatch):
+    store = ProjectStore(tmp_path)
+    settings = StudioSettings()
+    capture = audio.AudioReactive(lambda: settings, lambda: store.save_studio_settings(settings))
+    capture.process = Mock()
+    capture.process.stdin.is_closing.return_value = False
+    await capture._event(route("a"))
+    capture.update("a", 25, True)
+    capture.process.stdin.write.assert_called_once_with(b"calibrate\n")
+    with pytest.raises(ValueError):
+        capture.update("a", None, True)
+    with monkeypatch.context() as patch:
+        patch.setattr(audio, "estimate_delay_ms", lambda *_: 195)
+        await capture._event({"type": "mic_done"})
+    saved = capture.state()
+    assert saved["measured_ms"] == 195 and saved["calibrated_at"]
+    capture.update("a", None, True)
+    await capture._event({"type": "mic_done"})
+    assert capture.state()["error"] and capture.profile.measured_ms == 195
+    capture.update("a", None, True)
+    await capture._event(route("b"))
+    await capture._event({"type": "mic_done"})
+    assert capture.profile.measured_ms is None and capture.profile.trim_ms == 0
+    with pytest.raises(ValueError):
+        capture.update("a", 0, False)
+    settings = store.load_studio_settings()
+    await capture._event(route("a"))
+    assert capture.state() == saved
+
+
+async def test_audio_clock_interpolates_and_recovers_from_stale_samples():
+    st = StudioSettings(audio_strength=1)
+    capture = audio.AudioReactive(lambda: st, lambda: None)
+    await capture._event(route("a"))
+    capture.history.extend([(9.85, audio.SILENCE), (9.95, (0.1, 0., 0.))])
+    # 180ms output less 20ms light pipeline and 60ms attack gives 100ms of history.
+    assert capture.sample(10, 20) == pytest.approx((0.05, 0., 0.))
+    capture.update("a", 50, False)
+    assert capture.sample(10.02, 20) == pytest.approx((0.02, 0., 0.))
+    capture.update("a", -500, False)
+    assert capture.sample(10.08, 20) == pytest.approx((0.1, 0., 0.))
+    assert capture.state()["limited"]
+    assert capture.sample(11, 20) == audio.SILENCE
+
+
+async def test_subprocess_pipe_lifecycle(tmp_path, monkeypatch):
+    helper = tmp_path / "helper"
+    helper.write_text("""#!/bin/sh
+echo '{"type":"route","uid":"usb","name":"Speaker","transport":"other","latency_ms":0}'
+echo '{"type":"sample","t":1,"level":0.2,"bass":0.1,"mid":0.1,"high":0}'
+while read command; do
+  echo '{"type":"mic_error","message":"Microphone denied"}'
+done
+""")
+    helper.chmod(0o700)
+    monkeypatch.setattr(audio, "HELPER", helper)
+    capture = audio.AudioReactive(StudioSettings, lambda: None)
+    await capture.start()
+    try:
+        async with asyncio.timeout(3):
+            while not capture.history:
+                await asyncio.sleep(0.01)
+            capture.update("usb", None, True)
+            while capture.status == "calibrating":
+                await asyncio.sleep(0.01)
+            assert capture.error == "Microphone denied"
+    finally:
+        await capture.stop()
+    assert not capture.history and capture.status == "off"
+
+
+def test_audio_api_validation_and_missing_helper(tmp_path, monkeypatch):
+    monkeypatch.setattr(audio, "HELPER", tmp_path / "missing")
+    monkeypatch.setattr(server.state, "store", ProjectStore(tmp_path))
+    monkeypatch.setattr(server.state, "studio_settings", StudioSettings())
+    with TestClient(server.app) as client:
+        assert client.get("/api/audio-reactive").json()["status"] == "off"
+        assert client.post("/api/settings", json={"audio_strength": 2}).status_code == 422
+        assert client.post("/api/audio-reactive", json={"uid": "a", "trim_ms": -501}).status_code == 422
+        assert client.post("/api/audio-reactive", json={"uid": "a", "calibrate": True},
+                           headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
+        assert client.post("/api/audio-reactive", json={"uid": "a", "trim_ms": 0}).status_code == 409
+        assert client.post("/api/settings", json={"audio_enabled": True}).is_success
+        assert client.get("/api/effects").json()["state"]["audio"]["status"] == "error"
+        assert client.post("/api/settings", json={"audio_enabled": False}).is_success
+        assert not server.state.store.load_studio_settings().audio_enabled
+
+
+async def test_delayed_output_plays_the_last_buffered_frames_after_capture_stops():
+    capture = audio.AudioReactive(StudioSettings, lambda: None)
+    await capture._event(route("bluetooth"))
+    capture.profile.measured_ms = 800
+    capture.history.extend([(10., (0.1, 0., 0.)), (10.1, (0.1, 0., 0.))])
+    assert capture.sample(10.75, 20)[0] == pytest.approx(0.035)
+    assert capture.sample(11., 20) == audio.SILENCE

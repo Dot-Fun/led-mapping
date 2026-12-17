@@ -482,8 +482,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     phase = 2.0 * math.pi * math.fmod(tt / 89.0, 1.0)  # the three ball sizes take turns
     w = [(1.0 + math.cos(phase - 2.0 * math.pi * i / 3.0)) / 3.0 for i in range(3)]
     crowd = topo["crowd"][0] * w[0] + topo["crowd"][1] * w[1] + topo["crowd"][2] * w[2]
-    member = _at_hue(21.0 + turn - 14.0 * crowd, _EVEN) * _MEMBER
-    ground = _at_hue(305.0 + turn - 12.0 * crowd, _EVEN) * _GROUND
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    member = _at_hue(21.0 + turn - 14.0 * crowd, _EVEN) * (_MEMBER * (1.0 + 0.06 * bass))
+    ground = _at_hue(305.0 + turn - 12.0 * crowd, _EVEN) * (_GROUND * (1.0 + 0.05 * mid))
     colour = (ground + (member - ground) * m[:, None]).astype(np.float32)
 
     # ── Rows: posts lit ice cyan one after another, whiter for a longer row ─────────────────────

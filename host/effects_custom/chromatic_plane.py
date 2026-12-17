@@ -393,11 +393,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     wave = along * np.float32(_TWO_PI / unit)  # one turn per arrow length, so partners one arrow apart share a phase
     shades = (_at_hue(_VIVID, _GROUND_HUE + sway + 8.0 * _SHADES) * _GROUND).astype(np.float32)
     ground = shades.take(((np.sin(np.float32(0.5) * wave + np.float32(_TWO_PI * math.fmod(tt / 144.0, 1.0))) + np.float32(1.0)) * np.float32(31.5)).astype(np.intp), axis=0)
-    body = (np.float32(1.0) - np.float32(0.4) * fall)[:, None]  # brightest at the heart: a ball, not a patch
+    bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
+    body = (np.float32(1.0) - np.float32(0.4 - 0.05 * bass) * fall)[:, None]  # brightest at the heart: a ball, not a patch
     ground *= (np.float32(1.0) - np.float32(_MOAT) * _ss((np.float32(1.5) - rho) * np.float32(3.0)))[:, None]
     lit = shade * body
     # A pale hot core in the inner half: a lit sphere, not a flat patch of colour.
-    lit += (lit.max(axis=1, keepdims=True) - lit) * (np.float32(0.5) * _ss((np.float32(0.5) - rho) * np.float32(2.0)))[:, None]
+    lit += (lit.max(axis=1, keepdims=True) - lit) * (np.float32(0.5 + 0.04 * high) * _ss((np.float32(0.5) - rho) * np.float32(2.0)))[:, None]
     rgb = ground + (lit - ground) * inside[:, None]
 
     if sixth > 0.01:

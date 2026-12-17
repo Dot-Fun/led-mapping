@@ -413,7 +413,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     f = rows * np.float32(2.0 ** (LEVELS - 1))
     f -= np.floor(f)
     core = np.minimum(np.minimum(f, np.float32(1.0) - f).min(axis=0) * np.float32(4.0), np.float32(1.0))
-    shine = (np.float32(_TAIL) + np.float32(1.0 - _TAIL) * fresh * fresh) * (np.float32(1.0 - _FLOW) + np.float32(_FLOW) * beat * beat)
+    _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    tail = _TAIL + 0.045 * mid
+    shine = (np.float32(tail) + np.float32(1.0 - tail) * fresh * fresh) * (np.float32(1.0 - _FLOW) + np.float32(_FLOW) * beat * beat)
     shine *= np.float32(1.0 - _CORE) + np.float32(_CORE) * core  # the lattice shows in the tunnels too
     shine = hole * (np.float32(_HOLE[0]) + np.float32(_HOLE[1] - _HOLE[0]) * shine)
 

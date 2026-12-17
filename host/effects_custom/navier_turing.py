@@ -561,7 +561,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     mid = f32(inks[:4].mean())
     hue += np.clip((mid - hue) * f32(0.05), f32(-1.0), f32(1.0)) * f32(9.0) * (f32(1.0) - ring)
     # Each home holds one drop of ink in clear dark water. The eddies wind the drops into spiral arms.
-    dye = _ss(f32(0.9 * topo["size"]), f32(0.4 * topo["size"]), np.sqrt(np.maximum(nearest, f32(0.0))))
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    dye = _ss(f32((0.9 + 0.04 * bass) * topo["size"]), f32(0.4 * topo["size"]), np.sqrt(np.maximum(nearest, f32(0.0))))
     if still is not None:  # ink that sweeps fast past the strands shows blurred toward its mean, like the rings
         dye = dye * still + f32(0.45) * (f32(1.0) - still)
     dye *= f32(1.0) - f32(0.7) * w[_HALT]  # the detector holds only a faint ink of its own until a halt fills it

@@ -30,6 +30,7 @@ class EffectContext:
     available_effects: dict[str, dict[str, Any]] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     dt: float = 0.033
+    audio_weights: np.ndarray | None = None
 
 
 def _hsv_to_rgb_f32(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -79,6 +80,8 @@ def effect_sweep_plane(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.
     p = _normalize_bbox(xyz)
     speed = float(params.get("speed", 0.7))
     thickness = float(params.get("thickness", 0.25))
+    if audio := params.get("_audio"):
+        thickness *= 1.0 + 0.18 * audio[0]
     axis = str(params.get("axis", "y")).lower()
     hue_shift = float(params.get("hue", 0.55))
 
@@ -110,7 +113,8 @@ def effect_expanding_sphere(xyz: np.ndarray, t: float, params: dict[str, Any]) -
 
     r = np.linalg.norm(p - np.array([ox, oy, oz], dtype=np.float32), axis=1)
     wave = 0.5 + 0.5 * np.sin(r * freq * np.pi - t * speed * 2.0 * np.pi)
-    val = wave ** 2.2
+    bass = params.get("_audio", (0.0, 0.0, 0.0))[0]
+    val = wave ** (2.2 - 0.35 * bass)
     hue = (r * 0.35 - t * speed * 0.2) % 1.0
     sat = np.full(len(p), 0.92, dtype=np.float32)
     return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)
@@ -128,6 +132,8 @@ def effect_plasma_3d(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.nd
     v3 = np.sin(p[:, 2] * scale * 0.9 + tt * 0.7)
     v4 = np.sin(np.linalg.norm(p, axis=1) * scale * 1.2 - tt * 1.1)
     field = (v1 + v2 + v3 + v4) * 0.25  # [-1, 1]
+    if audio := params.get("_audio"):
+        field += (v1 - v3) * (0.035 * audio[1])
 
     hue = (0.5 + 0.5 * field + tt * 0.06) % 1.0
     sat = np.full(len(p), 0.9, dtype=np.float32)
@@ -140,6 +146,8 @@ def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np
     p = _normalize_bbox(xyz)
     speed = float(params.get("speed", 1.0))
     twist = float(params.get("scale", 2.0))
+    if audio := params.get("_audio"):
+        twist += 0.08 * audio[1]
     reverse = bool(params.get("reverse", True))
     direction = 1.0 if reverse else -1.0
     angle = np.arctan2(p[:, 2], p[:, 0]) / (2.0 * np.pi)
@@ -162,6 +170,8 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
         + 0.5 * np.sin(y_flow * scale * 4.0 + p[:, 0] * 3.0)
     )
     height_fade = np.clip(1.0 - 0.45 * (p[:, 1] + 1.0), 0.15, 1.0)
+    if audio := params.get("_audio"):
+        height_fade += (1.0 - height_fade) * (0.12 * audio[0])
     heat = np.clip((0.55 + 0.45 * turbulence) * height_fade, 0.0, 1.0)
 
     # Fire palette: black -> deep red -> orange -> bright yellow-white

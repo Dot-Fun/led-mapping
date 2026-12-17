@@ -551,6 +551,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         back = mine[:, col] - topo["back_at"]
         back -= np.floor(back)
         level += mine[:, col + 2] * np.maximum(_PROFILE.take((out * np.float32(1023.0)).astype(np.intp)), _PROFILE.take((back * np.float32(1023.0)).astype(np.intp)))
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    if bass:
+        level += level * (1.0 - level) * np.float32(0.09 * bass)
     level = topo["lift"] + topo["span"] * level
     rgb = _PALETTE.take(mine[:, 4].astype(np.intp) + (level * np.float32(_LEVELS - 1)).astype(np.intp), axis=0)
 

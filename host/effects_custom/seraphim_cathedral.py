@@ -490,7 +490,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     w2 = np.cos(z_n * 2.55 - x_n * 1.25 + t * 0.31 + y01 * 2.2)
     w3 = np.sin((x_n + z_n) * 3.1 - y01 * 3.6 + t * 0.54)
     silk = np.clip(0.5 + 0.5 * (0.48 * w1 + 0.32 * w2 + 0.20 * w3), 0.0, 1.0)
-    silk_ribbon = silk ** 1.85
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    silk_ribbon = silk ** (1.85 - 0.14 * mid)
 
     cool_shadow = _mix(_C_MIDNIGHT, _C_SAPPHIRE, 0.18 + 0.55 * silk_ribbon)
     cool_mid = _mix(_C_PERIWINKLE, _C_OPAL_AQUA, 0.35 + 0.60 * opal_wave * (0.5 + 0.5 * w2))
@@ -510,7 +511,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     d_diff = dist_halo - wave_r
 
     # Sharp incandescent crest + trailing opalescent shimmer wake
-    crest = np.exp(-((d_diff / 0.105) ** 2))
+    crest = np.exp(-((d_diff / (0.105 + 0.009 * bass)) ** 2))
     wake = np.where((d_diff <= 0.0) & (d_diff > -0.58), np.exp(d_diff * 4.8), 0.0)
     wave_fade = np.maximum(0.0, np.sin(np.pi * np.clip(wave_phase / 0.94, 0.0, 1.0))) ** 0.55
     blessing_env = (crest * 0.95 + wake * 0.34) * wave_fade

@@ -73,6 +73,14 @@ Install the native macOS Dock launcher (`~/Applications/LED Mapping Studio.app`)
 
 Clicking the Dock icon probes localhost, your local Wi-Fi/LAN (via Bonjour `_ledmap._tcp.local.`), and online Tailnet peers for any running Studio server—if one is already live on your network, it pops a native **Server Picker** letting you connect to it, enter a custom URL, or start a local server here (with an optional **Remember this server** checkbox and **Switch Server...**). Studio runs inside native single-instance macOS `WKWebView` windows: clicking the Dock icon again focuses your most recently active window instead of spawning duplicates, **`⌘N`** opens an additional window connected to the current server (**`⇧⌘N`** opens a new window on another server, **`⌥⌘B`** opens in the default browser), and local runs manage the background server via `./scripts/run-server.sh` (Tailnet HTTPS + `--lan-cam` when Tailscale is connected, loopback fallback otherwise). Pass `--no-dock`, `--no-boot`, `--open-mode=browser|chrome-app`, or `--remote-url=https://<studio-host>` (pin directly to a remote server with zero local backend) to customize.
 
+### Audio Reactive (macOS 15 or later)
+
+Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then turn on **3D FX → Audio Reactive**. Allow System Audio Recording on that Mac. Play music in VLC or any app using the default output. All Studio modes respond to the same mix, including other sounds such as notifications. **Strength** starts at 35%. Silence lets the original animation continue.
+
+With music audible, click **Calibrate Sync** and allow microphone access. Keep the music playing for eight seconds. **Re-sync** repeats the check whenever you want. Studio remembers each output’s timing and manual adjustment separately. Move **Fine adjustment** left for earlier lights or right for later lights. If the music is too quiet or repetitive for a reliable match, Studio keeps your previous calibration.
+
+The helper processes audio locally and saves no recordings. Studio clients on the host or through Tailscale Serve can initiate the brief built-in microphone check after macOS grants permission. Switching Audio Reactive off stops capture. See [audio timing and API](docs/api-and-ui.md#audio-reactive) for details.
+
 ### Security & Private Tailnet HTTPS
 
 Studio is locked down by default and designed to run either locally on loopback or behind Tailscale HTTPS:
