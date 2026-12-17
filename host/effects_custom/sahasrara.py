@@ -300,7 +300,8 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
     w_union = _ss(15.2, 15.8, b) * (1.0 - _ss(18.0, 18.4, b)) * yk
     w_one = _ss(18.0, 18.4, b) * (1.0 - _ss(19.9, 20.0, b))
     w_lotus = _ss(2.9, 3.3, b) * (1.0 - _ss(17.2, 18.1, b))
-    rot = TAU * _frac(t / (CYCLE_S * PHI**3)) + 0.5 * choir[2]
+    beat, drift, _ = params.get("_music", (0.0, 0.0, 0.0))
+    rot = TAU * _frac(t / (CYCLE_S * PHI**3)) + 0.5 * choir[2] + 0.18 * drift
 
     # Palette: magenta, rose and violet, with amber gold as the one accent. The crown hue
     # wanders from magenta to pink and the night hue from indigo to violet.
@@ -312,14 +313,14 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
         night_hue = 0.765 + 0.035 * choir[1]
     night = _LUT[int(night_hue * _LUT_N) & (_LUT_N - 1)]
     # A slow swell that leaves the bindu and crosses the venue, for the phases that fill it.
-    swell = 0.93 + 0.07 * np.cos(f32(TAU) * (g["dist"] * f32(1.0 / 3.2) - f32(_frac(t / BREATH_S))))
+    swell = 0.93 + 0.07 * np.cos(f32(TAU) * (g["dist"] * f32(1.0 / 3.2) - f32(_frac(t / BREATH_S) + 0.12 * beat)))
 
     value = np.zeros(n, dtype=f32)  # perceptual value of the lit form
     rgb = np.zeros((n, 3), dtype=f32)  # its colour, already weighted by value squared
 
     if w_rise > 1e-3:
         # Ascent: one quiet light climbs to the crown, centre first, and leaves a soft wake.
-        d = (f32(-0.1 + 1.7 * _ss(1.0, 3.0, b)) - g["dome"] - e) * f32(1.0 / 0.07)
+        d = (f32(-0.1 + 1.7 * _ss(1.0, 3.0, b) + 0.045 * beat) - g["dome"] - e) * f32(1.0 / 0.07)
         head = np.exp(-(d * d))
         wake = 0.62 * np.exp(np.minimum(-d * f32(0.07 / 0.3), 0.0)) * (d > 0.0)
         v = f32(w_rise) * np.maximum(head, wake)
@@ -350,7 +351,9 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
 
     if w_lotus > 1e-3:
         open_ = min(1.0, max(0.0, _ss(3.0, 8.0, b) + 0.07 * (breath - 0.5) + 0.05 * z))
-        rho, body, rim, crest, prime = _lotus(g, t, rot, open_, 0.16 * choir[3], 0.16 * choir[4])
+        rho, body, rim, crest, prime = _lotus(
+            g, t + 0.09 * beat * BREATH_S, rot, open_, 0.16 * choir[3], 0.16 * choir[4]
+        )
         # The bloom pours down from the crown and reaches the floor and the far strands.
         reach = (g["dist_hi"] + 1.0) * _ss(2.9, 4.6, b)
         gain = np.clip((f32(reach) - rho) * f32(1.0 / 0.5), 0.0, 1.0) * f32(w_lotus)

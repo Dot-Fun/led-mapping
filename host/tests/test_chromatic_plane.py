@@ -143,6 +143,25 @@ def test_picture_follows_geometry_not_led_order():
     assert not np.allclose(fn(moved, 30.0, params, ctx), fn(pts, 30.0, params, ctx), atol=4.0)
 
 
+def test_music_moves_moon_edges_at_fixed_time():
+    fn = _effect()["fn"]
+    xyz = _engine()._ctx_template.xyz
+
+    def moons(beat, swell):
+        # Exclude the cyan ties. The warm islands sit well above the dim ground.
+        rgb = fn(xyz, 232.0, {"sixth": 0.0, "_music": (beat, swell, 0.0)})
+        return rgb.max(axis=1) > 100
+
+    rest = moons(0.0, 0.0)
+    wider = moons(0.5, 0.0)
+    shifted = moons(0.0, 0.35)
+    assert wider.sum() > rest.sum() + 0.03 * len(xyz)
+    # Edges must both arrive and depart. A global gain would only do one of these.
+    assert np.count_nonzero(rest & ~shifted) > 0.01 * len(xyz)
+    assert np.count_nonzero(shifted & ~rest) > 0.01 * len(xyz)
+    np.testing.assert_array_equal(moons(0.0, 0.0), rest)
+
+
 def test_moons_are_islands_and_cyan_marks_only_true_clashes():
     meta = _effect()
     fn = meta["fn"]

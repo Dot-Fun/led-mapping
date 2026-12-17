@@ -313,7 +313,7 @@ def _nearest(venue: dict[str, Any], centre: np.ndarray, lifted: np.ndarray | Non
     return best & np.int32(63), np.sqrt(np.maximum(np.bitwise_and(best, np.int32(-64)).view(np.float32) - venue["slack"], np.float32(0.0)))
 
 
-def _aligned(venue: dict[str, Any], tt: float, drift: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _aligned(venue: dict[str, Any], tt: float, drift: float, expansion: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The moons at time tt and the same-coloured pairs that stand about one arrow apart.
 
     Returns the moon centres and hue places. Per moon: how fully its best pair is aligned, and whether it
@@ -329,13 +329,13 @@ def _aligned(venue: dict[str, Any], tt: float, drift: float) -> tuple[np.ndarray
     arrow = _arrow(tt) * venue["unit"]
     # x in moon a clashes when x + arrow or x - arrow lies in moon b. Miss is how far b is from that spot, in radii.
     miss = np.minimum(np.linalg.norm(gap - arrow, axis=1), np.linalg.norm(gap + arrow, axis=1)) / venue["pair_r"][live]
-    hit = np.flatnonzero(miss < 2.0)  # the shifted copy of one moon reaches into the other
+    hit = np.flatnonzero(miss < 2.0 * expansion)  # the shifted copy of one moon reaches into the other
     a, b, same, miss = a[hit], b[hit], same[hit], miss[hit]
     whole = _ss((1.8 * _FULL - miss) / (0.8 * _FULL)) * same
     np.maximum.at(full, a, whole)
     np.maximum.at(full, b, whole)
     lens[a] = lens[b] = True
-    return centre, place, full, lens, 0.5 * (centre[a] + centre[b]), _ss(2.0 - miss) * same
+    return centre, place, full, lens, 0.5 * (centre[a] + centre[b]), _ss(2.0 - miss / expansion) * same
 
 
 def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -> np.ndarray:
@@ -359,7 +359,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     pts, unit = venue["pts"], venue["unit"]
 
     # ── The moons now, and what each remembers: a pair aligned in full keeps the sixth colour ───────
-    centre, place, full, lens, tie_mid, tie = _aligned(venue, tt, drift)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    expansion = 1.0 + 0.16 * beat
+    centre, place, full, lens, tie_mid, tie = _aligned(venue, tt, drift, expansion)
+    if swell:
+        # Slide the whole constellation together so a pair stays exactly one arrow apart.
+        shift = _arrow(tt + _ARROW_S / 4.0) * (drift * swell * min(0.38 * venue["radius"].max(), 6.0 * venue["pitch"]))
+        centre += shift
+        tie_mid += shift
     # A moon that was crossed in full fills with cyan from its heart over a few seconds and holds it.
     keep = np.zeros(len(full))
     hold = 2.0 * _SEEP_S + (_KEEP_S - 2.0 * _SEEP_S) * sixth
@@ -380,6 +387,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Every LED: which moon it is in, if any ──────────────────────────────────────────────────────
     moon, rho = _nearest(venue, centre)
+    rho /= np.float32(expansion)
     inside = _ss((np.float32(1.0) - rho) * venue["crisp"][moon] + np.float32(0.5))
     fall = rho * rho
 
@@ -402,7 +410,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     rgb = ground + (lit - ground) * inside[:, None]
 
     if sixth > 0.01:
-        crest = np.sin(wave - np.float32(_TWO_PI * math.fmod(tt / _PHI**2, 1.0)))  # runs along the arrow, from a point to its partner
+        crest = np.sin(wave - np.float32(_TWO_PI * math.fmod(tt / _PHI**2, 1.0) + 1.8 * treble))  # runs along the arrow, from a point to its partner
         # ── Cyan: exactly the LEDs whose point one arrow away lies in a moon of the same colour ─────
         # The lens in one moon and the lens in its partner are the same shape, one arrow apart, at the same instant.
         match = np.maximum(1.0 - 2.0 * np.abs(place[:, None] - place[None, :]), 0.0).astype(np.float32)
@@ -414,6 +422,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             deep = np.full(len(some), np.float32(-1.0))
             for sign in (-1.0, 1.0):
                 other, far = _nearest(venue, centre - sign * step, lifted)  # the moon that holds the point one arrow away
+                far /= np.float32(expansion)
                 deep = np.maximum(deep, (np.float32(1.0) - far) * venue["edge"][other] * match[mine, other])
             depth[some] = deep
             live[some] = _ss(deep)
@@ -446,6 +455,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             # Warm and cyan are complements, so a plain mix passes through grey. Hold the drive up, and the edge is a pale line.
             level = warm.max(axis=1) + (ice.max(axis=1) - warm.max(axis=1)) * cold[lit]
             rgb[lit] = blend * (level / np.maximum(blend.max(axis=1), np.float32(1e-3)))[:, None]
+
+    # Share light from the heart with the expanding rim to steady the room's overall brightness.
+    if beat:
+        rgb *= (np.float32(1.0) - np.float32(0.20 * beat) * inside)[:, None]
 
     # ── Dense-cluster damping and a clean dark floor ────────────────────────────────────────────────
     out = np.minimum(rgb * venue["gain255"], np.float32(255.0))

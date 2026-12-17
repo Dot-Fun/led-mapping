@@ -277,9 +277,10 @@ def _lp(v: np.ndarray, table: np.ndarray) -> np.ndarray:
     return out
 
 
-def _spin(tt: float) -> np.ndarray:
+def _spin(tt: float, twist: float = 0.0) -> np.ndarray:
     """The turn of the figure: round the upright, with a lean that sways. Its columns are the axes of the cube."""
     a, b, c = _turn(tt, _SPIN_S), 0.32 * _sway(tt, _SPIN_S / _PHI, 0.3), 0.32 * _sway(tt, _SPIN_S / _PHI**2, 0.8)
+    a += twist
     ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
     ry = np.array([[ca, 0.0, sa], [0.0, 1.0, 0.0], [-sa, 0.0, ca]])
     rx = np.array([[1.0, 0.0, 0.0], [0.0, cb, -sb], [0.0, sb, cb]])
@@ -409,7 +410,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     deficit = _deficit(s)
     loose = _loose(tt)
     press, release = _press(tt, squeeze / 0.8 * loose)
-    spin = _spin(tt)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    # Reciprocal breathing keeps the two figures polar to one another.
+    breath = 1.0 + 0.075 * beat
+    press *= breath
+    release /= breath
+    spin = _spin(tt, 0.12 * swell + 0.03 * treble)
     in_k = np.abs(topo["x0"] @ (release @ spin).astype(np.float32))  # coordinates in K's own frame
     in_ko = np.abs(topo["x0"] @ (press @ spin).astype(np.float32))
     g_k, g_ko = _lp(in_k, _norm_table(s)), _lp(in_ko, _norm_table(1.0 - s))

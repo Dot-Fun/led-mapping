@@ -12,6 +12,12 @@ class Envelope:
         self._last: float | None = None
         self._mean = [0.03] * 3
         self._value = [0.0] * 3
+        self._recent = [0.0] * 3
+        self._last_hit = -math.inf
+        self._hit = 0.0
+        self._swell = self._air = 0.0
+        self.motion = (0., 0., 0.)
+        self.trace = (0., 0., 0.)
 
     def push(self, t: float, bass: float, mid: float, high: float) -> tuple[float, float, float]:
         """Normalize against each band's recent energy, then ease into changes."""
@@ -22,13 +28,37 @@ class Envelope:
         adapt = 1 - math.exp(-dt / 3)
         attack = 1 - 2 ** (-dt * 1000 / ENVELOPE_DELAY_MS)
         release = 1 - math.exp(-dt / 0.32)
+        follow = 1 - math.exp(-dt / 0.14)
+        levels, rises = [], []
         for i, level in enumerate((bass, mid, high)):
             rms = max(0, level - 0.0005) if math.isfinite(level) else 0
             self._mean[i] += adapt * (rms - self._mean[i])
             target = rms / (rms + max(0.005, self._mean[i]))
+            levels.append(target)
+            rises.append(max(0., target - self._recent[i]))
+            self._recent[i] += follow * (target - self._recent[i])
             value = self._value[i]
             value += (attack if target > value else release) * (target - value)
             self._value[i] = value if value > 0.0001 else 0.0
+
+        # Detect an attack before smoothing. A sustained bass note should not keep
+        # retriggering, and adjacent windows from one kick count as a single hit.
+        impact = 0.78 * rises[0] + 0.22 * rises[1]
+        beat = 0.
+        if impact > 0.16 and levels[0] > 0.32 and t - self._last_hit >= 0.21:
+            self._last_hit = t
+            self._hit = beat = min(1., 0.42 + 1.65 * impact)
+        self.trace = (max(levels), beat, levels[2])
+
+        # Halfway up the arc at ENVELOPE_DELAY_MS, with a longer, soft landing.
+        age = t - self._last_hit
+        rise = 2 * ENVELOPE_DELAY_MS / 1000
+        x = age / rise if age < rise else max(0., 1 - (age - rise) / 0.29)
+        pulse = self._hit * x * x * (3 - 2 * x)
+        self._swell += follow * (levels[1] - self._swell)
+        self._air += attack * (min(1., 3.5 * rises[2]) - self._air)
+        self.motion = (pulse, self._swell if self._swell > 0.001 else 0.,
+                       self._air if self._air > 0.001 else 0.)
         return tuple(self._value)
 
 

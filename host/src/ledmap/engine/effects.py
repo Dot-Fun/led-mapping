@@ -95,6 +95,9 @@ def effect_sweep_plane(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.
         coord = p[:, 1]
 
     pos = np.sin(t * speed * np.pi)
+    if music := params.get("_music"):
+        thickness *= 1 + 0.55 * music[0]
+        pos = pos + 0.22 * music[1] * np.sin(3 * p[:, 0] + 2 * p[:, 2])
     dist = np.abs(coord - pos)
     val = np.exp(-((dist / max(thickness, 0.03)) ** 2))
     hue = (hue_shift + 0.25 * (coord + 1.0) * 0.5 + t * 0.05) % 1.0
@@ -112,6 +115,8 @@ def effect_expanding_sphere(xyz: np.ndarray, t: float, params: dict[str, Any]) -
     oz = float(params.get("origin_z", 0.0))
 
     r = np.linalg.norm(p - np.array([ox, oy, oz], dtype=np.float32), axis=1)
+    if music := params.get("_music"):
+        r -= 0.14 * music[0] + 0.09 * music[1] * p[:, 1]
     wave = 0.5 + 0.5 * np.sin(r * freq * np.pi - t * speed * 2.0 * np.pi)
     bass = params.get("_audio", (0.0, 0.0, 0.0))[0]
     val = wave ** (2.2 - 0.35 * bass)
@@ -126,6 +131,11 @@ def effect_plasma_3d(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.nd
     speed = float(params.get("speed", 0.8))
     scale = float(params.get("scale", 2.4))
     tt = t * speed
+
+    if music := params.get("_music"):
+        # Bend adjacent layers in opposite directions.
+        p[:, 0] += 0.46 * music[1] * np.sin(p[:, 1] * 2.5 + tt)
+        p[:, 2] += 0.32 * music[0] * np.cos(p[:, 0] * 3 - tt)
 
     v1 = np.sin(p[:, 0] * scale + tt)
     v2 = np.sin(p[:, 1] * scale * 1.1 - tt * 1.3)
@@ -151,6 +161,8 @@ def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np
     reverse = bool(params.get("reverse", True))
     direction = 1.0 if reverse else -1.0
     angle = np.arctan2(p[:, 2], p[:, 0]) / (2.0 * np.pi)
+    if music := params.get("_music"):
+        angle += direction * (0.11 * music[0] + 0.13 * music[1] * p[:, 1])
     hue = (angle + p[:, 1] * 0.35 * twist + direction * t * speed * 0.35) % 1.0
     sat = np.full(len(p), 0.95, dtype=np.float32)
     val = np.full(len(p), 0.95, dtype=np.float32)
@@ -164,6 +176,8 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
     scale = float(params.get("scale", 3.0))
 
     y_flow = p[:, 1] - t * speed * 0.9
+    if music := params.get("_music"):
+        y_flow -= 0.11 * music[0] + 0.08 * music[2] * np.sin(4 * p[:, 0])
     turbulence = (
         np.sin(p[:, 0] * scale * 1.7 + y_flow * scale * 2.2)
         * np.cos(p[:, 2] * scale * 1.5 - t * speed * 1.4)
@@ -184,6 +198,9 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
 def effect_axis_test(xyz: np.ndarray, _t: float, _params: dict[str, Any]) -> np.ndarray:
     """Direct spatial XYZ -> RGB mapping for instant visual calibration sanity checks."""
     p = _normalize_bbox(xyz)
+    if music := _params.get("_music"):
+        # Bend the three gradients without moving their calibrated endpoints.
+        p += (1 - p * p) * np.asarray(music, dtype=np.float32) * 0.30
     rgb = np.clip((p + 1.0) * 0.5, 0.0, 1.0)
     return (rgb * 255.0).astype(np.uint8)
 

@@ -324,6 +324,7 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     sparkle_amt = float(np.clip(params.get("sparkle", 0.35), 0.0, 1.0))
     ambient = float(np.clip(params.get("ambient", 0.0), 0.0, 1.0))
     dt = float(np.clip(getattr(ctx, "dt", 0.033), 0.0, 0.20))
+    beat, swell, air = params.get("_music", (0., 0., 0.))
 
     out = np.zeros((n, 3), dtype=np.float32)
 
@@ -331,7 +332,7 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     if animation == "laser_pulse":
         cycle = (t * 0.65) % 1.0
         pos = -0.02 + cycle * (1.06 + tail_len)
-        behind = pos - u
+        behind = pos - u + 0.08 * beat * np.sin(np.pi * cycle)
         head_glow = np.exp(-((behind / 0.035) ** 2))
         in_tail = (behind >= 0.0) & (behind <= tail_len * 1.6)
         tail_glow = np.where(in_tail, np.exp(-(behind / max(0.05, tail_len)) * 2.5), 0.0)
@@ -351,8 +352,8 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
         s1 = xyz @ t1
         s2 = xyz @ t2
         wave = (
-            np.sin(s1 * 3.8 + t * 0.9 + u * 2.5) * 0.5
-            + np.cos(s2 * 3.1 - t * 0.7 + u * 3.2) * 0.5
+            np.sin(s1 * 3.8 + t * 0.9 + u * 2.5 + 1.2 * swell) * 0.5
+            + np.cos(s2 * 3.1 - t * 0.7 + u * 3.2 - 0.8 * beat) * 0.5
         )
         curtain = np.clip(0.45 + 0.55 * wave, 0.0, 1.0)
         # Emerald -> cyan -> violet aurora band
@@ -416,7 +417,7 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     d_active = active[v_lanes]
     if np.any(d_active):
         d_head = head[v_lanes]
-        d_tail = np.maximum(0.06, tail_len * star_tail[v_lanes])
+        d_tail = np.maximum(0.06, tail_len * star_tail[v_lanes]) * (1 + 0.55 * beat + 0.35 * air)
         behind = d_head - v_u
 
         head_glow = np.exp(-((behind / 0.032) ** 2))

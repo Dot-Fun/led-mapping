@@ -494,8 +494,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     v1 = np.cos(p_iso @ topo["K1"].T + phi1[None, :]) @ topo["U1"]
     q = p_iso + np.float32(0.45 + 0.58 * flow_ctrl) * v1
     v2 = np.sin(q @ topo["K2"].T + phi2[None, :]) @ topo["U2"]
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     r_lift = q + np.float32(0.28 + 0.48 * flow_ctrl) * v2
-    r_lift[:, 1] -= np.float32(0.16) * y01
+    r_lift[:, 1] -= np.float32(0.16) * y01 + np.float32(0.06 * beat)
 
     epoch_pos, (c_sky_lo, c_sky_hi, c_dust, c_cliff, c_cliff_hot, c_ribbon) = _blend_epoch_palette(
         t64, palette_param
@@ -546,7 +547,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     sigma_a = np.float32(2.4 + 2.6 * depth_ctrl)
     transmittance = np.exp(-sigma_a * np.maximum(rho_star, np.float32(0.0))).astype(np.float32)
 
-    rift_ang = float(epoch_pos * (math.pi / 2.0) + t64 * 0.019)
+    rift_ang = float(epoch_pos * (math.pi / 2.0) + t64 * 0.019 + 0.16 * swell)
     rift_coord = (
         p_iso[:, 0] * math.cos(rift_ang)
         + (y01 - np.float32(0.46)) * math.sin(rift_ang)
@@ -640,7 +641,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
             senv = float(shell_env[s])
             if senv > 0.03:
-                dr = d_stars[:, s] - np.float32(shell_r[s])
+                dr = d_stars[:, s] - np.float32(shell_r[s] + 0.06 * treble)
                 u_o = dr * np.float32(25.0)
                 u_i = (dr + np.float32(0.19)) * np.float32(27.0)
                 outer_r = (np.float32(1.0) / (np.float32(1.0) + u_o * u_o)) * np.float32(senv * 0.92 * stars_ctrl)
@@ -662,7 +663,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     ring_idxs = topo["ring_idxs"]
     if len(ring_idxs) > 0:
         th = topo["ring_theta"]
-        ang_shift = float(math.fmod(t64 * 0.52, _TWO_PI_F64))
+        ang_shift = float(math.fmod(t64 * 0.52, _TWO_PI_F64)) + 0.65 * beat
         a1 = 0.5 + 0.5 * np.cos(2.0 * th - ang_shift)
         a2 = 0.5 + 0.5 * np.cos(2.0 * th - ang_shift + math.pi)
         arc1 = a1 * a1 * a1
@@ -690,7 +691,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     art_idxs = topo["art_idxs"]
     if len(art_idxs) > 0:
         au = topo["art_u"]
-        sh1 = float(math.fmod(t64 * 0.78, _TWO_PI_F64))
+        sh1 = float(math.fmod(t64 * 0.78, _TWO_PI_F64)) + 0.65 * beat
         w_a = (0.5 + 0.5 * np.sin(au * 9.5 - sh1)) ** 2
         w_b = (0.5 + 0.5 * np.cos(au * 5.8 + sh1 * 0.618)) ** 2
         a_mix = np.clip(w_b / np.maximum(w_a + w_b, np.float32(1e-4)), 0.0, 1.0)[:, None]
@@ -701,7 +702,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     tree_idxs = topo["tree_idxs"]
     if len(tree_idxs) > 0:
         ty = topo["tree_y01"]
-        sp_p = float(math.fmod(t64 * 0.62, _TWO_PI_F64))
+        sp_p = float(math.fmod(t64 * 0.62, _TWO_PI_F64)) + 0.65 * beat
         sp_g = (0.5 + 0.5 * np.sin(ty * 6.4 - sp_p)) ** 2
         apex = np.exp(-(((1.0 - ty) / np.float32(0.22)) ** 2))
         t_warm = np.clip(0.55 * sp_g + 0.85 * apex, 0.0, 1.0)[:, None]

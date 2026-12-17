@@ -431,7 +431,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # The arc runs down the wheel from ember through magenta and violet to ice, never through yellow or green,
     # which read olive on these LEDs.
     anchor = _HUE_EMBER + 6.0 * math.sin(_turn(tt, _period(9)) + 0.8 * math.sin(_turn(tt, _period(8), 0.3)))
-    body2 = np.float32((_LUT - 1) / geo["body"] ** 2)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    body2 = np.float32((_LUT - 1) / (geo["body"] * (1.0 + 0.28 * beat)) ** 2)
     _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     dye = np.float32(0.55 + (0.75 + 0.08 * mid) * wake_amt)  # the slider scales the wake between a faint and a full dye
     far = geo["far"]
@@ -443,6 +444,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     num = den * np.float32(_ARC_REST)  # the floor rests on steel blue, so the warm part of every spiral stands out
     accents = []  # (LED indices or None, colour, alpha): light outside the arc, laid over at the end
 
+    # Advance the whole fall together so the spark, wake and head stay on one spiral.
+    tt += 0.42 * swell + 0.16 * beat
     k_now = math.floor(tt / _SLOT)
     for k in range(k_now - 7, k_now + 2):
         if not -14.0 < tt - k * _SLOT < _SLOT + 12.0 + _DYE_S:
@@ -540,7 +543,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             accents.append((None, _WHEEL[int((anchor - arc_head) * _DEG) & (_WHEEL_N - 1)] * np.float32(0.2) + np.float32(0.8), core))
             # Each outlying fixture shows an image of the ball circling it, once per lap and quicker as the laps are.
             if len(far):
-                a = np.float32(_TWO_PI) * (np.float32(p_head) - fall["far_turn"])
+                a = np.float32(_TWO_PI) * (np.float32(p_head + 0.08 * treble) - fall["far_turn"])
                 d2 = np.square(geo["mirror"][:, 0] - np.float32(_RING) * np.cos(a)) + np.square(geo["mirror"][:, 1] - np.float32(_RING) * np.sin(a))
                 spot = _SOFT[np.minimum(d2 * np.float32((_LUT - 1) / _SPOT**2), _LUT - 1.0).astype(np.intp)] * (geo["mirror_w"] * np.float32(gain))
                 held = np.float32(fall["arc0"]) + np.float32(arc_head - fall["arc0"]) * geo["far_keep"]

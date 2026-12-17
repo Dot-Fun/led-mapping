@@ -417,6 +417,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     casts = [c for c in (_cast(geo, j, tt, wander) for j in (k - 1, k, k + 1)) if c is not None]
     if casts:
         theta, phi, size, lock, warm, pale, core, hue0 = (np.concatenate([c[i] for c in casts]) for i in range(8))
+        # Rotate the whole torus so a locked point stays exactly on its thread.
+        beat, lift, treble = params.get("_music", (0.0, 0.0, 0.0))
+        turn, roll = 0.013 * beat + 0.026 * lift, 0.070 * lift + 0.015 * treble
+        theta += turn
+        phi += roll
         # Each body's colours from edge to centre. A pearl is azure or rose with a white core. A point loses the white,
         # then turns gold, by rotation of hue through rose. A phantom turns pale violet. Gold is never dim.
         base = hue0 + (np.where(pale > 0.0, _HUE_PALE, _HUE_ROSE) - hue0) * lock
@@ -461,7 +466,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         loop = np.arange(_LOOP) / _LOOP
         for tilt, hold in (cast[8] for cast in casts):
             if hold > 0.01:
-                at = _spots(geo, loop + math.fmod(tt / _TURN_S, 1.0), loop + tilt + math.fmod(tt / _ROLL_S, 1.0))
+                at = _spots(geo, loop + math.fmod(tt / _TURN_S, 1.0) + turn, loop + tilt + math.fmod(tt / _ROLL_S, 1.0) + roll)
                 at = (at / [1.0, _OBLATE, 1.0]).astype(f32)
                 d2 = geo["sq"][:, None] + np.einsum("ij,ij->i", at, at)[None, :] - f32(2.0) * (geo["pts"] @ at.T)
                 radius = _THICK * geo["radius"] * (1.0 + 0.1 * bass)

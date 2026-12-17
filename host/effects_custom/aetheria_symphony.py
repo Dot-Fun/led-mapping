@@ -568,6 +568,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     intensity = float(np.clip(params.get("intensity", 0.90), 0.10, 1.0))
     contrast = float(np.clip(params.get("contrast", 0.80), 0.0, 1.0))
     cascades_amt = float(np.clip(params.get("cascades", 0.82), 0.0, 1.0))
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     bass, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
     sparkle_amt = float(np.clip(params.get("sparkle", 0.58), 0.0, 1.0))
     act_offset = float(params.get("act_offset", 0.0))
@@ -610,7 +611,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             l_ph = st["lan_ph"] + t_eff * st["lan_om"]
             lx = st["lan_x0"] + st["lan_r"] * np.cos(l_ph)
             lz = st["lan_z0"] + st["lan_r"] * np.sin(l_ph)
-            l_pos = np.stack([lx, lan_y, lz], axis=1)
+            l_pos = np.stack([lx, lan_y + 0.10 * beat, lz], axis=1)
             l_u = np.clip((lan_y - y_lo_l) / y_span_l, 0.0, 1.0)
             l_env = (np.maximum(0.0, np.sin(np.pi * l_u)) ** 0.6) * (0.92 + 0.08 * np.sin(t_eff * 1.35 + st["lan_ph"]))
 
@@ -630,7 +631,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         # Soft broad golden water ripple radiating from Bell Tent moon-pool
         rip_r = ((t_eff * 0.085) % 1.0) * 1.15
-        rip = np.exp(-(((dist_pool - rip_r) / (0.14 + 0.014 * bass)) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
+        rip = np.exp(-(((dist_pool - rip_r - 0.12 * beat) / (0.14 + 0.014 * bass)) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
         act_rgb += _C_GOLD * (rip[:, None] * 0.34)
 
         if len(ring_idxs) > 0:
@@ -671,8 +672,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── ACT II (0.2-0.4): Arctic Borealis Cathedral ──────────────────────────────────────────────
     if w1 > 0.004:
-        d1 = (z_n * 0.85 + x_n * 0.52) - (0.48 * np.sin(x_n * 1.7 - t_eff * 0.28) + 0.28 * np.cos(t_eff * 0.18))
-        d2 = (x_n * 0.80 - z_n * 0.60) - (0.44 * np.cos(z_n * 1.8 + t_eff * 0.22) - 0.24 * np.sin(t_eff * 0.20))
+        d1 = (z_n * 0.85 + x_n * 0.52) - (0.48 * np.sin(x_n * 1.7 - t_eff * 0.28) + 0.28 * np.cos(t_eff * 0.18)) - 0.20 * beat
+        d2 = (x_n * 0.80 - z_n * 0.60) - (0.44 * np.cos(z_n * 1.8 + t_eff * 0.22) - 0.24 * np.sin(t_eff * 0.20)) + 0.25 * swell
         rays1 = 0.55 + 0.45 * (0.5 + 0.5 * np.sin(x_n * 2.6 - t_eff * 0.68)) ** 1.4
         rays2 = 0.55 + 0.45 * (0.5 + 0.5 * np.cos(z_n * 2.4 + t_eff * 0.56)) ** 1.4
         width = 0.42 + 0.04 * mid
@@ -727,7 +728,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── ACT III (0.4-0.6): Celestial Orrery (Twin Fire-and-Ice Spiral Galaxy) ────────────────────
     if w2 > 0.004:
-        phi = st["theta_can"] + y01 * 2.6 + st["r_can"] * 1.6 - t_eff * 0.65
+        phi = st["theta_can"] + y01 * 2.6 + st["r_can"] * 1.6 - t_eff * 0.65 - 0.75 * beat
         arm_ice = (0.5 + 0.5 * np.cos(phi)) ** 2.4
         arm_fire = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 2.4
         ice_spine = (0.5 + 0.5 * np.cos(phi)) ** 4.8
@@ -799,7 +800,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             ex_u = (b_u - 0.18) / 0.82
             r_dome = ex_u * 1.18
             d_dome = dist_pool - r_dome
-            shell = np.exp(-((d_dome / 0.15) ** 2))
+            shell = np.exp(-((d_dome / (0.15 + 0.10 * beat)) ** 2))
             wake = np.where((d_dome <= 0.0) & (d_dome > -0.45), np.exp(d_dome * 4.8), 0.0) * 0.55
             ex_fade = float(np.sin(np.pi * np.clip(ex_u / 0.98, 0.0, 1.0))) ** 0.45
             env = np.clip((shell + wake) * ex_fade, 0.0, 1.2)
@@ -818,7 +819,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
-            pulse_t = (0.5 + 0.5 * np.sin(ty * 4.5 - t_eff * 1.15)) ** 2.0
+            pulse_t = (0.5 + 0.5 * np.sin(ty * 4.5 - t_eff * 1.15 - 0.65 * swell)) ** 2.0
             act_rgb[tree_idxs] = np.maximum(act_rgb[tree_idxs], dome_col * (0.20 + 0.65 * pulse_t)[:, None])
 
         rgb += act_rgb * w3
@@ -829,7 +830,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         exhale = 1.0 if local_u < 0.82 else max(0.14, float(np.cos(0.5 * np.pi * (local_u - 0.82) / 0.18)))
 
         hue_opal = (journey_u * 0.72 + y01 * 0.28 - t_eff * 0.08) % 1.0
-        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 4.5 + y01 * 2.4 - t_eff * 0.68)) ** 1.7
+        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 4.5 + y01 * 2.4 - t_eff * 0.68 - 0.8 * beat)) ** 1.7
         act_rgb = _hsv_rgb(hue_opal, 0.92, (0.16 + 0.82 * wave_opal) * exhale)
 
         # Single majestic symmetrical Phoenix Wing Arch sweeping outward across the cathedral
@@ -838,7 +839,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             w_env = float(np.sin(np.pi * wu)) ** 1.1
             span_pos = wu * 1.55
             wax = st["wing_abs_x"]
-            y_arch = 0.14 + 0.62 * np.sin(np.pi * np.clip(wax / 1.35, 0.0, 1.0))
+            y_arch = 0.14 + 0.12 * swell + 0.62 * np.sin(np.pi * np.clip(wax / 1.35, 0.0, 1.0))
             wing_band = np.exp(-(((wax - span_pos) / 0.34) ** 2))
             arch_band = np.exp(-(((y01 - y_arch) / 0.36) ** 2))
             ribs = 0.82 + 0.18 * np.cos(wax * 7.5 - wu * 6.0)
@@ -875,7 +876,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         if np.any(p_active) and dt > 0.0:
             glide = np.clip(1.08 - 0.42 * p_pos[p_active], 0.48, 1.12)
-            p_pos[p_active] += dt * p_vel[p_active] * glide
+            p_pos[p_active] += dt * p_vel[p_active] * glide * (1.0 + 0.7 * beat + 0.25 * treble)
             p_done = p_active & (p_pos > 1.06 + p_tail)
             if np.any(p_done):
                 p_active[p_done] = False

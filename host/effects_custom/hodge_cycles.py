@@ -303,7 +303,7 @@ def _build_topology(xyz: np.ndarray, key: bytes, ctx: Any) -> dict[str, Any]:
 _LEAN = math.radians(60.0)  # every shaft leans this far from upright, so it runs a long way through a low venue
 
 
-def _axes(tt: float, topo: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, list[float], float]:
+def _axes(tt: float, topo: dict[str, Any], twist: float = 0.0) -> tuple[np.ndarray, np.ndarray, list[float], float]:
     """Direction of every shaft and a point on it, how bound each quadruple is, and the hue h of the tetrad."""
     scale = topo["scale"]
     axes, through, bound = [], [], []
@@ -316,7 +316,7 @@ def _axes(tt: float, topo: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, list
         # The frame of four turns about the vertical. The second quadruple turns the other way, more slowly.
         # Round the vertical the four stand a golden angle apart, as leaves do round a stem: no two lie over each other
         # from any side, and from above they make an eight-armed star.
-        az = (1.0 - 2.0 * (q % 2)) * _turn(tt, _TURN_S * _PHI**q) + np.arange(4) * math.radians(_GOLDEN_DEG)
+        az = (1.0 - 2.0 * (q % 2)) * (_turn(tt, _TURN_S * _PHI**q) + twist) + np.arange(4) * math.radians(_GOLDEN_DEG)
         axes.append(np.stack([math.sin(_LEAN) * np.cos(az), np.full(4, math.cos(_LEAN)), math.sin(_LEAN) * np.sin(az)], axis=1))
         stray = np.array([[math.sin(_turn(tt, 34.0 * _PHI ** (0.37 * i + 0.61 * j + 0.23 * q), 0.137 * (3 * i + j + 5 * q) + 0.05)) for j in range(3)] for i in range(4)])
         through.append(place + (1.0 - met) * _WANDER * scale * stray * (1.0, 0.4, 1.0))  # venues are low: stray less in height
@@ -349,7 +349,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         topo["ref"] = xyz
 
     # ── Depth of every LED in every shaft, in shaft radii: 0 on the axis, 1 at the radius ──────────
-    axes, through, bound, hue = _axes(tt, topo)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    axes, through, bound, hue = _axes(tt, topo, 0.12 * swell)
     radius = _GIRTH * topo["scale"] * (0.7 + 0.6 * girth)
     pts = topo["pts"]  # one row for each coordinate, so every step below runs along whole rows
     along = axes.astype(np.float32) @ pts - np.sum(through * axes, axis=1).astype(np.float32)[:, None]
@@ -367,7 +368,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     grown = radius / (_BODY * topo["scale"] * (0.4 + jewel))
     deepest = np.minimum.reduce([np.maximum.reduce(delta[4 * q : 4 * q + 4]) * np.float32(grown / max(bound[q], 1e-3)) for q in range(_QUADS)])
     # A bound shaft carries light out from its body: its bright core swells and thins in beads that run outward.
-    bead = far * np.float32(1.0 / (_BEAD_LEN * radius)) - np.float32(math.fmod(tt / _BEAD_S, 1.0))
+    bead = far * np.float32(1.0 / (_BEAD_LEN * radius)) - np.float32(math.fmod(tt / _BEAD_S, 1.0) + 0.16 * beat + 0.07 * treble)
     bead -= np.floor(bead) + np.float32(0.5)
     bead = 1.0 - 4.0 * bead * bead  # 1 at the neck of a bead, 0 between necks, and smooth where it wraps
     neck = _BEAD[0] + (_BEAD[1] - _BEAD[0]) * np.array(bound, dtype=np.float32)

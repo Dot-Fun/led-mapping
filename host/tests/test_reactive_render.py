@@ -6,6 +6,7 @@ import pytest
 
 from ledmap.engine.effects import BUILTIN_EFFECTS
 from ledmap.engine.runner import EffectEngine
+from ledmap.bundles import scaffold_custom_effect
 from ledmap.models import LEDDescriptor, Map3DResult, MappedLED3D, WLEDController
 from ledmap.wled.ddp import DDPStreamer
 
@@ -39,16 +40,30 @@ def test_audio_builtins_and_sparse_black(engine, eid):
     assert "_audio" not in engine.params
 
 
+def test_future_modes_inherit_clock_and_starter_bends_the_wave(engine, tmp_path):
+    eid, _, _ = scaffold_custom_effect(tmp_path, "Test Wave", scope="custom")
+    engine.custom_dir = tmp_path
+    engine.effect_id = eid
+    engine.params = {"_music": (1., 1., 1.)}
+    original = engine.render_once(0.5)
+    engine.params.clear()
+    np.testing.assert_array_equal(original, engine.render_once(0.5))
+    engine.audio_source = lambda *_: (0., 0., 0., 0.5, 0.3, 0.1)
+    moved = engine.render_once(0.5)
+    assert np.abs(moved.astype(int) - original).max() > 25
+    assert not moved[1::2].any()
+
+
 def test_same_sample_reaches_groups_once_and_preserves_preview(engine, monkeypatch):
     samples = []
     children = []
 
     def source(now, latency):
         samples.append((now, latency))
-        return (0.35, 0.2, 0.1)
+        return (0.35, 0.2, 0.1, 0.4, 0.3, 0.2)
 
     def custom(xyz, t, params, ctx):
-        children.append((params["_audio"], ctx.dt))
+        children.append((params["_audio"], params["_music"], ctx.dt))
         return np.full((len(xyz), 3), 100, dtype=np.uint8)
 
     monkeypatch.setitem(BUILTIN_EFFECTS, "stub", {"fn": custom, "defaults": {}, "wants_ctx": True})
@@ -58,7 +73,7 @@ def test_same_sample_reaches_groups_once_and_preserves_preview(engine, monkeypat
     engine.audio_source = source
     rgb = engine.render_once(1.0, dt=0.1)
     assert len(samples) == 1
-    assert children == [((0.35, 0.2, 0.1), pytest.approx(0.1054))] * 2
+    assert children == [((0.35, 0.2, 0.1), (0.4, 0.3, 0.2), pytest.approx(0.1314))] * 2
     assert rgb[0, 0] > rgb[80, 0] > 100
     engine.params = {"preview_group_id": "0", "preview_mode": "paint"}
     engine.render_once(1.0)

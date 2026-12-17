@@ -25,6 +25,17 @@ def test_steady_music_adapts_without_pinning_the_loudest_band():
     assert env.push(15, 0.8, 0.3, 0.01)[1] > levels[1]
 
 
+def test_distinct_beats_without_retriggering_sustained_notes():
+    env = Envelope()
+    hits = []
+    for i in range(500):
+        env.push(i / 100, 0.2 if i < 150 or 200 <= i < 215 or 240 <= i < 255 else 0., 0., 0.)
+        if env.trace[1]:
+            hits.append(i)
+    assert hits == [0, 200, 240]
+    assert env.motion == (0., 0., 0.)
+
+
 @pytest.mark.parametrize("delay", [0.0, 0.187, 0.85, 1.24])
 def test_delay_matches_noisy_unevenly_sampled_music(delay):
     rng = np.random.default_rng(13)
