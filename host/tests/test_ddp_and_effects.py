@@ -944,6 +944,9 @@ def render(xyz, t, params):
 
     eng.effect_id = "scene:zone_pulse"
     f1 = eng.render_once(0.1)
+    legacy = eng._custom_cache["custom:legacy_three_arg"]
+    assert eng.list_effects() == listed
+    assert eng._custom_cache["custom:legacy_three_arg"] is legacy
     f2 = eng.render_once(0.2)
     assert tuple(f1[0]) == (255, 255, 255) and tuple(f1[4]) == (0, 0, 0)
     assert tuple(f2[0]) == (0, 180, 255) and tuple(f2[4]) == (0, 0, 0)
@@ -951,6 +954,8 @@ def render(xyz, t, params):
     eng.effect_id = "custom:legacy_three_arg"
     f3 = eng.render_once(0.3)
     assert tuple(f3[0]) == (10, 20, 30) and tuple(f3[5]) == (10, 20, 30)
+    (global_dir / "legacy_three_arg.py").unlink()
+    assert not any(e["id"] == eng.effect_id for e in eng.list_effects())
     ddp.close()
 
     # 2. remap_project_for_pin_trims preserves calibrated map_3d.leds in place with shifted Bus 1 indices
