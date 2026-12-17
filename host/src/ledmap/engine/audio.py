@@ -13,7 +13,9 @@ from pathlib import Path
 from ledmap.engine.audio_dsp import ENVELOPE_DELAY_MS, Envelope, estimate_delay_ms
 from ledmap.models import SpeakerSync, StudioSettings
 
-HELPER = Path(__file__).resolve().parents[4] / "macos-audio/.build/StudioAudio.app/Contents/MacOS/StudioAudio"
+ROOT = Path(__file__).resolve().parents[4]
+HELPER = ROOT / "macos-audio/.build/StudioAudio.app"
+LAUNCHER = ROOT / "scripts/run-macos-audio.sh"
 SILENCE = (0., 0., 0.)
 
 
@@ -57,8 +59,10 @@ class AudioReactive:
             return
         self.status, self.error = "starting", None
         try:
+            if not HELPER.is_dir():
+                raise FileNotFoundError(HELPER)
             self.process = await asyncio.create_subprocess_exec(
-                str(HELPER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                str(LAUNCHER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             )
         except OSError:
             self.status = "error"
@@ -73,7 +77,7 @@ class AudioReactive:
                 await asyncio.wait_for(asyncio.shield(self.reader), 2)
             except TimeoutError:
                 if self.process.returncode is None:
-                    self.process.kill()
+                    self.process.terminate()
                 await self.reader
             self.process = self.reader = None
         self.status, self.error = "off", None
@@ -96,7 +100,7 @@ class AudioReactive:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.error = f"Audio helper failed: {exc}"
             if proc.returncode is None:
-                proc.kill()
+                proc.terminate()
         finally:
             await proc.wait()
             self.status = "error"
