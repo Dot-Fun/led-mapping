@@ -569,6 +569,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     contrast = float(np.clip(params.get("contrast", 0.80), 0.0, 1.0))
     cascades_amt = float(np.clip(params.get("cascades", 0.82), 0.0, 1.0))
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, tide, glint = params.get("_music_tail", (0.0, 0.0, 0.0))
     bass, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
     sparkle_amt = float(np.clip(params.get("sparkle", 0.58), 0.0, 1.0))
     act_offset = float(params.get("act_offset", 0.0))
@@ -587,6 +588,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     y01 = st["world_y01"]
     dist_pool = st["dist_pool"]
     journey_u = st["journey_u"]
+    # The same impulse climbs from the moon pool to the summit through all five acts.
+    surge = beat + (echo - beat) * journey_u
 
     ring_idxs = st["ring_idxs"]
     river_idxs = st["river_idxs"]
@@ -631,11 +634,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         # Soft broad golden water ripple radiating from Bell Tent moon-pool
         rip_r = ((t_eff * 0.085) % 1.0) * 1.15
-        rip = np.exp(-(((dist_pool - rip_r - 0.12 * beat) / (0.14 + 0.014 * bass)) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
+        rip = np.exp(-(((dist_pool - rip_r - 0.12 * surge) / (0.14 + 0.014 * bass)) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
         act_rgb += _C_GOLD * (rip[:, None] * 0.34)
 
         if len(ring_idxs) > 0:
-            th = st["ring_theta"]
+            th = st["ring_theta"] - 0.60 * swell
             koi1 = (0.5 + 0.5 * np.cos(th - t_eff * 0.65)) ** 2.2
             koi2 = (0.5 + 0.5 * np.cos(th - t_eff * 0.65 + np.pi)) ** 2.2
             act_rgb[ring_idxs] = _C_GOLD * (0.20 + 0.85 * koi1)[:, None] + _C_SAKURA * (0.14 + 0.75 * koi2)[:, None]
@@ -672,10 +675,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── ACT II (0.2-0.4): Arctic Borealis Cathedral ──────────────────────────────────────────────
     if w1 > 0.004:
-        d1 = (z_n * 0.85 + x_n * 0.52) - (0.48 * np.sin(x_n * 1.7 - t_eff * 0.28) + 0.28 * np.cos(t_eff * 0.18)) - 0.20 * beat
+        d1 = (z_n * 0.85 + x_n * 0.52) - (0.48 * np.sin(x_n * 1.7 - t_eff * 0.28) + 0.28 * np.cos(t_eff * 0.18)) - 0.20 * surge
         d2 = (x_n * 0.80 - z_n * 0.60) - (0.44 * np.cos(z_n * 1.8 + t_eff * 0.22) - 0.24 * np.sin(t_eff * 0.20)) + 0.25 * swell
         rays1 = 0.55 + 0.45 * (0.5 + 0.5 * np.sin(x_n * 2.6 - t_eff * 0.68)) ** 1.4
-        rays2 = 0.55 + 0.45 * (0.5 + 0.5 * np.cos(z_n * 2.4 + t_eff * 0.56)) ** 1.4
+        rays2 = 0.55 + 0.45 * (0.5 + 0.5 * np.cos(z_n * 2.4 + t_eff * 0.56 + 0.56 * glint)) ** 1.4
         width = 0.42 + 0.04 * mid
         sheet1 = np.exp(-((d1 / width) ** 2)) * rays1
         sheet2 = np.exp(-((d2 / width) ** 2)) * rays2
@@ -728,7 +731,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── ACT III (0.4-0.6): Celestial Orrery (Twin Fire-and-Ice Spiral Galaxy) ────────────────────
     if w2 > 0.004:
-        phi = st["theta_can"] + y01 * 2.6 + st["r_can"] * 1.6 - t_eff * 0.65 - 0.75 * beat
+        phi = st["theta_can"] + y01 * 2.6 + st["r_can"] * 1.6 - t_eff * 0.65 - 0.75 * surge - 0.48 * tide * y01
         arm_ice = (0.5 + 0.5 * np.cos(phi)) ** 2.4
         arm_fire = (0.5 + 0.5 * np.cos(phi + np.pi)) ** 2.4
         ice_spine = (0.5 + 0.5 * np.cos(phi)) ** 4.8
@@ -766,7 +769,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         if len(tree_idxs) > 0:
             ty = st["tree_y01"]
             tth = st["tree_theta"]
-            tp = tth + ty * 6.5 - t_eff * 1.00
+            tp = tth + ty * 6.5 - t_eff * 1.00 - 0.55 * treble
             ti = (0.5 + 0.5 * np.cos(tp)) ** 2.5
             tf = (0.5 + 0.5 * np.cos(tp + np.pi)) ** 2.5
             crown = np.clip((ty - 0.85) / 0.15, 0.0, 1.0) ** 1.4
@@ -800,7 +803,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             ex_u = (b_u - 0.18) / 0.82
             r_dome = ex_u * 1.18
             d_dome = dist_pool - r_dome
-            shell = np.exp(-((d_dome / (0.15 + 0.10 * beat)) ** 2))
+            shell = np.exp(-((d_dome / (0.15 + 0.10 * surge)) ** 2))
             wake = np.where((d_dome <= 0.0) & (d_dome > -0.45), np.exp(d_dome * 4.8), 0.0) * 0.55
             ex_fade = float(np.sin(np.pi * np.clip(ex_u / 0.98, 0.0, 1.0))) ** 0.45
             env = np.clip((shell + wake) * ex_fade, 0.0, 1.2)
@@ -814,7 +817,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         if len(ring_idxs) > 0:
             th = st["ring_theta"]
-            petal = (0.5 + 0.5 * np.cos(3.0 * th - t_eff * 0.65)) ** 2.0
+            petal = (0.5 + 0.5 * np.cos(3.0 * th - t_eff * 0.65 - 0.55 * glint)) ** 2.0
             act_rgb[ring_idxs] = np.maximum(act_rgb[ring_idxs], dome_col * (0.34 + 0.68 * petal)[:, None])
 
         if len(tree_idxs) > 0:
@@ -830,7 +833,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         exhale = 1.0 if local_u < 0.82 else max(0.14, float(np.cos(0.5 * np.pi * (local_u - 0.82) / 0.18)))
 
         hue_opal = (journey_u * 0.72 + y01 * 0.28 - t_eff * 0.08) % 1.0
-        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 4.5 + y01 * 2.4 - t_eff * 0.68 - 0.8 * beat)) ** 1.7
+        wave_opal = (0.5 + 0.5 * np.sin(journey_u * 4.5 + y01 * 2.4 - t_eff * 0.68 - 0.8 * surge)) ** 1.7
         act_rgb = _hsv_rgb(hue_opal, 0.92, (0.16 + 0.82 * wave_opal) * exhale)
 
         # Single majestic symmetrical Phoenix Wing Arch sweeping outward across the cathedral
@@ -842,7 +845,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             y_arch = 0.14 + 0.12 * swell + 0.62 * np.sin(np.pi * np.clip(wax / 1.35, 0.0, 1.0))
             wing_band = np.exp(-(((wax - span_pos) / 0.34) ** 2))
             arch_band = np.exp(-(((y01 - y_arch) / 0.36) ** 2))
-            ribs = 0.82 + 0.18 * np.cos(wax * 7.5 - wu * 6.0)
+            ribs = 0.82 + 0.18 * np.cos(wax * 7.5 - wu * 6.0 - 0.70 * treble)
             wing_glow = wing_band * (0.38 + 0.62 * arch_band) * ribs * w_env
             act_rgb += _C_GOLD * (wing_glow[:, None] * 0.85) + _C_PEARL * ((wing_glow ** 1.8)[:, None] * 0.42)
 

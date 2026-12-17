@@ -231,11 +231,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     rng: np.random.Generator = st["rng"]
 
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    # Temper the shared clock so the white tip still crosses short drops smoothly.
+    dt /= 1.0 + 0.6 * beat
     visible_end = max(0.25, 1.0 - bottom_cut)
 
     # Advance active falling stars downward (head moves 0.0 -> visible_end + tail)
     if np.any(active):
-        head[active] += dt * 0.95 * star_speed[active] * (1.0 + 0.5 * beat)
+        head[active] += dt * 0.95 * star_speed[active]
         finished = active & (head > visible_end + tail_len * star_tail + 0.12)
         if np.any(finished):
             n_fin = int(np.sum(finished))
@@ -268,13 +271,13 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         # Retract the extra wake before the star retires at its original cutoff.
         remaining = np.clip((visible_end + d_tail - d_head) / d_tail, 0.0, 1.0)
-        d_tail *= 1.0 + remaining * (0.55 * swell + 0.4 * treble)
+        d_tail *= 1.0 + remaining * (0.55 * swell + 0.4 * treble + 0.3 * echo)
 
         # Distance behind the leading white tip: 0 at tip, positive along trailing wake
         behind = d_head - v_s
 
         # Smooth leading nose (glides across pixels without stepping) + exponential icy tail
-        head_glow = np.exp(-((behind / 0.032) ** 2))
+        head_glow = np.exp(-((behind / (0.032 + 0.012 * beat + 0.015 * swell)) ** 2))
         in_tail = (behind >= 0.0) & (behind <= d_tail * 1.65)
         tail_u = np.clip(behind / d_tail, 0.0, 2.0)
         # Lengthen the luminous wake without changing the lifetime or spawning new stars.

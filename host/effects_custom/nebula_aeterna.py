@@ -495,6 +495,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     q = p_iso + np.float32(0.45 + 0.58 * flow_ctrl) * v1
     v2 = np.sin(q @ topo["K2"].T + phi2[None, :]) @ topo["U2"]
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     r_lift = q + np.float32(0.28 + 0.48 * flow_ctrl) * v2
     r_lift[:, 1] -= np.float32(0.16) * y01 + np.float32(0.06 * beat)
 
@@ -513,6 +514,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         dtype=np.float32,
     )
     dh = p_iso - heart_pos[None, :]
+    # Gas rises with the attack, then billows outward from the stellar heart.
+    r_lift -= dh * np.float32(0.075 * echo)
     d2_heart = np.sum(dh * dh, axis=1) + np.float32(1e-4)
     # Tight pinpoint diamond heart + rich high-chroma corona (never washes out midtones!)
     heart_core = np.exp(-d2_heart / np.float32(0.014)) * np.float32(heart_breath)
@@ -600,7 +603,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # Dual-Speed Sweeping 3D Ionization Wave (masked cleanly out of deep dark canyons!)
     if flow_ctrl > 0.02:
-        rib_p = float(math.fmod(t64 * 0.94, _TWO_PI_F64))
+        rib_p = float(math.fmod(t64 * 0.94, _TWO_PI_F64)) + 0.55 * treble
         p_rib = p_iso + np.float32(0.22) * v1
         w2 = 0.5 + 0.5 * np.sin(p_rib[:, 0] * 2.4 + p_rib[:, 2] * 1.9 - y01 * 3.1 + rib_p)
         rib_wave = w2 * w2 * w2

@@ -477,8 +477,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     slot, into, u = _flow(tt)
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     # Lean into the next fork on the beat without changing the painting schedule.
-    u += 0.065 * beat + 0.10 * swell
+    u += 0.05 * beat + 0.026 * wake + 0.10 * swell
     k = math.floor(u)
     f = (u - k) * _PHASES
     i = min(int(f), _PHASES - 1)
@@ -496,6 +497,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     share = np.clip((next_ - near) * np.float32(1.0 / _FEATHER), 0.0, 1.0)
     share = (np.float32(0.5) - np.float32(0.5) * share * share * (3.0 - 2.0 * share))[:, None]
     scale = np.float32(_RAMP / _QMAX)
+    if wake:
+        # After the fork turns, its coloured limbs unfurl toward their tips.
+        scale = scale / (np.float32(1.0) + np.float32(0.16 * wake) * topo["far"])
     at1 = np.minimum((near * scale).astype(np.intp), _RAMP - 1)
     at2 = np.minimum((next_ * scale).astype(np.intp), _RAMP - 1)
     # Which limb is which is a whole number, so it is read at both rows and the colours are blended.

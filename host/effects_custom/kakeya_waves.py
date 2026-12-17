@@ -303,7 +303,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The wind: one direction, turning about two axes at rates a golden ratio apart ───────────
     beat, phrase, treble = params.get("_music", (0.0, 0.0, 0.0))
-    tilt, sweep = _turn(tt, _TILT_S), _turn(tt, _SWEEP_S) + 0.055 * phrase
+    wake, drift, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    tilt, sweep = _turn(tt, _TILT_S) + 0.04 * drift, _turn(tt, _SWEEP_S) + 0.055 * phrase
     wind = np.array([math.cos(tilt) * math.sin(sweep), -math.sin(tilt), math.cos(tilt) * math.cos(sweep)], dtype=np.float32)
     along = tangent @ wind
     across2 = np.float32(1.0) - along * along  # squared sine of the angle between wire and wind
@@ -321,7 +322,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     pi = ((phase - np.floor(phase)) * np.float32(_LUT)).astype(np.intp)
     bead = _BEAD.take(pi) * np.float32(sharp) + _SOFT.take(pi) * np.float32(1.0 - sharp)
     # Wire the wind does not call still carries the long slow swell that every wire answers, so no strand sits still.
-    swell = topo["step"] * np.float32(_SWELL_TURNS) + np.float32(math.fmod(tt / _SWELL_S, 1.0) - 0.21 * beat)
+    swell = topo["step"] * np.float32(_SWELL_TURNS) + np.float32(math.fmod(tt / _SWELL_S, 1.0) - 0.06 * beat - 0.16 * wake)
     swell = _SOFT.take(((swell - np.floor(swell)) * np.float32(_LUT)).astype(np.intp))
     # Resting wire is the ground: about a quarter drive. Wire the wind calls is lit along its whole length at up to full
     # drive, and its beads are the brightest thing. A narrow filter lights fewer wires, so each is driven harder and the

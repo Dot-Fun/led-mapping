@@ -232,7 +232,7 @@ def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: An
 
         anim = str(grp.get("animation") or "icy_shooting_stars")
         g_params = dict(grp.get("params") or {})
-        for key in ("_audio", "_music"):
+        for key in ("_audio", "_music", "_music_tail"):
             g_params.pop(key, None)
             if key in params:
                 g_params[key] = params[key]

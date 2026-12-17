@@ -47,17 +47,29 @@ async def test_sync_is_repeatable_per_device_and_failure_preserves_profile(tmp_p
     assert capture.state() == saved
 
 
+def test_legacy_strength_maps_once_and_preserves_speaker_settings(tmp_path):
+    store = ProjectStore(tmp_path)
+    assert store.load_studio_settings().audio_strength == 0.5
+    store.settings_path().write_text('{"audio_strength":1,"audio_speakers":{"bt":{"trim_ms":15}}}')
+    settings = store.load_studio_settings()
+    assert settings.audio_strength == 0.5 and settings.audio_speakers["bt"].trim_ms == 15
+    settings.audio_strength = 0.8
+    store.save_studio_settings(settings)
+    assert store.load_studio_settings() == settings
+
+
 async def test_audio_clock_interpolates_and_recovers_from_stale_samples():
-    st = StudioSettings(audio_strength=1)
+    st = StudioSettings()
     capture = audio.AudioReactive(lambda: st, lambda: None)
     await capture._event(route("a"))
-    capture.history.extend([(9.85, audio.SILENCE), (9.95, (0.1, 0., 0., 0.1, 0., 0.))])
+    frame = (0.1, 0., 0., 0.1, 0., 0., 0., 0., 0.)
+    capture.history.extend([(9.85, audio.SILENCE), (9.95, frame)])
     # 180ms output less 20ms light pipeline and 60ms attack gives 100ms of history.
-    assert capture.sample(10, 20) == pytest.approx((0.05, 0., 0., 0.05, 0., 0.))
+    assert capture.sample(10, 20) == pytest.approx(tuple(v * 0.5 for v in frame))
     capture.update("a", 50, False)
-    assert capture.sample(10.02, 20) == pytest.approx((0.02, 0., 0., 0.02, 0., 0.))
+    assert capture.sample(10.02, 20) == pytest.approx(tuple(v * 0.2 for v in frame))
     capture.update("a", -500, False)
-    assert capture.sample(10.08, 20) == pytest.approx((0.1, 0., 0., 0.1, 0., 0.))
+    assert capture.sample(10.08, 20) == pytest.approx(frame)
     assert capture.state()["limited"]
     assert capture.sample(11, 20) == audio.SILENCE
 
@@ -100,6 +112,11 @@ def test_audio_api_validation_and_missing_helper(tmp_path, monkeypatch):
     with TestClient(server.app) as client:
         assert client.get("/api/audio-reactive").json()["status"] == "off"
         assert client.post("/api/settings", json={"audio_strength": 2}).status_code == 422
+        for key in ("audio_sensitivity", "audio_pulse", "audio_flow", "audio_shimmer"):
+            assert client.post("/api/settings", json={key: -0.01}).status_code == 422
+        mix = dict(audio_sensitivity=0.8, audio_pulse=0, audio_flow=2, audio_shimmer=0.5)
+        saved = client.post("/api/settings", json=mix).json()["settings"]
+        assert all(saved[key] == value for key, value in mix.items())
         assert client.post("/api/audio-reactive", json={"uid": "a", "trim_ms": -501}).status_code == 422
         assert client.post("/api/audio-reactive", json={"uid": "a", "calibrate": True},
                            headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
@@ -114,13 +131,28 @@ async def test_delayed_output_plays_the_last_buffered_frames_after_capture_stops
     capture = audio.AudioReactive(StudioSettings, lambda: None)
     await capture._event(route("bluetooth"))
     capture.profile.measured_ms = 800
-    capture.history.extend([(10., (0.1, 0., 0., 0., 0., 0.)), (10.1, (0.1, 0., 0., 0., 0., 0.))])
-    assert capture.sample(10.75, 20)[0] == pytest.approx(0.035)
+    frame = (0.1,) + (0.,) * 8
+    capture.history.extend([(10., frame), (10.1, frame)])
+    assert capture.sample(10.75, 20)[0] == pytest.approx(0.1)
     assert capture.sample(11., 20) == audio.SILENCE
 
 
-async def test_full_strength_kick_accelerates_smoothly_and_settles():
-    settings = StudioSettings(audio_strength=1)
+def test_motion_mix_is_independent_and_bounded():
+    settings = StudioSettings(audio_strength=1., audio_pulse=2., audio_flow=0., audio_shimmer=0.5)
+    capture = audio.AudioReactive(lambda: settings, lambda: None)
+    capture.history.extend([(1., (1.,) * 9), (2., (1.,) * 9)])
+    for i in range(50):
+        frame = capture.sample(1 + i / 100, 0)
+    assert frame == pytest.approx((1., 0., 0.5, 1.5, 0., 0.75, 1.5, 0., 0.75))
+    settings.audio_strength = 0.
+    for i in range(50, 110):
+        frame = capture.sample(1 + i / 100, 0)
+    assert frame == audio.SILENCE
+
+
+@pytest.mark.parametrize("strength, peak", [(0.5, 1.), (1., 1.5)])
+async def test_kick_accelerates_smoothly_and_settles(strength, peak):
+    settings = StudioSettings(audio_strength=strength)
     capture = audio.AudioReactive(lambda: settings, lambda: None)
     await capture._event(route("speaker"))
     capture.profile.measured_ms = 300
@@ -129,14 +161,17 @@ async def test_full_strength_kick_accelerates_smoothly_and_settles():
         await capture._event(dict(type="sample", t=i / 100, bass=bass, mid=0., high=0., level=bass))
     frames = [capture.sample(i / 1000, 20) for i in range(300, 1201, 20)]
     pulse = [frame[3] for frame in frames]
-    assert pulse[0] == pulse[-1] == 0 and max(pulse) > 0.9
-    assert max(abs(b - a) for a, b in zip(pulse, pulse[1:])) <= 0.16001
-    assert 2 < max(map(_motion_scale, frames)) < 3
+    tail = [frame[6] for frame in frames]
+    assert pulse[0] == pulse[-1] == 0 and max(pulse) > 0.9 * peak
+    assert tail.index(max(tail)) > pulse.index(max(pulse)) + 5
+    assert max(abs(b - a) for a, b in zip(pulse, pulse[1:])) <= 0.16001 * peak
+    assert (2 if strength == 0.5 else 3) < max(map(_motion_scale, frames)) < (3 if strength == 0.5 else 4.2)
     assert _motion_scale(frames[-1]) == 1
 
 
 async def test_audio_trace_matches_light_attack_and_resets_on_route(monkeypatch):
-    capture = audio.AudioReactive(StudioSettings, lambda: None)
+    # Exercise the old gentle 35% setting on the expanded slider.
+    capture = audio.AudioReactive(lambda: StudioSettings(audio_strength=0.175), lambda: None)
     await capture._event(route("speaker"))
     capture.profile.measured_ms = 300
     capture.update("speaker", 25, False)
@@ -153,6 +188,9 @@ async def test_audio_trace_matches_light_attack_and_resets_on_route(monkeypatch)
             msg = ws.receive_json()
             assert msg["delay_ms"] == 300 and msg["trim_ms"] == 25
             assert [t for t, _, beat, _ in msg["samples"] if beat] == [0.1]
+            assert msg["bpm"] is None
+            assert len(msg["motion"]) == len(msg["samples"])
+            assert msg["motion"][22][0] > 0.9
             ws.send_text("ping")
             while not (reply := ws.receive_json()).get("pong"):
                 assert not reply["samples"]

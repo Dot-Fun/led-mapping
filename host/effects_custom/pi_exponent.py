@@ -431,9 +431,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Depth of every piece, reduced in float64: months of uptime lose no precision ──
     span = _TEX["span"]
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     # A fixed step in log depth pushes distant rings farther than those beside each star.
     depth = np.mod(np.mod(geo["rate"] * tt, span) + geo["start"] + 0.155 * beat + 0.24 * swell, span)
-    at = np.mod(depth.take(piece) - geo["ln_u"], span)  # the depth each LED shows: nearer the star is deeper
+    offset = depth.take(piece) - geo["ln_u"]
+    if beat or wake:
+        # A push starts at the star, then rolls through successive scales of the zoom.
+        offset += 0.12 * (wake - beat) * np.clip(geo["ln_u"] / 4.0, 0.0, 1.0)
+    at = np.mod(offset, span)
 
     # ── Warmth: how deep each LED sits in the Ford circle of a fraction on show ──
     tex_w, stride = _TEX["warmth"], _TEX["n_w"] + 2

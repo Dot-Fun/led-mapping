@@ -414,11 +414,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The swells: long waves that travel round the chain, always there, and the whole picture in the flow ──
     kick, lift, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, tide, glint = params.get("_music_tail", (0.0, 0.0, 0.0))
     coef, coef2 = [], []
-    for _, weight, period in _SWELLS:
+    # A broad wave leads each phrase. Its fine ripples follow, with a glint at the crest.
+    for i, (_, weight, period) in enumerate(_SWELLS):
+        fine = i / (len(_SWELLS) - 1)
         th, th2 = _turn(tt, period), _turn(tt, period / _PHI)  # the lift rides the same waves at its own speeds
-        th += 0.36 * kick + 0.90 * lift
-        th2 += 0.20 * kick + 0.60 * lift
+        th += 0.36 * (kick + fine * (echo - kick)) + 0.90 * lift + 0.44 * fine * treble
+        th2 += 0.20 * echo + 0.60 * tide + 0.32 * fine * glint
         coef += [weight * math.cos(th), weight * math.sin(th)]
         coef2 += [weight * math.cos(th2), weight * math.sin(th2)]
     swell = np.asarray(coef, dtype=np.float32) @ geo["waves"]

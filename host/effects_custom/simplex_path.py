@@ -430,6 +430,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The wires: restless indigo, loose rose or flowing gold, each with its own life along the wire ──
     kick, lift, treble = params.get("_music", (0.0, 0.0, 0.0))
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
 
     def beads(phase: np.ndarray, period_s: float, table: np.ndarray, advance: float) -> np.ndarray:
         x = phase - np.float32(_frac(tt / period_s + advance))
@@ -437,7 +438,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         return table.take(np.minimum((x * np.float32(_LUT_N)).astype(np.intp), _LUT_N - 1))
 
     quick = beads(topo["q13"], 1.6, _QUICK, 0.16 * kick + 0.09 * treble) * (np.float32(0.75) + np.float32(0.25) * near)
-    comet = beads(topo["q34"], 5.5, _COMET, 0.10 * kick + 0.09 * lift)
+    # Tight wires answer first. The loose rose strands take up the pull more slowly.
+    comet = beads(topo["q34"], 5.5, _COMET, 0.04 * kick + 0.09 * wake + 0.09 * lift)
     dash = beads(prob["flow"], 1.75, _QUICK, 0.15 * kick + 0.06 * treble)
     lively = np.float32(min(1.0, restless / 0.6))
     level = np.float32(0.12) + np.float32(0.12) * lively * quick + np.float32(0.14) * near
@@ -467,13 +469,16 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         leds, behind = leds[:upto], np.maximum(head - at[:upto], 0.0).astype(np.float32)
         # It cools over its whole length, from a white-hot head through pale lavender and orchid to deep violet
         # at the old end, so the strands of the route show the order of the walk. Dashes march along it to the head.
-        march = _MARCH.take((np.mod(at[:upto] / 55.0 - _frac(tt / 2.6 + 0.12 * kick + 0.1 * lift), 1.0) * _LUT_N).astype(np.intp) % _LUT_N)
         age = behind * np.float32(1.0 / max(head, 144.0))
+        # A tug at the head rolls back down the thread.
+        step = at[:upto] / 55.0 - _frac(tt / 2.6 + 0.12 * kick + 0.1 * lift)
+        step += np.float32(0.12 * (kick - wake)) * age
+        march = _MARCH.take((np.mod(step, 1.0) * _LUT_N).astype(np.intp) % _LUT_N)
         glow = ((np.float32(0.6) + np.float32(0.4) * march) * (np.float32(1.0) - np.float32(0.35) * age))[:, None]
         pale = (np.float32(0.42) * np.square(np.float32(1.0) - age))[:, None]
         hue = _VIVID.take((np.interp(age, *_THREAD_HUE) * 2.0).astype(np.intp), axis=0)
         line = (hue * (1.0 - pale) + _WHITE_HOT * pale) * glow
-        white = np.exp(-np.square(behind / np.float32(21.0)))[:, None]
+        white = np.exp(-np.square(behind / np.float32(21.0 * (1.0 + 0.22 * treble))))[:, None]
         line = np.maximum(line * (1.0 - white), _WHITE_HOT * white)
         cover = (_ss(-3.5, 0.5, (head - at[:upto]).astype(np.float32)) * np.float32(shown))[:, None]
         rgb[leds] = rgb[leds] * (1.0 - cover) + line * cover

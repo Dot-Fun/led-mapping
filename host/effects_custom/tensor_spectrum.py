@@ -395,8 +395,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # Move drill heads along their own tunnels, leaving the lattice and open fraction intact.
     kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    if kick or swell:
-        push = push - (_WAVENUMBER * np.float32(0.10 * kick + 0.07 * swell))[:, None]
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    if kick or wake or swell:
+        # The widest bores lead, the fine cutters catch up on the trailing edge.
+        drive = np.float32(wake) + _HEAD * np.float32(kick - wake)
+        push = push - (_WAVENUMBER * (np.float32(0.045) * drive + np.float32(0.025 * wake + 0.07 * swell)))[:, None]
 
     # ── The boring: how open each tunnel is here, and which matrix opened it ─────────────────────
     # The lattice turns a small fraction of an LED in a quarter of a second, so the tunnel lookup is redone that often.

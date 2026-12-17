@@ -411,11 +411,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     loose = _loose(tt)
     press, release = _press(tt, squeeze / 0.8 * loose)
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     # Reciprocal breathing keeps the two figures polar to one another.
     breath = 1.0 + 0.075 * beat
     press *= breath
     release /= breath
-    spin = _spin(tt, 0.12 * swell + 0.03 * treble)
+    spin = _spin(tt, 0.12 * swell + 0.03 * treble + 0.065 * echo)
     in_k = np.abs(topo["x0"] @ (release @ spin).astype(np.float32))  # coordinates in K's own frame
     in_ko = np.abs(topo["x0"] @ (press @ spin).astype(np.float32))
     g_k, g_ko = _lp(in_k, _norm_table(s)), _lp(in_ko, _norm_table(1.0 - s))
@@ -458,6 +459,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     if len(fi):
         gk, gko, w = g_k[fi], g_ko[fi], topo["far"]
         meet = 0.7 * np.tanh(np.log(np.maximum(gk, 1e-6) / np.maximum(gko, 1e-6)) * np.float32(1.0 / _REACH))
+        # Far beads trail the exchange of volume, with less travel at either end.
+        meet += np.float32(0.13 * (beat - echo)) * (1.0 - np.square(meet / 0.7))
         off = topo["along"] - meet
         side[fi] += w * (_ss(0.3, -0.3, off) - side[fi])  # a short hand-over, so the fixture shows two hues, not a ramp
         # The light of a fixture comes in over a short distance, or its hue and the ground would mix to grey.

@@ -499,7 +499,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     travelled = np.clip(np.float32(tau), back, np.float32(_GLIDE_S)) - back + cur["work"] * (np.float32(1.0) - (np.float32(1.0) - done) ** 3) * np.float32(1.0 / 3.0)
     phase = cur["offset"] + travelled * cur["rate"]
     kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    phase += np.float32(0.10 * kick + 0.07 * swell)
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    phase += np.float32(0.12 * wake + 0.07 * swell + 0.035 * treble)
     since = np.float32(tau - _GLIDE_S) - cur["work"]
     settled = _ss(-1.5, 0.0, since)  # a room comes to rest over 1.5 beats, about a second
     if answer:
@@ -510,7 +511,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Light of the rooms ──────────────────────────────────────────────────────────────────────
     sett = settled.take(room)
-    bead = _SWELL.take(((venue["bead"] - phase.take(room)) % np.float32(1.0) * np.float32(1023.0)).astype(np.intp)) * (np.float32(1.0) - np.float32(0.4) * sett)  # at rest the swells stand still, fainter
+    # The swell starts at each seed and reaches its own walls a little later.
+    offset = phase.take(room) + np.float32(0.12 * (kick - wake)) * glow
+    bead = _SWELL.take(((venue["bead"] - offset) % np.float32(1.0) * np.float32(1023.0)).astype(np.intp)) * (np.float32(1.0) - np.float32(0.4) * sett)
     bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
     level = (np.float32(0.25) + np.float32(0.6 + 0.035 * high) * bead) * (np.float32(lift) + np.float32(1.0 - lift) * sett) + sett * (np.float32(0.9 + 0.06 * bass) * glow)
     level *= np.float32(1.0) + swell_room.take(room)  # a room swells once as it settles
@@ -569,7 +572,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             gate = np.ones(n, dtype=np.float32)
         idx = np.flatnonzero(gate > 0.01)
         if len(idx):
-            along = venue["run"][idx] - (math.fmod(tt * _RUN_V / _RUN_LEDS, 1024.0) + 0.05 * kick + 0.03 * treble)
+            # The long trains cover many LEDs per turn, so let their momentum carry the beat.
+            along = venue["run"][idx] - (math.fmod(tt * _RUN_V / _RUN_LEDS, 1024.0) + 0.008 * kick + 0.018 * wake + 0.01 * treble)
             train = np.floor(along)
             q = ((along - train) * 1023.0).astype(np.intp)
             cover = gate[idx] * venue["open"][idx]

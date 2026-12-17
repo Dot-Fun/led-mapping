@@ -484,12 +484,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     crowd = topo["crowd"][0] * w[0] + topo["crowd"][1] * w[1] + topo["crowd"][2] * w[2]
     bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    if beat or swell or treble:
-        # A warm front travels along the current row direction. Each post still moves as a whole.
+    wake, _, glint = params.get("_music_tail", (0.0, 0.0, 0.0))
+    if beat or swell or treble or wake or glint:
+        # The beat and its echo are a quarter wave apart, sweeping warmth along the posts.
         angle = math.tau * math.fmod(tt / 233.0, 1.0)
         along = topo["where"] @ [math.cos(angle), math.sin(angle)]
-        phase = math.tau * math.fmod(tt / 6.0, 1.0) + 1.4 * beat + 0.7 * treble
-        turn += (26.0 * swell + 15.0 * beat) * np.cos(along * (math.tau / (6 * _STEP_MAX)) - phase)
+        phase = along * (math.tau / (6 * _STEP_MAX)) - math.tau * math.fmod(tt / 6.0, 1.0)
+        turn += (22.0 * swell + 12.0 * beat) * np.cos(phase) + 15.0 * wake * np.sin(phase)
+        turn += 7.0 * (treble * np.cos(2.0 * phase) + glint * np.sin(2.0 * phase))
     member = _at_hue(21.0 + turn - 14.0 * crowd, _EVEN) * (_MEMBER * (1.0 + 0.06 * bass))
     ground = _at_hue(305.0 + turn - 12.0 * crowd, _EVEN) * (_GROUND * (1.0 + 0.05 * mid))
     colour = (ground + (member - ground) * m[:, None]).astype(np.float32)

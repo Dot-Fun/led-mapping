@@ -124,8 +124,8 @@ export default function App() {
   const [settleMs, setSettleMs] = useState(110)
   const [diffusedRecovery, setDiffusedRecovery] = useState(false)
   const [simulationMode, setSimulationMode] = useState(false)
-  const [audioEnabled, setAudioEnabled] = useState(false)
-  const [audioStrength, setAudioStrength] = useState(0.35)
+  const [audioSettings, setAudioSettings] = useState<Partial<StudioSettings>>({})
+  const audioEnabled = audioSettings.audio_enabled ?? false
   const audioScope = useRef<HTMLCanvasElement>(null)
   const drawerBody = useRef<HTMLDivElement>(null)
   const [nightMode, setNightMode] = useState(false)
@@ -233,8 +233,8 @@ export default function App() {
     if (typeof s.walk_interval_sec === 'number') setWalkIntervalSec(s.walk_interval_sec)
     if (typeof s.diffused_recovery === 'boolean') setDiffusedRecovery(s.diffused_recovery)
     if (typeof s.simulation_mode === 'boolean') setSimulationMode(s.simulation_mode)
-    if (typeof s.audio_enabled === 'boolean') setAudioEnabled(s.audio_enabled)
-    if (typeof s.audio_strength === 'number') setAudioStrength(s.audio_strength)
+    const audio = Object.entries(s).filter(([key]) => key.startsWith('audio_'))
+    if (audio.length) setAudioSettings(previous => ({ ...previous, ...Object.fromEntries(audio) }))
   }, [])
 
   const patchStudioSettings = useCallback(
@@ -2105,8 +2105,7 @@ export default function App() {
               <>
                 <AudioReactive
                   scope={audioScope}
-                  enabled={audioEnabled}
-                  strength={audioStrength}
+                  settings={audioSettings}
                   apiPost={apiPost}
                   onSettings={applyStudioSettings}
                 />

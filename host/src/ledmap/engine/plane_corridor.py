@@ -325,15 +325,17 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     ambient = float(np.clip(params.get("ambient", 0.0), 0.0, 1.0))
     dt = float(np.clip(getattr(ctx, "dt", 0.033), 0.0, 0.20))
     beat, swell, air = params.get("_music", (0., 0., 0.))
+    echo = params.get("_music_tail", (0.,))[0]
 
     out = np.zeros((n, 3), dtype=np.float32)
 
     # ── Synchronized Planar Animations (laser_pulse, aurora_curtain) ──
     if animation == "laser_pulse":
+        tail_len *= 1 + 0.18 * echo + 0.15 * swell
         cycle = (t * 0.65) % 1.0
         pos = -0.02 + cycle * (1.06 + tail_len)
         behind = pos - u + 0.08 * beat * np.sin(np.pi * cycle)
-        head_glow = np.exp(-((behind / 0.035) ** 2))
+        head_glow = np.exp(-((behind / (0.035 + 0.01 * air)) ** 2))
         in_tail = (behind >= 0.0) & (behind <= tail_len * 1.6)
         tail_glow = np.where(in_tail, np.exp(-(behind / max(0.05, tail_len)) * 2.5), 0.0)
         inten = np.maximum(head_glow, tail_glow) * corridor_mask
@@ -353,11 +355,11 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
         s2 = xyz @ t2
         wave = (
             np.sin(s1 * 3.8 + t * 0.9 + u * 2.5 + 1.2 * swell) * 0.5
-            + np.cos(s2 * 3.1 - t * 0.7 + u * 3.2 - 0.8 * beat) * 0.5
+            + np.cos(s2 * 3.1 - t * 0.7 + u * (3.2 + 0.6 * (beat - echo)) - 0.8 * beat) * 0.5
         )
         curtain = np.clip(0.45 + 0.55 * wave, 0.0, 1.0)
         # Emerald -> cyan -> violet aurora band
-        hue = (0.42 + 0.24 * (0.5 + 0.5 * np.sin(s1 * 1.8 - t * 0.35 + u * 1.6))) % 1.0
+        hue = (0.42 + 0.24 * (0.5 + 0.5 * np.sin(s1 * 1.8 - t * 0.35 + u * 1.6 + 0.55 * air))) % 1.0
         sat = np.full(n, 0.88, dtype=np.float32)
         val = (curtain ** 1.4) * corridor_mask
         out = _hsv_to_rgb_f(hue, sat, val)
@@ -417,7 +419,7 @@ def effect_plane_corridor(xyz: np.ndarray, t: float, params: dict[str, Any], ctx
     d_active = active[v_lanes]
     if np.any(d_active):
         d_head = head[v_lanes]
-        d_tail = np.maximum(0.06, tail_len * star_tail[v_lanes]) * (1 + 0.55 * beat + 0.35 * air)
+        d_tail = np.maximum(0.06, tail_len * star_tail[v_lanes]) * (1 + 0.32 * beat + 0.23 * echo + 0.24 * air + 0.18 * swell)
         behind = d_head - v_u
 
         head_glow = np.exp(-((behind / 0.032) ** 2))

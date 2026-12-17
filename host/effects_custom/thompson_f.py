@@ -409,15 +409,18 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     rate = max(0.0, float(params.get("speed", 1.0))) / (t_a - t_b)
     before, after = _sources(venue, t_b, doubling)[0], _sources(venue, t_a, doubling)[0]
     bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
-    kick, swell, _ = params.get("_music", (0.0, 0.0, 0.0))
-    breath = 0.09 * kick + 0.07 * swell
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    inner = 0.036 * kick + 0.07 * swell
+    outer = 0.07 * wake + 0.07 * swell + 0.035 * treble
     scaled, paints = [], []
     for (centre, rim, weight), b, a in zip(copies, before, after):
         speed = (float(np.hypot(*(a[0] - b[0]))) + abs(a[1] - b[1])) * rate
         dist = np.hypot(plan[:, 0] - np.float32(centre[0]), plan[:, 1] - np.float32(centre[1]))
-        if breath:
-            # Let the core press the rings outward, tapering to zero at the fine outer rim.
-            dist *= 1.0 - np.float32(breath) * np.maximum(1.0 - np.square(dist / np.float32(rim)), 0.0)
+        if inner or outer:
+            # The kick expands the core, then the fine rings follow. The rim stays pinned.
+            weight_in = np.maximum(1.0 - np.square(dist / np.float32(rim)), 0.0)
+            dist *= 1.0 - (np.float32(outer) + np.float32(inner - outer) * weight_in) * weight_in
         paints.append(_paint(dist, rim, speed * _BLUR_S, tau, rose, lean, spectrum, bass))
         scaled.append((np.square(dist / np.float32(rim)), rim, weight))
     # Each strand belongs to the copy whose rim it sits deeper inside, and the seam between them is soft.

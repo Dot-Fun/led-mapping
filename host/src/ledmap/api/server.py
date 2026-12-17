@@ -904,6 +904,10 @@ class AudioSyncRequest(BaseModel):
 class StudioSettingsPatch(BaseModel):
     audio_enabled: bool | None = None
     audio_strength: float | None = Field(default=None, ge=0, le=1)
+    audio_sensitivity: float | None = Field(default=None, ge=0, le=1)
+    audio_pulse: float | None = Field(default=None, ge=0, le=2)
+    audio_flow: float | None = Field(default=None, ge=0, le=2)
+    audio_shimmer: float | None = Field(default=None, ge=0, le=2)
     color_mode: str | None = None
     show_cameras: bool | None = None
     show_pip: bool | None = None
@@ -3658,8 +3662,11 @@ async def audio_visualization(ws: WebSocket):
             samples = [row for row in audio.trace if row[0] > last]
             if samples:
                 last = samples[-1][0]
-            await ws.send_text(json.dumps(dict(uid=uid, now=time.monotonic(), delay_ms=audio.delay_ms,
-                                               trim_ms=audio.profile.trim_ms, samples=samples)))
+            now = time.monotonic()
+            await ws.send_text(json.dumps(dict(uid=uid, now=now, delay_ms=audio.delay_ms,
+                                               trim_ms=audio.profile.trim_ms, bpm=audio.envelope.bpm(now),
+                                               samples=[row[:4] for row in samples],
+                                               motion=[row[4:] for row in samples])))
             # Keep visualization traffic independent of effect_state and RGB mirroring.
             try:
                 message = await asyncio.wait_for(ws.receive_text(), timeout=0.04)

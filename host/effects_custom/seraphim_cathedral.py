@@ -487,8 +487,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── Pass 1: Gossamer Celestial Silk Aurora Curtains (all N LEDs) ─────────────────────────────
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    w1 = np.sin(x_n * 2.15 + z_n * 1.45 - t * 0.42 - 0.8 * swell + 0.7 * np.sin(y01 * 2.8 + t * 0.25))
-    w2 = np.cos(z_n * 2.55 - x_n * 1.25 + t * 0.31 + y01 * 2.2)
+    echo, tide, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    # A sway runs up the folds before the second halo answers above them.
+    sway = swell + (tide - swell) * y01
+    w1 = np.sin(x_n * 2.15 + z_n * 1.45 - t * 0.42 - 0.8 * sway + 0.7 * np.sin(y01 * 2.8 + t * 0.25))
+    w2 = np.cos(z_n * 2.55 - x_n * 1.25 + t * 0.31 + y01 * 2.2 + 0.56 * echo)
     w3 = np.sin((x_n + z_n) * 3.1 - y01 * 3.6 + t * 0.54 + 0.8 * treble)
     silk = np.clip(0.5 + 0.5 * (0.48 * w1 + 0.32 * w2 + 0.20 * w3), 0.0, 1.0)
     bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
@@ -525,7 +528,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         theta = st["ring_theta"]
         # Twin counter-rotating golden-ivory halo arcs + gentle breathing pulse
         arc1 = (0.5 + 0.5 * np.cos(2.0 * theta - t * 0.85 - 0.75 * beat)) ** 2.6
-        arc2 = (0.5 + 0.5 * np.cos(3.0 * theta + t * 0.55 + 1.1)) ** 3.2
+        arc2 = (0.5 + 0.5 * np.cos(3.0 * theta + t * 0.55 + 1.1 + 0.62 * echo)) ** 3.2
         launch_pulse = np.exp(-((wave_phase / 0.14) ** 2))
         halo_val = 0.26 + 0.62 * arc1 + 0.34 * arc2 + 0.55 * launch_pulse
         halo_col = _mix(_C_CHAMPAGNE, _C_SERAPH_IVORY, np.clip(0.38 * arc1 + 0.45 * launch_pulse, 0.0, 1.0))
@@ -545,7 +548,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         if np.any(f_active) and dt > 0.0:
             # Gentle gravity deceleration near bottom of the hanging curtain
             decel = np.clip(1.12 - 0.52 * f_pos[f_active], 0.38, 1.15)
-            f_pos[f_active] += dt * f_vel[f_active] * decel * (1.0 + 0.65 * beat)
+            # The shared clock already accelerates on hits. Let the feathers coast.
+            f_pos[f_active] += dt * f_vel[f_active] * decel / (1.0 + 0.55 * beat)
             done = f_active & (f_pos > 1.05 + f_tail)
             if np.any(done):
                 n_done = int(np.sum(done))

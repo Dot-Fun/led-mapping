@@ -319,7 +319,7 @@ def _ramp(hue: float) -> np.ndarray:
     return _VIVID.take((np.float32(hue * 2.0 + 1440.0) + _HUE_IN).astype(np.intp) % 720, axis=0)
 
 
-def _table(hue: float, radius: float, zone: float, fade: float, old: float, beat: float, wave: float, calm: float = 0.0, pale: float = 0.0) -> np.ndarray:
+def _table(hue: float, radius: float, zone: float, fade: float, old: float, beat: float, wave: float, calm: float = 0.0, pale: float = 0.0, lag: float = 0.0) -> np.ndarray:
     """One globe along its radius: columns red, green, blue and cover, the colours already times the cover.
 
     `beat` is the phase of the globe's pulses and `wave` the distance between two of them, or 0 for none.
@@ -340,7 +340,9 @@ def _table(hue: float, radius: float, zone: float, fade: float, old: float, beat
             # and leans toward the sea in hue. In the sea the pulses keep a trace, so the dark far parts of
             # the site show that it still searches.
             away = _U32 * np.float32(radius)
-            crest = np.square(np.sin(away * np.float32(math.pi / wave) - np.float32(math.pi * beat)))
+            # Stretch the wave as the core answers first and the rim catches up.
+            spatial = np.float32(math.pi / wave) - np.float32(math.pi * lag / radius)
+            crest = np.square(np.sin(away * spatial - np.float32(math.pi * beat)))
             crest = crest * np.maximum(np.exp(away * np.float32(-1.0 / (0.6 + 0.6 * old))), np.float32(old))
             level = np.minimum(level + crest * np.float32(0.75 * (1.0 - old) + 0.1 * old), np.float32(1.0))
             lean = 1.0 if hue % 360.0 < 242.5 else -1.0
@@ -363,6 +365,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     pulse = float(np.clip(params.get("pulse", DEFAULTS["pulse"]), 0.0, 1.5))
     kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, tide, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     tt = _EXTRAS.show_time(float(t) * max(0.0, float(params.get("speed", 1.0))))
     topo = _topology(xyz, ctx)
     dist, order, near = topo["dist"], topo["order"], topo["sorted"]
@@ -413,7 +416,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
                     radius = stop * (1.0 - _s1(1.0, _SHRINK_S, since))
                     fade *= 1.0 - _s1(_SHRINK_S - 1.0, _SHRINK_S, since)
         # Swells widen the soft edge inward without moving a globe past its stopping point.
-        edge *= 1.0 + 0.9 * swell
+        edge *= 1.0 + 0.5 * swell + 0.4 * tide
         radius = max(radius, 1e-6)
         zone = min(0.6, max(0.10, edge / radius))
         # Pulse periods of the globes stand in golden-ratio powers to each other, so no two stay in step.
@@ -435,7 +438,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             continue
         along = d * scale
         ui = along.astype(np.intp)
-        table = _table(*args, calm, pale)
+        lag = 0.24 * (echo - kick)
+        table = _table(*args, calm, pale, lag)
         got = table.take(ui, axis=0)
         if radius > 1.0:
             # A wide globe has few table entries for each pulse, so an LED would jump from one entry to the
@@ -443,7 +447,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             got += (table.take(np.minimum(ui + 1, _LUT - 1), axis=0) - got) * (along - ui)[:, None]
         if wash is not None:
             # Calm spreads through a halted globe from its star. Ahead of it the globe still searches.
-            ahead = _table(*args).take(ui, axis=0)
+            ahead = _table(*args, lag=lag).take(ui, axis=0)
             got += (ahead - got) * _ss(0.0, 0.16, dist[wash[0]].take(idx) - np.float32(0.35 * wash[1] - 0.16))[:, None]
         open_ = left.take(idx)
         rgb[idx] += got[:, :3] * open_[:, None]

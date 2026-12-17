@@ -71,6 +71,30 @@ def test_tracks_soft_beats_through_offbeat_treble_then_stops(period):
     assert env.motion[0] == 0.
 
 
+def test_fractional_hops_and_tempo_change():
+    env = Envelope()
+    for start, bpm in [(0, 163), (1200, 120)]:
+        for i in range(1200):
+            nearest = round(i * bpm / 6000) * 6000 / bpm
+            t = (start + i) / 100
+            env.push(t, 0.2 if abs(i - nearest) < 0.5 else 0., 0., 0.)
+            if i >= 800:
+                assert env.bpm(t) == pytest.approx(bpm, abs=1)
+
+
+def test_sensitivity_finds_soft_notes_and_tempo_expires_in_silence():
+    quiet, sensitive = Envelope(), Envelope()
+    counts = [0, 0]
+    for tick in range(1000):
+        mid = 0.035 if tick % 50 < 4 else 0.02
+        for i, env in enumerate((quiet, sensitive)):
+            env.push(tick / 100, 0., mid, 0., sensitivity=i)
+            counts[i] += bool(env.trace[1])
+    assert counts[1] > counts[0]
+    assert sensitive.bpm(10) == 120
+    assert sensitive.bpm(12) is None
+
+
 @pytest.mark.parametrize("delay", [0.0, 0.187, 0.85, 1.24])
 def test_delay_matches_noisy_unevenly_sampled_music(delay):
     rng = np.random.default_rng(13)
