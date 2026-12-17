@@ -75,9 +75,9 @@ Clicking the Dock icon probes localhost, your local Wi-Fi/LAN (via Bonjour `_led
 
 ### Audio Reactive (macOS 15 or later)
 
-Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then turn on **3D FX → Audio Reactive**. Allow System Audio Recording on that Mac. Play music in VLC or any app using the default output. All Studio modes respond to the same mix, including other sounds such as notifications. **Strength** starts at 35%. Silence lets the original animation continue.
+Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then turn on **3D FX → Audio Reactive**. Allow System Audio Recording for **StudioAudio** on that Mac. Play music in VLC or any app using the default output. All Studio modes respond to the same mix, including other sounds such as notifications. **Strength** starts at 35%. Silence lets the original animation continue.
 
-With music audible, click **Calibrate Sync** and allow microphone access. Keep the music playing for eight seconds. **Re-sync** repeats the check whenever you want. Studio remembers each output’s timing and manual adjustment separately. Move **Fine adjustment** left for earlier lights or right for later lights. If the music is too quiet or repetitive for a reliable match, Studio keeps your previous calibration.
+With music audible, click **Calibrate Sync** and allow microphone access for **StudioAudio**. Keep the music playing for eight seconds. **Re-sync** repeats the check whenever you want. Studio remembers each output’s timing and manual adjustment separately. Move **Fine adjustment** left for earlier lights or right for later lights. If the music is too quiet or repetitive for a reliable match, Studio keeps your previous calibration.
 
 The helper processes audio locally and saves no recordings. Studio clients on the host or through Tailscale Serve can initiate the brief built-in microphone check after macOS grants permission. Switching Audio Reactive off stops capture. See [audio timing and API](docs/api-and-ui.md#audio-reactive) for details.
 

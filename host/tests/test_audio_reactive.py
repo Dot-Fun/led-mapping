@@ -1,4 +1,5 @@
 import asyncio
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -60,8 +61,10 @@ async def test_audio_clock_interpolates_and_recovers_from_stale_samples():
 
 
 async def test_subprocess_pipe_lifecycle(tmp_path, monkeypatch):
-    helper = tmp_path / "helper"
+    helper = tmp_path / "open"
     helper.write_text("""#!/bin/sh
+test "$1 $2 $3 $4 $6" = "-n -g -W -i -o" && test -p "$5" && test -p "$7" || exit 1
+exec <"$5" >"$7"
 echo '{"type":"route","uid":"usb","name":"Speaker","transport":"other","latency_ms":0}'
 echo '{"type":"sample","t":1,"level":0.2,"bass":0.1,"mid":0.1,"high":0}'
 while read command; do
@@ -69,7 +72,9 @@ while read command; do
 done
 """)
     helper.chmod(0o700)
-    monkeypatch.setattr(audio, "HELPER", helper)
+    monkeypatch.setattr(audio, "HELPER", tmp_path)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     capture = audio.AudioReactive(StudioSettings, lambda: None)
     await capture.start()
     try:
@@ -83,6 +88,7 @@ done
     finally:
         await capture.stop()
     assert not capture.history and capture.status == "off"
+    assert list(tmp_path.iterdir()) == [helper]
 
 
 def test_audio_api_validation_and_missing_helper(tmp_path, monkeypatch):
