@@ -174,7 +174,11 @@ class SpeakerSync(BaseModel):
 
 class StudioSettings(BaseModel):
     audio_enabled: bool = False
-    audio_strength: float = Field(default=0.35, ge=0, le=1)
+    audio_strength: float = Field(default=0.5, ge=0, le=1)
+    audio_sensitivity: float = Field(default=0.5, ge=0, le=1)
+    audio_pulse: float = Field(default=1, ge=0, le=2)
+    audio_flow: float = Field(default=1, ge=0, le=2)
+    audio_shimmer: float = Field(default=1, ge=0, le=2)
     audio_speakers: dict[str, SpeakerSync] = Field(default_factory=dict)
     active_project: str = "default"
     color_mode: Literal["live", "coverage", "controller"] = "live"

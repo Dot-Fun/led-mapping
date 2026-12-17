@@ -31,7 +31,12 @@ class ProjectStore:
         p = self.settings_path()
         if p.exists():
             try:
-                return StudioSettings.model_validate_json(p.read_text())
+                data = json.loads(p.read_text())
+                settings = StudioSettings.model_validate(data)
+                # Pre-mixer saves used the entire slider for today's lower half.
+                if "audio_strength" in data and "audio_pulse" not in data:
+                    settings.audio_strength *= 0.5
+                return settings
             except Exception:
                 pass
         return StudioSettings()

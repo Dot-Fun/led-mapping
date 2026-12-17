@@ -16,7 +16,7 @@ from ledmap.models import SpeakerSync, StudioSettings
 ROOT = Path(__file__).resolve().parents[4]
 HELPER = ROOT / "macos-audio/.build/StudioAudio.app"
 LAUNCHER = ROOT / "scripts/run-macos-audio.sh"
-SILENCE = (0.,) * 6
+SILENCE = (0.,) * 9  # Shading, movement and its trailing edge.
 
 
 class AudioReactive:
@@ -144,9 +144,16 @@ class AudioReactive:
             if self.history and t <= self.history[-1][0]:
                 return
             self.output.append((t, event["level"]))
-            bands = self.envelope.push(t, event["bass"], event["mid"], event["high"])
-            self.history.append((t, bands + self.envelope.motion))
-            self.trace.append((t, *self.envelope.trace))
+            bands = self.envelope.push(t, event["bass"], event["mid"], event["high"],
+                                       self.settings().audio_sensitivity)
+            # Delay 100 ms and ease over another 80 ms. Both edges use the same speaker clock.
+            tail = (0., 0., 0.)
+            if len(self.history) >= 10 and t - self.history[-10][0] < 0.15:
+                delayed = self.history[-10][1][3:6]
+                tail = tuple(old + 0.12 * (value - old) if old > 0.001 or value else 0.
+                             for old, value in zip(self.history[-1][1][6:], delayed))
+            self.history.append((t, bands + self.envelope.motion + tail))
+            self.trace.append((t, *self.envelope.trace, *self.envelope.motion))
         elif kind == "error":
             self._clear()
             self.status, self.error = "error", event["message"]
@@ -190,17 +197,19 @@ class AudioReactive:
                 f = (t - a) / (b - a)
                 target = tuple(x + (y - x) * f for x, y in zip(left, right))
         # Bound changes on seeks, route changes, loss of input and live trim adjustments.
-        strength = self.settings().audio_strength
+        settings = self.settings()
+        strength = 2 * settings.audio_strength
+        base = min(strength, 1.)
+        mix = (settings.audio_pulse, settings.audio_flow, settings.audio_shimmer)
         dt = max(0., now - self.last_frame)
         self.last_frame = now
-        # Give motion more range than shading at moderate strength, without
-        # raising peak brightness. Limit the slope even when trim changes.
-        motion = strength * (2 - strength)
-        gains = (strength,) * 3 + (motion,) * 3
+        # The midpoint reproduces the old maximum. Above it, widen motion only.
+        motion = base * (2 - base) + 0.5 * (strength - base)
+        gains = tuple(base * min(g, 1.) for g in mix) + tuple(motion * g for g in mix) * 2
         # At high strength a fixed slew limit flattens short kicks and delays their peak.
-        drive = max(0., (strength - 0.35) / 0.65)
+        drive = max(0., (base - 0.35) / 0.65)
         beat_step = min(0.1 + 0.06 * drive, dt * (3.5 + 4.5 * drive))
-        steps = (min(0.1, dt * 2.5),) * 3 + (beat_step,) + (min(0.1, dt * 3.5),) * 2
-        self.last_bands = tuple(max(old - step, min(old + step, gain * value))
+        steps = (min(0.1, dt * 2.5),) * 3 + (beat_step * max(1., motion),) + (min(0.1, dt * 3.5),) * 5
+        self.last_bands = tuple(max(old - step, min(old + step, gain * value, 1.5))
                                 for old, value, gain, step in zip(self.last_bands, target, gains, steps))
         return self.last_bands

@@ -18,6 +18,11 @@ class BeatTracker:
         self._power = 0.004
         self._next_fit = 0.
         self._period = self._phase = 0.
+        self._stable = 0
+
+    @property
+    def bpm(self) -> int | None:
+        return round(60 / self._period) if self._stable >= 3 else None
 
     def _fit(self, t: float):
         # Autocorrelate a short history of attacks. Reward repetition at multiples
@@ -25,25 +30,35 @@ class BeatTracker:
         x = np.convolve(self._flux, [1., 2., 3., 2., 1.], mode="same")
         x -= x.mean()
         corr = np.correlate(x, x, mode="full")[len(x) - 1:]
-        periods = np.arange(32, 86)
-        scores = corr[periods] + 0.6 * corr[2 * periods] + 0.4 * corr[3 * periods]
-        # Favor 125 BPM when subdivisions have comparable support.
-        scores *= np.exp(-2.0 * np.log(periods / 48.) ** 2)
-        scores[np.abs(periods - self._period * 100) <= 1] *= 1.2
-        period = int(periods[scores.argmax()])
-        if scores.max() < 0.22 * corr[0] or corr[0] < 1e-6:
+        # Fractional hops keep the eighth beat aligned even at non-integer tempos.
+        periods = np.arange(32., 85.25, 0.25)
+        hops = np.arange(len(corr))
+        scores = sum(w * np.interp(k * periods, hops, corr, right=0.)
+                     for k, w in enumerate((1., 0.7, 0.5, 0.4), 1))
+        scores *= np.exp(-np.log(periods / 48.) ** 2)
+        # Stay on the current pulse through competing subdivisions.
+        scores[np.abs(periods - self._period * 100) <= 1] *= 1.45
+        period = float(periods[scores.argmax()])
+        if scores.max() < 0.27 * corr[0] or corr[0] < 1e-6:
             self._period = 0.
+            self._stable = 0
             return
         # Fold up to eight beats by age and favor the previous phase within 40 ms.
-        n = min(len(x) // period, 8) * period
-        phase = x[-n:][::-1].reshape(-1, period).sum(axis=0)
-        if abs(period / 100 - self._period) < 0.02:
+        stable = abs(period / 100 - self._period) < 0.02
+        if stable:
+            period = 0.75 * self._period * 100 + 0.25 * period
+        offsets = np.arange(min(len(x) // period, 8))[:, None] * period
+        phase = np.interp(offsets + np.arange(round(period)), hops, x[::-1]).sum(axis=0)
+        if stable:
+            self._stable += 1
             expected = round((t - self._phase) * 100)
-            phase[(expected + np.arange(-4, 5)) % period] *= 1.5
+            phase[(expected + np.arange(-4, 5)) % len(phase)] *= 1.5
+        else:
+            self._stable = 1
         self._period = period / 100
         self._phase = t - int(phase.argmax()) / 100
 
-    def push(self, t: float, levels: list[float], age: float) -> float:
+    def push(self, t: float, levels: list[float], age: float, sensitivity: float) -> float:
         flux = 0.
         for i, weight in enumerate((0.5, 0.4, 0.4)):
             delta = levels[i] - self._background[i]
@@ -65,6 +80,7 @@ class BeatTracker:
                 threshold = max(0.018, self._mean * 0.65)
             elif age < 1.35 * self._period:
                 threshold *= 3.3
+        threshold *= 2 ** (1 - 2 * sensitivity)
         return min(1., 0.56 + 2.5 * flux) if flux > threshold else 0.
 
 
@@ -81,7 +97,11 @@ class Envelope:
         self.motion = (0., 0., 0.)
         self.trace = (0., 0., 0.)
 
-    def push(self, t: float, bass: float, mid: float, high: float) -> tuple[float, float, float]:
+    def bpm(self, now: float) -> int | None:
+        return self._tracker.bpm if now - self._last_hit < 1.5 else None
+
+    def push(self, t: float, bass: float, mid: float, high: float,
+             sensitivity: float = 0.5) -> tuple[float, float, float]:
         """Normalize against each band's recent energy, then ease into changes."""
         if not math.isfinite(t) or (self._last is not None and t <= self._last):
             return tuple(self._value)
@@ -103,7 +123,7 @@ class Envelope:
             value += (attack if target > value else release) * (target - value)
             self._value[i] = value if value > 0.0001 else 0.0
 
-        beat = self._tracker.push(t, levels, t - self._last_hit)
+        beat = self._tracker.push(t, levels, t - self._last_hit, sensitivity)
         if beat:
             # A fast beat can arrive while the previous pulse is still fading.
             self._start = self.motion[0] if dt < 0.05 else 0.
@@ -117,7 +137,10 @@ class Envelope:
         x = age / rise if age < rise else max(0., 1 - (age - rise) / 0.29)
         start = self._start if age < rise else 0.
         pulse = start + (self._hit - start) * x * x * (3 - 2 * x)
-        self._swell += follow * (levels[1] - self._swell)
+        # Let phrases open up with the midrange and settle more slowly than percussion.
+        body = levels[1]
+        contour = body * body * (3 - 2 * body)
+        self._swell += (follow if contour > self._swell else release) * (contour - self._swell)
         high_rise = max(0., levels[2] - self._recent_high)
         self._recent_high += follow * (levels[2] - self._recent_high)
         self._air += attack * (min(1., 3.5 * high_rise) - self._air)

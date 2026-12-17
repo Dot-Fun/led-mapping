@@ -304,11 +304,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     q2 = _pose(tt + 0.2)[0]
     dot = min(1.0, abs(q[0] * q2[0] + q[1] * q2[1] + q[2] * q2[2] + q[3] * q2[3]))
     omega = 2.0 * math.acos(dot) / 0.2
-    kick, swell, _ = params.get("_music", (0.0, 0.0, 0.0))
-    if kick or swell:
-        # The facets rock with the kick and lean with the phrase. Soften the moving pearl seams.
-        q = _qmul(_qaxis(0, 1, 0, 0.09 * kick), _qmul(_qaxis(1, 0, 0, 0.12 * swell), q))
-        omega += 0.16 * kick + 0.14 * swell
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    if kick or swell or wake:
+        # Return on a second axis so the facets trace an arc and the seams stay soft.
+        q = _qmul(_qaxis(0, 1, 0, 0.09 * kick), _qmul(_qaxis(1, 0, 0, 0.12 * swell + 0.065 * wake), q))
+        omega += 0.16 * kick + 0.14 * swell + 0.08 * wake
     d = topo["rel"] @ (_matrix(q) @ _CORNERS.T).astype(np.float32)  # (N, 4): nearness to each corner
 
     # ── Walls. Each wall has two widths. The hue changes inside a hairline (tau). Round the hairline
@@ -364,6 +365,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # still (a share of the distance to the heart), so it cannot fill a region. A faster wall gets a
     # thicker line, so that the line never flickers.
     line = np.minimum(np.float32(_LINE[0] * led), np.float32(_LINE[1]) * radius) + np.float32(_LINE[2] * omega) * radius
+    line *= np.float32(1.0 + 0.28 * treble)
     line = np.maximum(line, np.float32(1e-6))  # an LED that sits on a heart
     rgb = rgb + (_PEARL - rgb) * (np.float32(0.85) * sharp * np.exp(-np.square(gap / line)))[:, None]
 

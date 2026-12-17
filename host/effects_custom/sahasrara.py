@@ -300,7 +300,8 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
     w_union = _ss(15.2, 15.8, b) * (1.0 - _ss(18.0, 18.4, b)) * yk
     w_one = _ss(18.0, 18.4, b) * (1.0 - _ss(19.9, 20.0, b))
     w_lotus = _ss(2.9, 3.3, b) * (1.0 - _ss(17.2, 18.1, b))
-    beat, drift, _ = params.get("_music", (0.0, 0.0, 0.0))
+    beat, drift, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, glimmer = params.get("_music_tail", (0.0, 0.0, 0.0))
     rot = TAU * _frac(t / (CYCLE_S * PHI**3)) + 0.5 * choir[2] + 0.18 * drift
 
     # Palette: magenta, rose and violet, with amber gold as the one accent. The crown hue
@@ -350,9 +351,11 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
         clear = 1.0 - f32(w_union) * np.maximum(in_up, in_dn)  # the pyramids hide the petals
 
     if w_lotus > 1e-3:
+        # Each shell pushes out first, then the eight tips curl around its edge.
+        rot += 0.075 * echo + 0.055 * treble
         open_ = min(1.0, max(0.0, _ss(3.0, 8.0, b) + 0.07 * (breath - 0.5) + 0.05 * z))
         rho, body, rim, crest, prime = _lotus(
-            g, t + 0.09 * beat * BREATH_S, rot, open_, 0.16 * choir[3], 0.16 * choir[4]
+            g, t + 0.03 * beat * BREATH_S, rot, open_, 0.16 * choir[3], 0.16 * choir[4]
         )
         # The bloom pours down from the crown and reaches the floor and the far strands.
         reach = (g["dist_hi"] + 1.0) * _ss(2.9, 4.6, b)
@@ -389,7 +392,7 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
     # single LED at full warm white, laid over by max so a fading glint never greys a petal.
     dk = knob("dew") * (w_lotus * (1.0 - w_union) * _ss(4.5, 6.0, b) + w_one * (1.0 - _ss(19.2, 19.8, b)))
     if dk > 1e-3:
-        tw = np.maximum(np.sin(TAU * np.mod(t / g["dew_T"] + g["dew_h"], 1.0)), 0.0) ** 8
+        tw = np.maximum(np.sin(TAU * np.mod((t + 0.14 * glimmer) / g["dew_T"] + g["dew_h"], 1.0)), 0.0) ** 8
         di = g["dew_idx"]
         rgb[di] = np.maximum(rgb[di], BLUSH * (min(1.0, dk / 0.6) * tw * tw).astype(f32)[:, None])
 

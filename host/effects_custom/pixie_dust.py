@@ -310,6 +310,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── 1. Landscape: a ring of deep colour in shells that flow outward, lit by swirling arcs ──
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, glimmer = params.get("_music_tail", (0.0, 0.0, 0.0))
     turn = math.fmod(t64 * _TWO_PI / _ARM_TURN_SECONDS, _TWO_PI)
     turn += 0.65 * swell
     arc_phase = (
@@ -318,8 +319,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         - np.float32(math.fmod(t64 * _TWO_PI * _ARC_SPEED / _ARC_LEN, _TWO_PI))
     )
     arc_phase -= np.float32(0.95 * beat)
+    # Arcs unfurl from the foot of the spiral toward the outer strands.
+    if echo != beat:
+        arc_phase += np.float32(0.72 * (beat - echo)) * _smoothstep(0.15, 1.45, d)
     arc = _smoothstep(0.12, 0.88, 0.5 + 0.5 * np.cos(arc_phase))
-    shimmer = np.prod(np.sin(p @ _K_SHIMMER.T + _mod2pi(t64, _F_SHIMMER)[None, :]), axis=1)
+    glints = _mod2pi(t64, _F_SHIMMER)
+    glints[0] += np.float32(0.60 * treble)
+    glints[1] -= np.float32(0.48 * glimmer)
+    shimmer = np.prod(np.sin(p @ _K_SHIMMER.T + glints[None, :]), axis=1)
     lum = (np.float32(_GLOW_FLOOR) + np.float32(1.0 - _GLOW_FLOOR) * arc) * (1.0 + 0.18 * shimmer)
     swirl = axis * np.sin(theta + 2.0 * d - np.float32(math.fmod(1.7 * turn, _TWO_PI)))
     ring_pos = np.float32(math.fmod(t64 / _ROUND_SECONDS, 1.0) + _HUE_OFFSET) - np.float32(_HUE_K) * d - np.float32(_HUE_TILT) * p[:, 1]

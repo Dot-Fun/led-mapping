@@ -435,6 +435,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     _, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
     kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, tide, glint = params.get("_music_tail", (0.0, 0.0, 0.0))
     stars = []
     for _, slot, epoch, u in alive:
         q = _question(topo, slot, epoch)
@@ -453,14 +454,16 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         grown = _s1(_U_BORN, _U_BORN + 0.17, u)
         r = q["radius"] * grown * (1.0 - (1.0 - _STRIP) * fall)
         # Draw the shell towards its star on the downbeat. Leave the final collapse undisturbed.
-        r *= 1.0 - calm * (0.11 * kick + 0.08 * swell)
+        # The knots move first, then pull the hazy outer shell inward behind them.
+        knot_radius = r * (1.0 - calm * (0.11 * kick + 0.08 * swell))
+        r *= 1.0 - calm * (0.06 * kick + 0.05 * echo + 0.08 * tide)
         ph = q["phase"]
         drift = [math.sin(_TWO_PI * math.fmod(tt / (8.0 * _PHI ** (a / 3.0)), 1.0) + ph[a]) + 0.6 * math.sin(_TWO_PI * math.fmod(tt / (13.0 * _PHI ** (a / 3.0)), 1.0) + ph[a + 3]) for a in range(3)]
         centre = np.array(drift, dtype=np.float32) * np.float32(0.2 * q["radius"] * calm * min(1.0, restless / 0.7))
         # The guesses: each flares on one random candidate, in one end of the arc for a square and the other for a
         # non-square, and fades while the next flares somewhere else.
         gain = min(1.0, restless / 0.7) * calm * grown
-        knots = [(centre + w * np.float32(r), side, env * gain) for w, side, env in _knots_at(q, slot, epoch, (u - _U_BORN) * period)] if gain > 0.02 else []
+        knots = [(centre + w * np.float32(knot_radius), side, env * gain) for w, side, env in _knots_at(q, slot, epoch, (u - _U_BORN) * period)] if gain > 0.02 else []
         dots = q["rel"] @ np.stack([centre] + [k[0] for k in knots], axis=1)
         d2 = q["rel2"] - 2.0 * dots[:, 0] + np.float32(centre @ centre)
         dist = np.sqrt(np.abs(d2))
@@ -479,7 +482,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         # less than four LEDs, so a shrinking edge never jumps a strand in one frame.
         alpha = (np.float32(1.0) - _ss(r, r + max(0.25 * r, 4.0 * pitch), dist)) * tables[0]
         col = tables[1].take(ix, axis=0)
-        size = np.float32(-1.0 / ((0.28 + 0.02 * mid) * r + 1.5 * pitch) ** 2)
+        size = np.float32(-1.0 / ((0.28 + 0.02 * mid + 0.10 * glint) * r + 1.5 * pitch) ** 2)
         for k, (knot, side, w) in enumerate(knots):
             if w > 0.01:
                 glow = np.exp((q["rel2"] - 2.0 * dots[:, k + 1] + np.float32(knot @ knot)) * size) * np.float32(w)
@@ -523,7 +526,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         for direction, length, hue in ((1, q["runs"][0], own), (-1, q["runs"][1], other)):
             lasts = length / _COMET_V
             if flare > 0.0 and 0.0 < run < lasts:
-                at = _COMET_V * run + 5.0 * treble
+                at = _COMET_V * run + 5.0 * treble + 3.0 * echo
                 x = _COMET_J - (at - math.floor(at))  # LEDs ahead of the head
                 shape = np.where(x > 0.0, np.clip(1.0 - x / 11.0, 0.0, 1.0), np.exp(x / 16.0)) * (_s1(0.0, 0.8, run) * (1.0 - _s1(0.72 * lasts, lasts, run)) * min(1.0, flare / 0.7))
                 cidx = order[(q["o0"] + direction * (math.floor(at) + _COMET_J)) % n]

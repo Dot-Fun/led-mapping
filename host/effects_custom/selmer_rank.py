@@ -419,7 +419,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         theta, phi, size, lock, warm, pale, core, hue0 = (np.concatenate([c[i] for c in casts]) for i in range(8))
         # Rotate the whole torus so a locked point stays exactly on its thread.
         beat, lift, treble = params.get("_music", (0.0, 0.0, 0.0))
-        turn, roll = 0.013 * beat + 0.026 * lift, 0.070 * lift + 0.015 * treble
+        echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+        # Follow a beat around the major circle, then round the tube as the note decays.
+        turn = 0.016 * beat + 0.026 * lift
+        roll = 0.070 * lift + 0.019 * treble + 0.038 * echo
         theta += turn
         phi += roll
         # Each body's colours from edge to centre. A pearl is azure or rose with a white core. A point loses the white,
@@ -441,6 +444,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             c[it % _GRID[0], ip % _GRID[1]] * (1.0 - ft) * (1.0 - fp) + c[(it + 1) % _GRID[0], ip % _GRID[1]] * ft * (1.0 - fp)
             + c[it % _GRID[0], (ip + 1) % _GRID[1]] * (1.0 - ft) * fp + c[(it + 1) % _GRID[0], (ip + 1) % _GRID[1]] * ft * fp
         )  # fmt: skip
+        # Pass weight across the ring on the return stroke, before sharing out the light.
+        size *= 1.0 + 0.13 * (beat - echo) * np.sin(_TWO_PI * theta)
         light = float(np.sum(size**3 * b_rgb.mean(axis=(1, 2)) * crowd))
         swell = float(np.clip((_LIGHT / max(light, 1e-6)) ** (1.0 / 3.0), 0.55, 1.6))
         grow = (1.0 / np.square(np.maximum(size * swell, 0.05))).astype(f32)

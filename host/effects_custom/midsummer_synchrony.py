@@ -416,15 +416,18 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     # ── Moonlit pool: rings spread from the Bell Tent and cross a drifting swell; filaments where they cancel ──
     x, z = pts[:, 0] + 0.35 * pts[:, 1], pts[:, 2] - 0.25 * pts[:, 1]
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, tide, glint = params.get("_music_tail", (0.0, 0.0, 0.0))
+    # A ring leaves the bell tent, crossing the slower swell near the shore.
+    ripple = beat + (echo - beat) * np.minimum(2.0 * st["halo_xz"] / span, 1.0)
     wave = (
-        np.sin(7.5 * st["halo_xz"] - 0.9 * t - 0.8 * beat)
-        + np.sin(3.1 * x + 1.7 * z - 0.55 * t)
+        np.sin(7.5 * st["halo_xz"] - 0.9 * t - 0.8 * ripple)
+        + np.sin(3.1 * x + 1.7 * z - 0.55 * t - 0.66 * tide)
         + np.sin(-2.4 * x + 2.9 * z + 0.47 * t + 1.3)
     )
     bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     filament = 1.0 / (1.0 + (9.0 - 1.2 * bass) * wave * wave)
     # Moonlight runs slowly down each drape like water on silk.
-    silk = np.where(st["canopy"], 0.5 + 0.5 * np.sin(9.0 * st["drop_s"] - 1.3 * t + st["drop_id"] * 1.7), 0.5)
+    silk = np.where(st["canopy"], 0.5 + 0.5 * np.sin(9.0 * st["drop_s"] - 1.3 * t + st["drop_id"] * 1.7 - 0.65 * glint), 0.5)
     moon_level = moonlight * (1.0 + 0.08 * mid) * (1.0 - 0.35 * lock) * (0.55 + 0.45 * y01) * (0.75 + 0.5 * silk)
     moon_tint = _C_DEEP_WATER + (_C_EMBER_GOLD * 0.05 - _C_DEEP_WATER * 0.2) * lock
     rgb += moon_level[:, None] * (moon_tint[None, :] + _C_CAUSTIC[None, :] * (0.32 * filament)[:, None])

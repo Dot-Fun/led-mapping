@@ -295,6 +295,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     events, drawn = _events(tt, revelation, len(topo["site_idx"]))
     bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
     beat, swell, sparkle = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     full = 0.65 + 0.35 * _drift(tt, 233.0, 0.1)
     full += (1.0 - full) * 0.22 * bass
     violet = min(0.9, counterfield * (0.3 + 0.5 * _drift(tt, 181.0, 0.4)))
@@ -305,7 +306,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     born = math.floor(tt / _WAVE_S)  # number of the current now leaving the wells
     u = np.float32(tt / _WAVE_S - born) - _soft_min(tt, topo["well_exp"], 199.0, 4.0)
     # Push the current outward along the graph, keeping its crown and wake together.
-    u += np.float32(0.016 * beat + 0.060 * swell)
+    u += np.float32(0.030 * beat + 0.060 * swell)
+    # The pools hold the crest a little longer.
+    if echo != beat:
+        u += np.float32(0.023 * (echo - beat)) * np.exp(-np.maximum(pool, 0.0))
     crest = np.floor(u)  # 0 for the newest current, -1 for the one before it, and so on outward
     u -= crest
     ix = (u * np.float32(1023.0)).astype(np.intp)
@@ -326,7 +330,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     edge = float(np.partition(pool, k)[k])  # the pools hold the smaller share of the venue
     side = _ss(edge + 0.12, edge - 0.12, pool)
     hi = np.where(aureate, _WAKE[ix], (side + (np.float32(indigo) - side) * _TAIL[ix]) * np.float32(255.0)).astype(np.intp)
-    rim = (np.float32(0.42 + 0.04 * high) * _RIM[ix])[:, None]  # the rim of a current pales toward white
+    # High notes trail the crown into its wake. The rim vanishes at both ends of a wave.
+    rim_ix = ix
+    if sparkle:
+        rim_ix = (np.maximum(u - np.float32(0.035 * sparkle), 0.0) * np.float32(1023.0)).astype(np.intp)
+    rim = (np.float32(0.42 + 0.04 * high) * _RIM[rim_ix])[:, None]  # the rim of a current pales toward white
     rgb = (vivid.take(hi, axis=0) * (1.0 - rim) + rim) * level[:, None]
     # The night under a pool takes the counterfield hue and glows a little more, so a pool reads as a place.
     night = (_NIGHT + (vivid[255] * np.float32(1.5 * _NIGHT_LEVEL) - _NIGHT) * _RAMP[:, None]).astype(np.float32)
@@ -335,7 +343,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Gold ────────────────────────────────────────────────────────────────────────────────────
     # The rim of an aureate current is gold at full drive with a white-gold core. Gold driven lower turns ochre.
     gold = aureate * _CROWN[ix] * np.minimum(np.float32(1.0), np.float32(2.0) * level)
-    white = np.float32(0.6) * _RIM[ix] * gold
+    white = np.float32(0.6) * _RIM[rim_ix] * gold
     # Revelations: a gold ring with a white-gold edge spreads from a site, over the living scene. Nothing dims for it.
     if events:
         soft = np.float32(0.07 * _RING_LEDS)

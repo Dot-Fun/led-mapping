@@ -529,9 +529,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Beat: an oscillator on a cycle keeps that cycle's beat. Between two cycles it shows both, each fainter. ──
     kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    # The short cycles answer the high notes, longer ones lean into the phrase.
+    wake, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    # Short cycles jump first on high notes. Longer ones carry the beat into the phrase.
+    fast = _BEAT_S[0] / _BEAT_S
     beat = np.array([math.fmod(tt / s, 1.0) for s in _BEAT_S])
-    beat += 0.034 * kick + 0.03 * swell + 0.02 * (treble - swell) * (_BEAT_S[0] / _BEAT_S)
+    beat += fast * (0.021 * kick + 0.02 * treble) + (1.0 - fast) * (0.038 * wake + 0.02 * swell) + 0.01 * swell
     k = np.clip(np.searchsorted(_TEETH, amp), 1, len(_TEETH) - 1)
     lean = _ss(0.2, 0.8, (amp - _TEETH[k - 1]) / (_TEETH[k] - _TEETH[k - 1]))
     lean = np.where(amp < 1.0, 0.0, lean)  # below the repelling cycle there is its beat, fading, and then rest

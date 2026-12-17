@@ -26,9 +26,9 @@ SILENCE = (0.0, 0.0, 0.0)
 
 def _motion_scale(audio: tuple[float, ...]) -> float:
     # All modes, including imported shaders using only t or ctx.dt, ride the beat.
-    beat = audio[3] if len(audio) == 6 else 0.
+    beat = audio[3] if len(audio) >= 6 else 0.
     # Reserve the extra travel for the crest of strong hits.
-    accent = 3.5 * max(0., beat - 0.5) ** 1.5
+    accent = 3.5 * max(0., min(beat, 1.) - 0.5) ** 1.5 + 1.6 * max(0., beat - 1.)
     return 1.0 + 0.12 * audio[0] + 0.06 * audio[1] + 0.65 * beat + accent
 
 
@@ -459,6 +459,7 @@ class EffectEngine:
     ) -> tuple[float, ...]:
         params.pop("_audio", None)
         params.pop("_music", None)
+        params.pop("_music_tail", None)
         source = self.audio_source
         if source is None or (eid == "plane_corridor" and params.get("preview_planes")):
             return SILENCE
@@ -466,15 +467,19 @@ class EffectEngine:
             return SILENCE
         try:
             audio = frozen if frozen is not None else source(time.monotonic(), latency_ms)
-            if len(audio) not in (3, 6) or not all(0.0 <= band <= 1.0 for band in audio):
+            if len(audio) not in (3, 6, 9) or not all(0.0 <= band <= 1.0 for band in audio[:3]):
+                return SILENCE
+            if not all(0.0 <= band <= 1.5 for band in audio[3:]):
                 return SILENCE
         except Exception:
             # An unavailable capture service must never interrupt DDP.
             return SILENCE
         if any(audio):
             params["_audio"] = audio[:3]
-            if len(audio) == 6:
-                params["_music"] = audio[3:]
+            if len(audio) >= 6:
+                params["_music"] = audio[3:6]
+            if len(audio) == 9:
+                params["_music_tail"] = audio[6:]
         return audio
 
     def _invoke_effect(

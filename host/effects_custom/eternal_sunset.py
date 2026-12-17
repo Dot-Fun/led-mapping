@@ -235,9 +235,13 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     pc: np.ndarray = topo["pc"]
     warp = np.cos(pc @ _K_WARP.T + _mod2pi(t64, _F_WARP, _O_WARP)[None, :]) @ _U_WARP
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, glimmer = params.get("_music_tail", (0.0, 0.0, 0.0))
     fld = (pc + warp) @ _K_FIELD.T + _mod2pi(t64, _F_FIELD, _O_FIELD)[None, :]
-    fld[:, 0] -= np.float32(0.45 * beat)
+    fld[:, 0] -= np.float32(0.26 * beat + 0.12 * echo)
+    # A swell rolls up from the horizon. Its reflection lingers on the high clouds.
+    fld[:, 0] += np.float32(0.22 * (beat - echo)) * y01
     fld[:, 1] += np.float32(0.7 * swell)
+    fld[:, 4] += np.float32(0.55 * glimmer)
     rib = np.cos(fld[:, 1])
     macro = 0.55 * np.cos(fld[:, 2]) + 0.45 * np.cos(fld[:, 3])
     deck = _smoothstep(-0.60, 0.20, macro + np.float32((cover - 0.5) * 1.2))
@@ -302,7 +306,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     star_gain = stars_ctrl * float(stars_w)
     star_idxs: np.ndarray = topo["star_idxs"]
     if star_gain > 0.01 and len(star_idxs) > 0:
-        s1 = 0.5 + 0.5 * np.sin(_mod2pi(t64, topo["star_freq"], topo["star_phase"]))
+        s1 = 0.5 + 0.5 * np.sin(_mod2pi(t64, topo["star_freq"], topo["star_phase"]) + np.float32(0.25 * treble))
         s2 = 0.5 + 0.5 * np.cos(_mod2pi(t64, topo["star_freq"] * 0.618, topo["star_phase"] * 1.37))
         twinkle = (s1 * s1 * s1 * s1) * (s2 * s2)
         dark = _smoothstep(0.30, 0.60, elev[star_idxs]) * (1.0 - lit[star_idxs] * cloud[star_idxs])

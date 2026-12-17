@@ -98,6 +98,8 @@ def effect_sweep_plane(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.
     if music := params.get("_music"):
         thickness *= 1 + 0.55 * music[0]
         pos = pos + 0.22 * music[1] * np.sin(3 * p[:, 0] + 2 * p[:, 2])
+        echo = params.get("_music_tail", (0.,))[0]
+        pos += 0.10 * (music[0] - echo) * p[:, 0] + 0.04 * music[2] * np.sin(6 * p[:, 2])
     dist = np.abs(coord - pos)
     val = np.exp(-((dist / max(thickness, 0.03)) ** 2))
     hue = (hue_shift + 0.25 * (coord + 1.0) * 0.5 + t * 0.05) % 1.0
@@ -116,7 +118,10 @@ def effect_expanding_sphere(xyz: np.ndarray, t: float, params: dict[str, Any]) -
 
     r = np.linalg.norm(p - np.array([ox, oy, oz], dtype=np.float32), axis=1)
     if music := params.get("_music"):
-        r -= 0.14 * music[0] + 0.09 * music[1] * p[:, 1]
+        echo = params.get("_music_tail", (0.,))[0]
+        # The near shells lift first, then the outer shells follow.
+        front = music[0] + (echo - music[0]) * np.clip(r * 0.6, 0., 1.)
+        r -= 0.14 * front + 0.09 * music[1] * p[:, 1] + 0.03 * music[2] * np.sin(5 * r)
     wave = 0.5 + 0.5 * np.sin(r * freq * np.pi - t * speed * 2.0 * np.pi)
     bass = params.get("_audio", (0.0, 0.0, 0.0))[0]
     val = wave ** (2.2 - 0.35 * bass)
@@ -136,6 +141,8 @@ def effect_plasma_3d(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np.nd
         # Bend adjacent layers in opposite directions.
         p[:, 0] += 0.46 * music[1] * np.sin(p[:, 1] * 2.5 + tt)
         p[:, 2] += 0.32 * music[0] * np.cos(p[:, 0] * 3 - tt)
+        echo = params.get("_music_tail", (0.,))[0]
+        p[:, 1] += 0.16 * echo * np.sin(p[:, 2] * 3 + tt) + 0.08 * music[2] * np.cos(6 * p[:, 0])
 
     v1 = np.sin(p[:, 0] * scale + tt)
     v2 = np.sin(p[:, 1] * scale * 1.1 - tt * 1.3)
@@ -162,7 +169,9 @@ def effect_helix_vortex(xyz: np.ndarray, t: float, params: dict[str, Any]) -> np
     direction = 1.0 if reverse else -1.0
     angle = np.arctan2(p[:, 2], p[:, 0]) / (2.0 * np.pi)
     if music := params.get("_music"):
-        angle += direction * (0.11 * music[0] + 0.13 * music[1] * p[:, 1])
+        echo = params.get("_music_tail", (0.,))[0]
+        turn = music[0] + (echo - music[0]) * (0.5 + 0.5 * p[:, 1])
+        angle += direction * (0.11 * turn + 0.13 * music[1] * p[:, 1] + 0.035 * music[2] * np.sin(6 * p[:, 1]))
     hue = (angle + p[:, 1] * 0.35 * twist + direction * t * speed * 0.35) % 1.0
     sat = np.full(len(p), 0.95, dtype=np.float32)
     val = np.full(len(p), 0.95, dtype=np.float32)
@@ -178,6 +187,8 @@ def effect_rising_embers(xyz: np.ndarray, t: float, params: dict[str, Any]) -> n
     y_flow = p[:, 1] - t * speed * 0.9
     if music := params.get("_music"):
         y_flow -= 0.11 * music[0] + 0.08 * music[2] * np.sin(4 * p[:, 0])
+        echo = params.get("_music_tail", (0.,))[0]
+        p[:, 0] += (0.06 * echo + 0.12 * music[1]) * np.sin(2 * y_flow)
     turbulence = (
         np.sin(p[:, 0] * scale * 1.7 + y_flow * scale * 2.2)
         * np.cos(p[:, 2] * scale * 1.5 - t * speed * 1.4)

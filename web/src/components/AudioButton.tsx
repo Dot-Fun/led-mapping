@@ -1,9 +1,14 @@
 import { useEffect, useRef } from 'react'
 
 type Sample = [seconds: number, volume: number, beat: number, treble: number]
-type Frame = { uid: string; now: number; delay_ms: number; trim_ms: number; samples: Sample[] }
+type Motion = [pulse: number, flow: number, shimmer: number]
+type Frame = {
+  uid: string; now: number; delay_ms: number; trim_ms: number; samples: Sample[]
+  bpm?: number | null; motion?: Motion[]
+}
+type Reading = [...Sample, Motion?]
 
-function draw(canvas: HTMLCanvasElement, history: Sample[], heard: number, trim: number, mini: boolean) {
+function draw(canvas: HTMLCanvasElement, history: Reading[], heard: number, trim: number, mini: boolean) {
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   const { width, height } = canvas
@@ -14,6 +19,10 @@ function draw(canvas: HTMLCanvasElement, history: Sample[], heard: number, trim:
   ctx.clearRect(0, 0, width, height)
   ctx.fillStyle = '#fffbed33'
   ctx.fillRect(0, mid - 1, width, 2)
+  const ink = ctx.createLinearGradient(0, 0, 0, height)
+  ink.addColorStop(0, '#ffd982')
+  ink.addColorStop(0.5, '#ff7951')
+  ink.addColorStop(1, '#f5ac77')
   // The speaker cursor is fixed. Upcoming peaks enter from the right and reach the light target later for positive trim.
   for (let i = history.length - 1; i >= 0; i--) {
     const [time, level, beat, treble] = history[i]
@@ -21,18 +30,25 @@ function draw(canvas: HTMLCanvasElement, history: Sample[], heard: number, trim:
     if (x < 0) break
     if (x > width) continue
     const h = mid * Math.min(0.92, level * 0.78 + treble * 0.14)
-    ctx.fillStyle = x > cursor ? '#ff865980' : '#ff8659'
+    ctx.globalAlpha = x > cursor ? 0.4 : 1
+    ctx.fillStyle = ink
     ctx.fillRect(x, mid - h, mini ? 1.6 : 2, 2 * h)
     if (beat > 0) {
       ctx.fillStyle = '#e9cf77'
       ctx.fillRect(x - 1, 6, mini ? 3 : 4, height - 12)
+      if (!mini) {
+        ctx.beginPath()
+        ctx.arc(x + 1, 9, 5, 0, Math.PI * 2)
+        ctx.fill()
+      }
       // Hold for 50 ms at Speaker now, then fade before the next kick.
       const age = heard - time
       if (age >= 0 && age < 0.21) pulse = Math.min(1, (0.21 - age) / 0.16) ** 2
     }
   }
-  if (mini) return
   canvas.parentElement!.style.setProperty('--beat', pulse.toFixed(2))
+  ctx.globalAlpha = 1
+  if (mini) return
   ctx.fillStyle = '#fffbed'
   ctx.fillRect(cursor - 2, 0, 4, height)
   ctx.fillStyle = '#63e3d5'
@@ -55,7 +71,7 @@ export function AudioButton({ enabled, scope, open }: Props) {
     let pingTimer: number
     let animation: number
     let frame: Frame | undefined
-    let history: Sample[] = []
+    let history: Reading[] = []
     let offset = 0
     let lastArrival = 0
 
@@ -66,11 +82,25 @@ export function AudioButton({ enabled, scope, open }: Props) {
       const samples = live ? history : []
       if (mini.current) draw(mini.current, samples, heard, 0, true)
       if (scope.current) {
-        draw(scope.current, samples, heard, frame?.trim_ms ?? 0, false)
+        const trim = frame?.trim_ms ?? 0
+        draw(scope.current, samples, heard, trim, false)
         const panel = scope.current.parentElement!
         const signal = !live ? 'Connecting…' : samples.some(([t, level]) =>
           t <= heard && t > heard - 1.8 && level > 0.005) ? '' : 'Waiting for sound'
         if (panel.dataset.signal !== signal) panel.dataset.signal = signal
+        const bpm = panel.querySelector('.audio-bpm')
+        const tempo = !signal && frame?.bpm ? `${Math.round(frame.bpm)} BPM` : '— BPM'
+        if (bpm && bpm.textContent !== tempo) bpm.textContent = tempo
+        // Match the renderer's 60 ms attack compensation. Keep the meters before mix gain.
+        const target = heard - trim / 1000 + 0.06
+        let i = samples.length - 1
+        while (i >= 0 && samples[i][0] > target) i--
+        const current = samples[i]
+        const motion = current && target - current[0] < 0.25 ? current[4] : undefined
+        const style = panel.parentElement!.style
+        style.setProperty('--pulse', String(motion?.[0] ?? 0))
+        style.setProperty('--flow', String(motion?.[1] ?? 0))
+        style.setProperty('--shimmer', String(motion?.[2] ?? 0))
       }
       animation = requestAnimationFrame(paint)
     }
@@ -101,7 +131,7 @@ export function AudioButton({ enabled, scope, open }: Props) {
         }
         if (best === Infinity) offset = msg.now - arrived
         if (frame?.uid !== msg.uid) history = []
-        history.push(...msg.samples)
+        msg.samples.forEach((sample, i) => history.push([...sample, msg.motion?.[i]]))
         while (history.length && history[0][0] < msg.now - 4) history.shift()
         frame = msg
         lastArrival = arrived
@@ -126,7 +156,7 @@ export function AudioButton({ enabled, scope, open }: Props) {
   return (
     <button className={`hud-audio ${enabled ? 'enabled' : ''}`} onClick={open}
       onKeyDown={(e) => { if (e.key === ' ') e.stopPropagation() }}
-      title="Audio Reactive · Strength and speaker sync">
+      title="Audio Reactive · Beat detection, motion mix and speaker sync">
       Audio
       {enabled ? <canvas ref={mini} width={100} height={40} aria-hidden="true" /> : <span>Off</span>}
     </button>

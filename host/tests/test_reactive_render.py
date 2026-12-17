@@ -1,5 +1,6 @@
 import asyncio
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -40,6 +41,22 @@ def test_audio_builtins_and_sparse_black(engine, eid):
     assert "_audio" not in engine.params
 
 
+def test_custom_modes_render_full_mix_and_release_on_sparse_map(engine, monkeypatch):
+    monkeypatch.setenv("LEDMAP_T0", "0")
+    engine.custom_dir = Path(__file__).resolve().parents[1] / "effects_custom"
+    effects = engine._all_effects()
+    assert "custom:chromatic_plane" in effects
+    for eid, effect in effects.items():
+        if not eid.startswith("custom:"):
+            continue
+        engine.effect_id = eid
+        engine.params = dict(effect["defaults"])
+        for pulse, echo in [(1.5, 0.), (0., 1.5), (0., 0.)]:
+            engine.audio_source = lambda *_: (0.8, 0.5, 0.3, pulse, 1.5, 1.5, echo, 0.6, 0.3)
+            rgb = engine.render_once(120.)
+            assert not rgb[1::2].any(), eid
+
+
 def test_future_modes_inherit_clock_and_starter_bends_the_wave(engine, tmp_path):
     eid, _, _ = scaffold_custom_effect(tmp_path, "Test Wave", scope="custom")
     engine.custom_dir = tmp_path
@@ -60,9 +77,10 @@ def test_same_sample_reaches_groups_once_and_preserves_preview(engine, monkeypat
 
     def source(now, latency):
         samples.append((now, latency))
-        return (0.35, 0.2, 0.1, 0.4, 0.3, 0.2)
+        return (0.35, 0.2, 0.1, 0.4, 0.3, 0.2, 1.5, 0.2, 0.1)
 
     def custom(xyz, t, params, ctx):
+        assert params["_music_tail"] == (1.5, 0.2, 0.1)
         children.append((params["_audio"], params["_music"], ctx.dt))
         return np.full((len(xyz), 3), 100, dtype=np.uint8)
 

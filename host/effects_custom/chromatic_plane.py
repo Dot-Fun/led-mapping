@@ -360,12 +360,15 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The moons now, and what each remembers: a pair aligned in full keeps the sixth colour ───────
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    accent = max(0.0, beat - 0.55)
-    expansion = 1.0 + 0.16 * beat + 0.24 * accent
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    # Keep some volume on the release so quick notes do not strobe the rim.
+    expansion = 1.0 + 0.14 * beat + 0.13 * echo
     centre, place, full, lens, tie_mid, tie = _aligned(venue, tt, drift, expansion)
-    if swell:
-        # Slide the whole constellation together so a pair stays exactly one arrow apart.
-        shift = _arrow(tt + _ARROW_S / 4.0) * (drift * swell * min(0.38 * venue["radius"].max(), 6.0 * venue["pitch"]))
+    if swell or beat != echo:
+        # The attack carries the moons along the arrow, then they settle back through
+        # the cross-current. Move the ties with them so a pair stays one arrow apart.
+        slide = _arrow(tt + _ARROW_S / 4.0) * swell + _arrow(tt) * (0.35 * (beat - echo))
+        shift = slide * (drift * min(0.38 * venue["radius"].max(), 6.0 * venue["pitch"]))
         centre += shift
         tie_mid += shift
     # A moon that was crossed in full fills with cyan from its heart over a few seconds and holds it.
@@ -389,7 +392,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Every LED: which moon it is in, if any ──────────────────────────────────────────────────────
     moon, rho = _nearest(venue, centre)
     rho /= np.float32(expansion)
-    inside = _ss((np.float32(1.0) - rho) * venue["crisp"][moon] + np.float32(0.5))
+    # Widen the penumbra as a phrase carries a moon across the strands.
+    crisp = venue["crisp"][moon] / np.float32(1.0 + 0.45 * swell)
+    inside = _ss((np.float32(1.0) - rho) * crisp + np.float32(0.5))
     fall = rho * rho
 
     # ── Colour: five warm hues, each turning toward red at its rim, on a wine ground that leans along the arrow ──
@@ -407,7 +412,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     ground *= (np.float32(1.0) - np.float32(_MOAT) * _ss((np.float32(1.5) - rho) * np.float32(3.0)))[:, None]
     lit = shade * body
     # A pale hot core in the inner half: a lit sphere, not a flat patch of colour.
-    lit += (lit.max(axis=1, keepdims=True) - lit) * (np.float32(0.5 + 0.04 * high) * _ss((np.float32(0.5) - rho) * np.float32(2.0)))[:, None]
+    core = _ss((np.float32(0.5 + 0.09 * treble) - rho) * np.float32(2.0))
+    lit += (lit.max(axis=1, keepdims=True) - lit) * (np.float32(0.5 + 0.04 * high) * core)[:, None]
     rgb = ground + (lit - ground) * inside[:, None]
 
     if sixth > 0.01:
@@ -458,8 +464,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             rgb[lit] = blend * (level / np.maximum(blend.max(axis=1), np.float32(1e-3)))[:, None]
 
     # Share light from the heart with the expanding rim to steady the room's overall brightness.
-    if beat:
-        rgb *= (np.float32(1.0) - np.float32(0.20 * beat + 0.24 * accent) * inside)[:, None]
+    if expansion > 1.0:
+        rgb *= (np.float32(1.0) - np.float32(1.0 - expansion ** -1.5) * inside)[:, None]
 
     # ── Dense-cluster damping and a clean dark floor ────────────────────────────────────────────────
     out = np.minimum(rgb * venue["gain255"], np.float32(255.0))

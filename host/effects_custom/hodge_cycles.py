@@ -350,7 +350,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Depth of every LED in every shaft, in shaft radii: 0 on the axis, 1 at the radius ──────────
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    axes, through, bound, hue = _axes(tt, topo, 0.12 * swell)
+    echo, tide, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
+    axes, through, bound, hue = _axes(tt, topo, 0.08 * swell + 0.04 * tide)
     radius = _GIRTH * topo["scale"] * (0.7 + 0.6 * girth)
     pts = topo["pts"]  # one row for each coordinate, so every step below runs along whole rows
     along = axes.astype(np.float32) @ pts - np.sum(through * axes, axis=1).astype(np.float32)[:, None]
@@ -369,6 +370,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     deepest = np.minimum.reduce([np.maximum.reduce(delta[4 * q : 4 * q + 4]) * np.float32(grown / max(bound[q], 1e-3)) for q in range(_QUADS)])
     # A bound shaft carries light out from its body: its bright core swells and thins in beads that run outward.
     bead = far * np.float32(1.0 / (_BEAD_LEN * radius)) - np.float32(math.fmod(tt / _BEAD_S, 1.0) + 0.16 * beat + 0.07 * treble)
+    # Let the impulse travel from the binding point out to the tip of each shaft.
+    bead -= far * np.float32(0.16 * (echo - beat) / (_REACH[1] * topo["scale"]))
     bead -= np.floor(bead) + np.float32(0.5)
     bead = 1.0 - 4.0 * bead * bead  # 1 at the neck of a bead, 0 between necks, and smooth where it wraps
     neck = _BEAD[0] + (_BEAD[1] - _BEAD[0]) * np.array(bound, dtype=np.float32)

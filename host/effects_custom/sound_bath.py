@@ -254,8 +254,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     centers = _CENTER + _ORBIT_A * np.cos(orbit)[:, None] + _ORBIT_B * np.sin(orbit)[:, None]
     rel = p[:, None, :] - centers[None, :, :]
     pulse, drift, treble = params.get("_music", (0.0, 0.0, 0.0))
+    echo, _, _ = params.get("_music_tail", (0.0, 0.0, 0.0))
     dist = np.sqrt(np.sum(rel * rel, axis=2))
+    # The bowl leads the two gongs, then their shared colour follows the sound.
     dist -= np.float32(0.09 * pulse)
+    dist[:, 1] += np.float32(0.035 * (pulse - echo))
+    dist[:, 2] += np.float32(0.070 * (pulse - echo))
     field = np.cos(dist[:, _INSTRUMENT] * _K[None, :] + (_SHELL_PHASE + _mod2pi(t64, _TRAVEL_RAD))[None, :])
     theta = np.arctan2(rel[:, :, 2], rel[:, :, 0]) + _mod2pi(t64, _TURN_RAD)[None, :]
     theta += np.float32(0.35 * drift + 0.12 * treble)
@@ -308,7 +312,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── 4. Colour: one rainbow of nested bowls. A ring pushes the hue outward along its crest ──
     flow = math.fmod(t64 / _HUE_SECONDS, 1.0)
     hue_dist = np.sqrt(np.sum(np.square(rel[:, 0, :] * _HUE_FLAT), axis=1))
-    hue_dist -= np.float32(0.04 * pulse)
+    hue_dist -= np.float32(0.04 * pulse + 0.025 * echo)
     rgb = _rainbow(hue_dist / np.float32(_HUE_SPAN) - np.float32(flow) - np.float32(_RING_PUSH * stroke) * np.minimum(ring, 1.0))
     rgb *= np.minimum(lum, np.float32(1.0))[:, None]
     rgb *= np.float32(level)
