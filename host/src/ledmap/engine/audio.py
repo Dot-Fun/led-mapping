@@ -197,7 +197,10 @@ class AudioReactive:
         # raising peak brightness. Limit the slope even when trim changes.
         motion = strength * (2 - strength)
         gains = (strength,) * 3 + (motion,) * 3
-        steps = (min(0.1, dt * 2.5),) * 3 + (min(0.1, dt * 3.5),) * 3
+        # At high strength a fixed slew limit flattens short kicks and delays their peak.
+        drive = max(0., (strength - 0.35) / 0.65)
+        beat_step = min(0.1 + 0.06 * drive, dt * (3.5 + 4.5 * drive))
+        steps = (min(0.1, dt * 2.5),) * 3 + (beat_step,) + (min(0.1, dt * 3.5),) * 2
         self.last_bands = tuple(max(old - step, min(old + step, gain * value))
                                 for old, value, gain, step in zip(self.last_bands, target, gains, steps))
         return self.last_bands

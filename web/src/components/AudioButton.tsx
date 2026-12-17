@@ -10,6 +10,7 @@ function draw(canvas: HTMLCanvasElement, history: Sample[], heard: number, trim:
   const mid = height / 2
   const cursor = mini ? width : width * 0.75
   const scale = width / (mini ? 0.72 : 2.4)
+  let pulse = 0
   ctx.clearRect(0, 0, width, height)
   ctx.fillStyle = '#fffbed33'
   ctx.fillRect(0, mid - 1, width, 2)
@@ -25,9 +26,13 @@ function draw(canvas: HTMLCanvasElement, history: Sample[], heard: number, trim:
     if (beat > 0) {
       ctx.fillStyle = '#e9cf77'
       ctx.fillRect(x - 1, 6, mini ? 3 : 4, height - 12)
+      // Hold for 50 ms at Speaker now, then fade before the next kick.
+      const age = heard - time
+      if (age >= 0 && age < 0.21) pulse = Math.min(1, (0.21 - age) / 0.16) ** 2
     }
   }
   if (mini) return
+  canvas.parentElement!.style.setProperty('--beat', pulse.toFixed(2))
   ctx.fillStyle = '#fffbed'
   ctx.fillRect(cursor - 2, 0, 4, height)
   ctx.fillStyle = '#63e3d5'

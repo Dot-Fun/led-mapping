@@ -75,9 +75,9 @@ Clicking the Dock icon probes localhost, your local Wi-Fi/LAN (via Bonjour `_led
 
 ### Audio Reactive (macOS 15 or later)
 
-Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then click **Audio** in the top bar and turn on **Audio Reactive**. Allow System Audio Recording for **StudioAudio** on that Mac. Play and pause music in VLC or any app using the default output. Studio follows the whole mix, including notifications. **Strength** starts at 35%. Each mode interprets the music in its own way, from expanding moons to bending waves. Silence lets the original animation continue.
+Run `./scripts/build-macos-audio.sh` on the Mac hosting Studio, then click **Audio** in the top bar and turn on **Audio Reactive**. Allow System Audio Recording for **StudioAudio** on that Mac. Play and pause music in VLC or any app using the default output. Studio follows the whole mix, including notifications. **Strength** starts at 35% for gentle movement. Turn it up for faster, wider movement on strong beats. Each mode interprets the music in its own way, from expanding moons to bending waves. Silence lets the original animation continue.
 
-The **Audio** button shows a live mini meter. Open it to see the sound scroll past a white **Speaker now** line. Gold marks detected beats. The dashed cyan **Light target** shows the intended timing after manual adjustment. It overlaps the white line at zero adjustment.
+The **Audio** button shows a live mini meter. Open it to see the sound scroll past a white **Speaker now** line. The graph’s border pulses gold as each detected beat crosses that line. The dashed cyan **Light target** shows the intended timing after manual adjustment. It overlaps the white line at zero adjustment.
 
 With music audible, click **Calibrate Sync** and allow microphone access for **StudioAudio**. Keep the music playing for eight seconds. **Re-sync** repeats the check whenever you want. Studio remembers each output’s timing and manual adjustment separately. Move **Fine adjustment** left for earlier lights or right for later lights. If the music is too quiet or repetitive for a reliable match, Studio keeps your previous calibration.
 

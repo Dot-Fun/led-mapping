@@ -819,6 +819,8 @@ kbd {
   overflow: hidden;
   border: 1px solid var(--df-border);
   background: #0d0b0a;
+  box-shadow: 0 0 0 2px rgb(233 207 119 / var(--beat, 0)),
+              0 0 14px rgb(233 207 119 / calc(0.45 * var(--beat, 0)));
 }
 .audio-scope canvas {
   display: block;

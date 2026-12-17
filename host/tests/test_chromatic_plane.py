@@ -156,6 +156,7 @@ def test_music_moves_moon_edges_at_fixed_time():
     wider = moons(0.5, 0.0)
     shifted = moons(0.0, 0.35)
     assert wider.sum() > rest.sum() + 0.03 * len(xyz)
+    assert moons(1.0, 0.0).sum() > wider.sum() + 0.03 * len(xyz)
     # Edges must both arrive and depart. A global gain would only do one of these.
     assert np.count_nonzero(rest & ~shifted) > 0.01 * len(xyz)
     assert np.count_nonzero(shifted & ~rest) > 0.01 * len(xyz)

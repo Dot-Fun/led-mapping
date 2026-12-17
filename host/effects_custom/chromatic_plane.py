@@ -360,7 +360,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The moons now, and what each remembers: a pair aligned in full keeps the sixth colour ───────
     beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
-    expansion = 1.0 + 0.16 * beat
+    accent = max(0.0, beat - 0.55)
+    expansion = 1.0 + 0.16 * beat + 0.24 * accent
     centre, place, full, lens, tie_mid, tie = _aligned(venue, tt, drift, expansion)
     if swell:
         # Slide the whole constellation together so a pair stays exactly one arrow apart.
@@ -458,7 +459,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # Share light from the heart with the expanding rim to steady the room's overall brightness.
     if beat:
-        rgb *= (np.float32(1.0) - np.float32(0.20 * beat) * inside)[:, None]
+        rgb *= (np.float32(1.0) - np.float32(0.20 * beat + 0.24 * accent) * inside)[:, None]
 
     # ── Dense-cluster damping and a clean dark floor ────────────────────────────────────────────────
     out = np.minimum(rgb * venue["gain255"], np.float32(255.0))

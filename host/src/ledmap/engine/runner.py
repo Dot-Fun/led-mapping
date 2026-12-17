@@ -27,7 +27,9 @@ SILENCE = (0.0, 0.0, 0.0)
 def _motion_scale(audio: tuple[float, ...]) -> float:
     # All modes, including imported shaders using only t or ctx.dt, ride the beat.
     beat = audio[3] if len(audio) == 6 else 0.
-    return 1.0 + 0.12 * audio[0] + 0.06 * audio[1] + 0.65 * beat
+    # Reserve the extra travel for the crest of strong hits.
+    accent = 3.5 * max(0., beat - 0.5) ** 1.5
+    return 1.0 + 0.12 * audio[0] + 0.06 * audio[1] + 0.65 * beat + accent
 
 
 class EffectEngine:
