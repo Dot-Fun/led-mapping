@@ -19,6 +19,7 @@ class ProjectStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self._summaries: dict[tuple[Path, int, int, int], dict[str, object]] = {}
 
     def project_path(self, name: str) -> Path:
         return self.root / _safe_name(name) / "project.json"
@@ -44,27 +45,32 @@ class ProjectStore:
         return p
 
     def list_projects(self) -> list[dict[str, object]]:
-        items: list[dict[str, object]] = []
+        # Re-parsing all scan observations on every Studio poll stalls the render thread.
+        current = {}
         for p in sorted(self.root.glob("*/project.json")):
             try:
+                stat = p.stat()
+                key = (p, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                if key in self._summaries:
+                    current[key] = self._summaries[key]
+                    continue
                 raw = json.loads(p.read_text())
                 m3d = raw.get("map_3d") or {}
-                items.append(
-                    {
-                        "name": raw.get("name", p.parent.name),
-                        "dir_name": p.parent.name,
-                        "locked": bool(raw.get("locked", False)),
-                        "rounds": len(raw.get("rounds", [])),
-                        "total_leds": m3d.get("total_leds") or len(raw.get("led_table", [])),
-                        "measured_count": m3d.get("measured_count", 0),
-                        "interpolated_count": m3d.get("interpolated_count", 0),
-                        "median_reproj_px": m3d.get("median_reproj_px", 0.0),
-                        "created_at": raw.get("created_at", 0),
-                    }
-                )
+                current[key] = {
+                    "name": raw.get("name", p.parent.name),
+                    "dir_name": p.parent.name,
+                    "locked": bool(raw.get("locked", False)),
+                    "rounds": len(raw.get("rounds", [])),
+                    "total_leds": m3d.get("total_leds") or len(raw.get("led_table", [])),
+                    "measured_count": m3d.get("measured_count", 0),
+                    "interpolated_count": m3d.get("interpolated_count", 0),
+                    "median_reproj_px": m3d.get("median_reproj_px", 0.0),
+                    "created_at": raw.get("created_at", 0),
+                }
             except Exception:
                 continue
-        return items
+        self._summaries = current
+        return [item.copy() for item in current.values()]
 
     def save(self, project: ProjectData) -> Path:
         path = self.project_path(project.name)

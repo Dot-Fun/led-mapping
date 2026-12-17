@@ -634,6 +634,23 @@ def test_pin_trim_analysis_ignores_far_tail_interpolated_noise():
     assert rep["buses"][0]["suggested_len"] == 200
 
 
+def test_project_poll_reuses_only_unchanged_files(tmp_path, monkeypatch):
+    from ledmap.storage import ProjectStore
+
+    store = ProjectStore(tmp_path)
+    scene = ProjectData(name="yard", created_at=1)
+    path = store.save(scene)
+    store.list_projects()[0]["locked"] = True
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "read_text", lambda *_: pytest.fail("read unchanged scene"))
+        assert store.list_projects()[0]["locked"] is False
+    scene.locked = True
+    store.save(scene)
+    assert store.list_projects()[0]["locked"] is True
+    path.unlink()
+    assert store.list_projects() == []
+
+
 def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from ledmap.api import server
@@ -698,7 +715,7 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
         server.state.studio_settings = orig_settings
 
 
-def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path):
+def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from ledmap.api import server
     from ledmap.models import ProjectData, ScanRound, StudioSettings
@@ -732,7 +749,13 @@ def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path):
         assert r_lock.json()["locked"] is True
 
         # Persisted in both GET /api/project and GET /api/projects
-        assert client.get("/api/project").json()["project"]["locked"] is True
+        response = client.get("/api/project")
+        assert response.json()["project"]["locked"] is True
+        assert client.get("/api/project").content == response.content
+        assert "led_table" in client.get("/api/project?full=true").json()["project"]
+        with monkeypatch.context() as patch:
+            patch.setattr(server.state, "scan_progress", {"step": 3})
+            assert client.get("/api/project").json()["scan_progress"] == {"step": 3}
         projs = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
         assert projs["locked-scene"]["locked"] is True
         assert projs["other-scene"]["locked"] is False
@@ -748,6 +771,7 @@ def test_scene_lock_blocks_scans_round_edits_and_delete(tmp_path):
         # Unlock restores normal round toggle & delete
         r_unlock = client.post("/api/projects/locked-scene/lock", json={"locked": False})
         assert r_unlock.status_code == 200
+        assert client.get("/api/project").json()["project"]["locked"] is False
         assert r_unlock.json()["locked"] is False
         assert client.post("/api/rounds/round_001/toggle", json={"enabled": False}).status_code == 200
         assert client.delete("/api/projects/locked-scene").status_code == 200

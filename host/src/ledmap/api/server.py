@@ -119,6 +119,7 @@ class AppState:
         self.project_rev: int = 1
         self._project_summary_cache_rev: int = -1
         self._project_summary_cache: dict[str, Any] | None = None
+        self.idle_project_json: bytes | None = None
         self._proxy_client = httpx.AsyncClient(timeout=10.0)
         self.https_port = 8443
         self.https_sidecar: HttpsSidecar | None = None
@@ -315,9 +316,10 @@ class AppState:
     def bump_project_rev(self) -> None:
         self.project_rev += 1
         self._project_summary_cache = None
+        self.idle_project_json = None
 
     def get_project_ui_summary(self) -> dict[str, Any]:
-        """Return a lean cached project payload for Studio UI polling (<50 KB vs 4+ MB raw).
+        """Return a lean cached project payload for Studio UI polling.
 
         Omits led_table, raw per-pixel 2D detection lists, and unmapped LED rows (none of which
         the Studio UI renders), while preserving exact detection counts, solved 3D points, cameras,
@@ -2022,12 +2024,19 @@ async def delete_project(name: str):
 
 @app.get("/api/project")
 async def get_active_project(full: bool = False):
-    return {
+    idle = not full and not state.scanning and state.scan_progress is None
+    if idle and state.idle_project_json is not None:
+        return Response(state.idle_project_json, media_type="application/json")
+    payload = {
         "project": state.project.model_dump() if full else state.get_project_ui_summary(),
         "project_rev": state.project_rev,
         "scanning": state.scanning,
         "scan_progress": state.scan_progress,
     }
+    if not idle:
+        return payload
+    state.idle_project_json = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+    return Response(state.idle_project_json, media_type="application/json")
 
 
 @app.post("/api/scan/start")
