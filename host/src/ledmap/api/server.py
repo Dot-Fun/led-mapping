@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -22,7 +23,7 @@ import qrcode
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ledmap.api.tls import HttpsSidecar
 from ledmap.api.webcam_page import render_webcam_html
@@ -40,6 +41,7 @@ from ledmap.cameras.manager import (
     CameraFleetManager,
     configured_public_origin as _configured_public_origin,
 )
+from ledmap.engine.acoustic import AcousticField
 from ledmap.engine.audio import AudioReactive
 from ledmap.engine.group_show import capture_led_ids_in_shape
 from ledmap.engine.runner import EffectEngine
@@ -47,6 +49,9 @@ from ledmap.mapping.calibration import calibrate_camera_from_frames, render_char
 from ledmap.mapping.reconstruct import solve_anchored_patch_3d, solve_multi_round_3d
 from ledmap.mapping.scanner import run_scan_round
 from ledmap.models import (
+    AcousticPoint,
+    AcousticSettings,
+    Microphone,
     GroupShape,
     LEDDescriptor,
     LEDGroup,
@@ -96,6 +101,8 @@ class AppState:
         self.studio_settings: StudioSettings = self.store.load_studio_settings()
         self.audio = AudioReactive(lambda: self.studio_settings, lambda: self.store.save_studio_settings(self.studio_settings))
         self.engine.audio_source = self.audio.sample
+        self.acoustic = AcousticField()
+        self.engine.acoustic_source = lambda: self.acoustic.snapshot
         if os.environ.get("LEDMAP_SIMULATION", "").strip().lower() in ("1", "true", "yes", "on"):
             self.studio_settings.simulation_mode = True
         self.project: ProjectData = self.store.load_last_active_or_default(self.studio_settings)
@@ -608,6 +615,7 @@ class AppState:
         # DDPStreamer, and Viewport3D; DDPStreamer already skips controllers absent from fx_ctrls.
         fx_table = list(self.project.led_table)
         scene_effects_dir = self.store.project_path(self.project.name).parent / "effects"
+        self.acoustic.configure(self.project, sim_mode)
         self.engine.set_scene(
             fx_ctrls,
             fx_table,
@@ -727,6 +735,22 @@ async def _daily_wled_reboot_loop() -> None:
         await asyncio.sleep(60.0)  # step past the hour so a clock correction cannot fire it twice
 
 
+async def _acoustic_loop():
+    while True:
+        start = time.monotonic()
+        field = state.acoustic
+        if state.project.acoustic.enabled and field.project is state.project:
+            try:
+                field.tick(start, 0. if field.simulation else state.audio.state()["level"])
+            except Exception:
+                field.snapshot = None
+                logging.exception("Acoustic processing failed")
+                field.error = "Processing interrupted. Retrying…"
+                await asyncio.sleep(1)
+                field.error = ""
+        await asyncio.sleep(max(.001, .04 - (time.monotonic() - start)))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
@@ -783,7 +807,11 @@ async def lifespan(_app: FastAPI):
             )
         except Exception:
             pass
+    acoustic_task = loop.create_task(_acoustic_loop(), name="acoustic-field")
     yield
+    acoustic_task.cancel()
+    await asyncio.gather(acoustic_task, return_exceptions=True)
+    state.acoustic.signal.close()
     await state.audio.stop()
     if reboot_task is not None:
         reboot_task.cancel()
@@ -2675,6 +2703,89 @@ async def export_map():
 
 # ── 3D Spatial Effect Engine ────────────────────────────────────────────────
 
+class AcousticPatch(BaseModel, extra="forbid"):
+    project: str
+    settings: dict[str, Any] = Field(default_factory=dict)
+    controller: str | None = None
+    microphone: dict[str, Any] = Field(default_factory=dict)
+
+
+class AcousticAction(BaseModel, extra="forbid", allow_inf_nan=False):
+    project: str
+    action: Literal["reset", "solo", "mark", "clear", "simulate"]
+    controller: str | None = None
+    point: AcousticPoint | None = None
+    kind: Literal["walk", "voice", "clap", "music"] = "walk"
+
+
+def _current_field(project: str, controller: str | None):
+    field = state.acoustic
+    if state.project.name != project or field.project is not state.project:
+        raise HTTPException(409, "Scene changed. Refresh the field.")
+    if controller is not None and controller not in field.pins and not any(c["id"] == controller for c in field.excluded):
+        raise HTTPException(404, "Unknown microphone")
+    return field
+
+
+@app.get("/api/acoustic")
+async def get_acoustic():
+    return state.acoustic.status()
+
+
+@app.patch("/api/acoustic")
+async def update_acoustic(req: AcousticPatch):
+    field = _current_field(req.project, req.controller)
+    if "microphones" in req.settings or "frame" in req.microphone or (req.microphone and not req.controller):
+        raise HTTPException(422, "Edit one registered microphone at a time.")
+    current = state.project.acoustic
+    try:
+        updated = AcousticSettings.model_validate({**current.model_dump(), **req.settings})
+        if req.controller:
+            mic = updated.microphones.get(req.controller, Microphone())
+            values = {**mic.model_dump(), **req.microphone}
+            if "point" in req.microphone:
+                if values["point"] is not None and not field.ids.size:
+                    raise HTTPException(409, "Solve a map before placing microphones.")
+                values["frame"] = field.frame
+            updated.microphones[req.controller] = Microphone.model_validate(values)
+            updated = AcousticSettings.model_validate(updated.model_dump())
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors()[0]["msg"]) from exc
+    state.store.save(state.project.model_copy(update={"acoustic": updated}))
+    state.project.acoustic = updated
+    field.configure(state.project, state.is_simulation_mode())
+    state.bump_project_rev()
+    return field.status()
+
+
+@app.post("/api/acoustic/calibrate")
+async def acoustic_action(req: AcousticAction):
+    field = _current_field(req.project, req.controller)
+    if not state.project.acoustic.enabled:
+        raise HTTPException(409, "Enable Acoustic Field first.")
+    if req.action == "reset":
+        field.signal.reset(req.controller)
+        field.recent.clear()
+    elif req.action == "solo":
+        if req.controller is not None and (req.controller not in field.pins or field.pins[req.controller]["muted"]):
+            raise HTTPException(409, "Select an installed, unmuted microphone.")
+        field.solo = req.controller
+        field.recent.clear()
+    elif req.action == "clear":
+        field.marks.clear()
+    else:
+        if req.point is None:
+            raise HTTPException(422, "Select a point on the map.")
+        try:
+            if req.action == "simulate":
+                field.simulate(*req.point)
+            else:
+                field.mark(time.monotonic(), *req.point, req.kind)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
 @app.get("/api/audio-reactive")
 async def get_audio_reactive():
     return state.audio.state()
@@ -3646,6 +3757,27 @@ async def _accept_studio_socket(ws: WebSocket) -> bool:
             return False
     await ws.accept()
     return True
+
+
+@app.websocket("/ws/acoustic")
+async def acoustic_visualization(ws: WebSocket, compact: bool = False):
+    if not await _accept_studio_socket(ws):
+        return
+    try:
+        while True:
+            status = state.acoustic.status()
+            if compact:
+                status["marks"] = []
+                status["mics"] = [{k: mic[k] for k in ("online", "activity")} for mic in status["mics"]]
+            await ws.send_json(status)
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=.1 if state.project.acoustic.enabled and not compact else 1.)
+            except TimeoutError:
+                continue
+            await ws.close(code=1008)
+            return
+    except (WebSocketDisconnect, OSError):
+        pass
 
 
 @app.websocket("/ws/audio")

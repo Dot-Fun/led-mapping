@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
+import type { AcousticOverlayProps } from '../acoustic'
+import { AcousticOverlay, type AcousticDraw } from './AcousticOverlay'
 import { pointInPolygon2D } from '../utils/groupGeometry'
 
 export interface PlaneEditorState {
@@ -23,6 +25,7 @@ export interface CaptureToolState {
 }
 
 interface Props {
+  acoustic?: AcousticOverlayProps
   map3d: Map3DResult | null
   liveRgbRef: React.MutableRefObject<Uint8Array | null>
   subscribeLiveRgb: (fn: (rgb: Uint8Array) => void) => () => void
@@ -76,6 +79,7 @@ function createLedSpriteTexture(): THREE.CanvasTexture {
 }
 
 export const Viewport3D: React.FC<Props> = React.memo(({
+  acoustic,
   map3d,
   liveRgbRef,
   subscribeLiveRgb,
@@ -94,6 +98,8 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   ledSize = 0.045,
   onCanvasReady,
 }) => {
+  const fieldDraw = useRef<AcousticDraw | null>(null)
+  const field = planeEditor?.visible || (captureTool && captureTool.mode !== 'orbit') ? undefined : acoustic
   const mountRef = useRef<HTMLDivElement | null>(null)
   const brushRingRef = useRef<HTMLDivElement | null>(null)
   const polySvgRef = useRef<SVGSVGElement | null>(null)
@@ -388,6 +394,10 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const renderTick = () => {
       raf = 0
+      if (fieldDraw.current) {
+        fieldDraw.current(renderer)
+        return
+      }
       controls.update()
       const haloActive = Boolean(selectHaloRef.current && selectHaloRef.current.visible)
       if (haloActive && selectHaloRef.current && cameraRef.current) {
@@ -903,7 +913,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const applyLiveRgbDirect = useRef<(rgb: Uint8Array) => void>(() => {})
   applyLiveRgbDirect.current = (rgb: Uint8Array) => {
     const pts = pointsRef.current
-    if (!pts || colorMode !== 'live') return
+    if (!pts || colorMode !== 'live' || fieldDraw.current) return
     if (captureToolRef.current && captureToolRef.current.mode !== 'orbit') return
     const colAttr = pts.geometry.getAttribute('color') as THREE.BufferAttribute
     const arr = colAttr.array as Float32Array
@@ -1037,7 +1047,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
     colAttr.needsUpdate = true
     requestRenderRef.current()
-  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool, nightMode])
+  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool, nightMode, !!field])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1067,8 +1077,17 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const polyActive = captureTool?.mode === 'poly_add' || captureTool?.mode === 'poly_erase'
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: 480, overflow: 'hidden' }}>
-      <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: 480 }} />
+    <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: field ? 0 : 480, overflow: 'hidden' }}>
+      <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: field ? 0 : 480 }} />
+
+      {field && (
+        <AcousticOverlay
+          field={field}
+          leds={map3d?.leds}
+          draw={fieldDraw}
+          requestRender={requestRenderRef}
+        />
+      )}
 
       <svg
         ref={polySvgRef}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FieldButton, FieldPanel, useField } from './components/AcousticField'
 import { AudioReactive } from './components/AudioReactive'
 import { AudioButton } from './components/AudioButton'
 import { CameraPreview } from './components/CameraPreview'
@@ -20,7 +21,7 @@ import type {
 } from './types'
 import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanStarted } from './utils/sound'
 
-type DrawerMode = 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed'
+type DrawerMode = 'field' | 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed'
 
 interface CmdItem {
   id: string
@@ -126,6 +127,8 @@ export default function App() {
   const [simulationMode, setSimulationMode] = useState(false)
   const [audioSettings, setAudioSettings] = useState<Partial<StudioSettings>>({})
   const audioEnabled = audioSettings.audio_enabled ?? false
+  const fieldOpen = drawer === 'field'
+  const field = useField(fieldOpen, project?.name)
   const audioScope = useRef<HTMLCanvasElement>(null)
   const drawerBody = useRef<HTMLDivElement>(null)
   const [nightMode, setNightMode] = useState(false)
@@ -841,7 +844,9 @@ export default function App() {
       }
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || cmdOpen) return
-      if (e.key === ' ') {
+      if (e.key === 'Escape' && fieldOpen) {
+        setDrawer('effects')
+      } else if (e.key === ' ' && tag !== 'BUTTON') {
         e.preventDefault()
         togglePlay()
       } else if (e.key.toLowerCase() === 's') {
@@ -864,7 +869,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, handleToggleShowCameras, qrOpen, scenesOpen, togglePlay, trimOpen])
+  }, [fieldOpen, cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, handleToggleShowCameras, qrOpen, scenesOpen, togglePlay, trimOpen])
 
   const loadInstallUrls = useCallback(async () => {
     setQrLoading(true)
@@ -1780,7 +1785,7 @@ export default function App() {
 
   return (
     <div
-      className="stage-root"
+      className={fieldOpen ? 'stage-root field-open' : 'stage-root'}
       onDragOver={handleStageDragOver}
       onDragLeave={handleStageDragLeave}
       onDrop={(ev) => void handleStageDrop(ev)}
@@ -1818,6 +1823,7 @@ export default function App() {
       {/* FULL-BLEED 3D STAGE */}
       <div className="stage-canvas">
         <Viewport3D
+          acoustic={field.overlay}
           map3d={map3d}
           liveRgbRef={liveRgbRef}
           subscribeLiveRgb={subscribeLiveRgb}
@@ -1825,12 +1831,12 @@ export default function App() {
           onSelectLed={handleSelectLed}
           selectedCameraViewId={selectedCamera?.view_id ?? null}
           onSelectCamera={handleSelectCamera}
-          showCameras={showCameras}
-          colorMode={colorMode}
+          showCameras={!fieldOpen && showCameras}
+          colorMode={fieldOpen ? 'live' : colorMode}
           offlineControllerIds={offlineControllerIds}
-          planeEditor={planeEditor}
+          planeEditor={fieldOpen ? undefined : planeEditor}
           onChangePlanes={handleViewportPlanesChange}
-          captureTool={captureTool}
+          captureTool={fieldOpen ? undefined : captureTool}
           onPaintLeds={handlePaintLeds}
           nightMode={nightMode}
           ledSize={ledSize}
@@ -1980,6 +1986,7 @@ export default function App() {
             <kbd>⌘K</kbd>
           </button>
         </div>
+        <FieldButton field={field} open={fieldOpen} onClick={() => setDrawer(fieldOpen ? 'effects' : 'field')} />
         <AudioButton enabled={audioEnabled} scope={audioScope} open={() => {
           setDrawer('effects')
           requestAnimationFrame(() => {
@@ -2011,7 +2018,7 @@ export default function App() {
       )}
 
       {/* COLLAPSIBLE BOTTOM-LEFT LIVE CAMERA PIP STRIP (auto-yields when Cams drawer is open to avoid duplicate MJPEG decoders) */}
-      {showPip && enabledCams.length > 0 && !pipPausedForFx && drawer !== 'cameras' && (
+      {!fieldOpen && showPip && enabledCams.length > 0 && !pipPausedForFx && drawer !== 'cameras' && (
         <div className="pip-tray">
           <div className="pip-header">
             <span>LIVE CAMERAS ({enabledCams.length})</span>
@@ -2035,7 +2042,7 @@ export default function App() {
       )}
 
       {/* SELECTED CAMERA SHOT FLOATING INSPECTOR CARD */}
-      {selectedCamera && (
+      {!fieldOpen && selectedCamera && (
         <div className="led-inspector">
           <div className="inspector-head">
             <strong>{selectedCamera.camera_name}</strong>
@@ -2062,7 +2069,7 @@ export default function App() {
       )}
 
       {/* SELECTED LED FLOATING INSPECTOR CARD */}
-      {selectedLed && (
+      {!fieldOpen && selectedLed && (
         <div className="led-inspector">
           <div className="inspector-head">
             <strong>LED #{selectedLed.global_id}</strong>
@@ -2097,12 +2104,23 @@ export default function App() {
                 {m === 'effects' ? '3D FX' : m === 'scan' ? 'Scan' : m === 'cameras' ? 'Cams' : 'WLED'}
               </button>
             ))}
+            {fieldOpen && effState?.running && <button className="field-stop" onClick={togglePlay}>Stop</button>}
             <button className="icon-btn" title="Collapse Panel" onClick={() => setDrawer('closed')}>⟩</button>
           </div>
 
-          <div className="drawer-body" ref={drawerBody}>
+          <div className="drawer-body" key={drawer} ref={drawerBody}>
+            {fieldOpen && <FieldPanel field={field} hasMap={Boolean(map3d?.leds.length)}
+              simulate={handleToggleSimulationMode} current={effState?.running ? effState.effect_id : undefined}
+              play={async id => {
+                const res = await apiPost('/api/effects/start', { effect_id: id, params: effects.find(e=>e.id===id)?.defaults })
+                setEffState(res.state)
+                void patchStudioSettings({ color_mode: 'live' })
+                field.setPreview(true)
+                field.setMode('inspect')
+              }} />}
             {drawer === 'effects' && (
               <>
+                <button className="field-entry" onClick={() => setDrawer('field')}>Acoustic Field <span>Sound map ›</span></button>
                 <AudioReactive
                   scope={audioScope}
                   settings={audioSettings}

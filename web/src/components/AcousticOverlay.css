@@ -1,0 +1,107 @@
+.acoustic-map {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+  user-select: none;
+}
+.acoustic-map:not([data-mode="inspect"]) { cursor: crosshair }
+.acoustic-map:focus-visible { outline: 1px solid var(--df-gold); outline-offset: -2px }
+.acoustic-axis {
+  position: absolute;
+  left: 16px;
+  top: 12px;
+  color: var(--df-text-soft);
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.acoustic-pin,
+.acoustic-mark,
+.acoustic-crosshair {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  translate: -50% -50%;
+  border-radius: 50%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--df-cream);
+  pointer-events: none;
+}
+.acoustic-pin {
+  width: 44px;
+  height: 44px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.acoustic-map .acoustic-pin:disabled { pointer-events: none; opacity: 1 }
+.acoustic-pin i {
+  width: 21px;
+  height: 21px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  background: var(--df-gold);
+  box-shadow: inset 0 0 0 4px var(--df-ground), 0 0 0 2px var(--df-ground);
+}
+.acoustic-pin[data-position="estimated"] i { border-style: dashed }
+.acoustic-pin[data-status="silent"] i { background: var(--df-ground); color: var(--df-text-muted) }
+.acoustic-pin span {
+  position: absolute;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--df-border-strong);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--df-gold);
+  background: #1a1613f5;
+}
+.acoustic-pin b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--df-cream) }
+.acoustic-pin[data-status="silent"] span { color: #c2b4a9 }
+.acoustic-pin:is(:hover, :focus-visible, [aria-pressed="true"]) { z-index: 1 }
+.acoustic-pin:is(:hover, :focus-visible, [aria-pressed="true"]) i {
+  border-color: var(--df-brand);
+  outline: 1px solid var(--df-cream);
+  outline-offset: 3px;
+}
+.acoustic-pin:is(:hover, :focus-visible, [aria-pressed="true"]) span { border-color: var(--df-brand) }
+.acoustic-mark {
+  width: 20px;
+  height: 20px;
+  background: var(--df-ground);
+  border: 1px solid currentColor;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--df-gold);
+}
+.acoustic-mark[data-result="heard"] { color: #89edbd }
+.acoustic-mark[data-result="missed"] { color: #ff8c74 }
+.acoustic-crosshair {
+  width: 22px;
+  height: 22px;
+  outline: 1px dashed var(--df-cream);
+  box-shadow: 0 0 0 2px var(--df-ground);
+}
+.acoustic-pin svg { position: absolute; overflow: visible; pointer-events: none; z-index: -1 }
+.acoustic-key {
+  position: absolute;
+  bottom: 10px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--df-text-soft);
+  white-space: pre;
+  pointer-events: none;
+}
+.acoustic-key i {
+  width: 68px;
+  height: 5px;
+  background: linear-gradient(90deg, #493f39, #c05421, #edac44, var(--df-cream));
+}
