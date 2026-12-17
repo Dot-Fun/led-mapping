@@ -54,6 +54,7 @@ End-to-end engineering and visual-craft loop for building timeless, viewer-legib
    - Default to tracked `host/effects_custom/<slug>.py` (`EFFECT_SPEC="custom:<slug>"`) for reusable modes.
    - Use gitignored `projects/<scene>/effects/<slug>.py` only when explicitly requested as scene-local, and pass its explicit absolute `.py` path to `EFFECT_SPEC` whenever `SCENE_JSON` lives in `<scratch>/project.json`.
    - Export `NAME`, `DESCRIPTION`, `DEFAULTS`, and `render(xyz, t, params, ctx=None)`.
+   - Give the music a role in the mode’s signature motion. Choose what moves and how it settles, such as a current widening on a beat or a veil folding with a swell. Use the smoothed [Audio Reactive signals](../../../docs/api-and-ui.md#audio-reactive). Studio already varies the clock. Keep the response gentle and avoid global flashes.
 3. **Baseline preview:** Run the parameterized array command template in [`references/beauty-gates.md`](references/beauty-gates.md) with `--check-gates`, then inspect all generated PNGs via `read_file` and check `metrics.json`.
 
 **Completion criterion:** Shader compiles cleanly on `SCENE_JSON` and emits baseline PNGs + `metrics.json`.
@@ -78,6 +79,7 @@ Read [`references/beauty-gates.md`](references/beauty-gates.md) for gate semanti
 ## Phase 4 — Tests, Hygiene & Worktree Commit
 
 1. **Lock in proven behavior (`host/tests/test_<slug>.py`):**
+   - Compare frames at the same phase and initial state with `_music` absent, zero, and active. Verify silent parity and visible spatial movement on a representative passage, then inspect the return to silence for jumps.
    - Because `scripts/` lacks `__init__.py`, add `REPO_ROOT / "scripts"` to `sys.path` (or load via `importlib`) inside tests to import `KPI_GATES` directly without duplicating thresholds.
    - For tracked `custom:<slug>` modes, test against synthetic `tmp_path` fixtures (so CI passes without gitignored `projects/`): discovery, `0`/`1`/`3`/zero-span/`ctx=None`, equal-bounds interior-swapped + reordered-LED + reassigned-controller `ctx.state` cache separation, `EffectEngine` integration (`effect_errors == {}`), `_float32` vs `uint8` + `low_dither_pct`, long-horizon `float64` continuity, render latency, and slider sweeps. (For gitignored `scene:<slug>`, verify locally by explicit `.py` path and guard repo tests with `pytest.mark.skipif` if local-only.)
 2. **Verify worktree host suite & hygiene:**
