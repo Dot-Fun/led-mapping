@@ -93,8 +93,19 @@ def test_audio_api_validation_and_missing_helper(tmp_path, monkeypatch):
         assert client.get("/api/audio-reactive").json()["status"] == "off"
         assert client.post("/api/settings", json={"audio_strength": 2}).status_code == 422
         assert client.post("/api/audio-reactive", json={"uid": "a", "trim_ms": -501}).status_code == 422
-        assert client.post("/api/audio-reactive", json={"uid": "a", "calibrate": True}).status_code == 409
+        assert client.post("/api/audio-reactive", json={"uid": "a", "calibrate": True},
+                           headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
+        assert client.post("/api/audio-reactive", json={"uid": "a", "trim_ms": 0}).status_code == 409
         assert client.post("/api/settings", json={"audio_enabled": True}).is_success
         assert client.get("/api/effects").json()["state"]["audio"]["status"] == "error"
         assert client.post("/api/settings", json={"audio_enabled": False}).is_success
         assert not server.state.store.load_studio_settings().audio_enabled
+
+
+async def test_delayed_output_plays_the_last_buffered_frames_after_capture_stops():
+    capture = audio.AudioReactive(StudioSettings, lambda: None)
+    await capture._event(route("bluetooth"))
+    capture.profile.measured_ms = 800
+    capture.history.extend([(10., (0.1, 0., 0.)), (10.1, (0.1, 0., 0.))])
+    assert capture.sample(10.75, 20)[0] == pytest.approx(0.035)
+    assert capture.sample(11., 20) == audio.SILENCE

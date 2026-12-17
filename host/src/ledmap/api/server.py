@@ -2668,7 +2668,11 @@ async def get_audio_reactive():
 
 
 @app.post("/api/audio-reactive")
-async def update_audio_reactive(req: AudioSyncRequest):
+async def update_audio_reactive(req: AudioSyncRequest, request: Request):
+    # The LAN camera listener shares this app. Use the socket, never forwarded headers.
+    listener = request.scope.get("server")
+    if req.calibrate and (not listener or listener[0] not in ("127.0.0.1", "::1")):
+        raise HTTPException(status_code=403, detail="Start microphone sync from local Studio or Tailscale Serve.")
     try:
         state.audio.update(req.uid, req.trim_ms, req.calibrate)
     except ValueError as exc:

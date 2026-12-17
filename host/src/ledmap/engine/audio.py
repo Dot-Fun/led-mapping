@@ -163,7 +163,7 @@ class AudioReactive:
             return SILENCE
         frames = tuple(self.history)
         target = SILENCE
-        if frames and now - frames[-1][0] < 0.25:
+        if frames:
             delay = self.profile.measured_ms
             if delay is None:
                 delay = self.latency_ms
@@ -174,7 +174,8 @@ class AudioReactive:
             if i < len(frames) and frames[i][0] == t:
                 target = frames[i][1]
             elif i == len(frames):
-                target = frames[-1][1]
+                if now - frames[-1][0] < 0.25:
+                    target = frames[-1][1]
             elif i:
                 a, left = frames[i - 1]
                 b, right = frames[i]
