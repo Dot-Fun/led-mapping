@@ -538,7 +538,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     head = level_of[ih]
     # The tail follows the circle itself and thins out over the drawn share of the loop.
     behind = np.mod((head_at - np.arctan2(v[live], u[live])) * sense, np.float32(1.0))
+    _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     run = np.minimum(behind / drawn, np.float32(1.0))
+    run -= run * (1.0 - run) * np.float32(0.14 * mid)
     it = np.minimum(np.sqrt(np.maximum(q2[live], np.float32(0.0))) / (np.float32(_LINE) * tube) * _LUT_SCALE, np.float32(_LUT_N - 1)).astype(np.intp)
     tail = level_of[it] * ((np.float32(1.0) - run) * (np.float32(1.0) - even) + even)
     tail *= np.clip((drawn - behind) * np.float32(5.0), 0.0, 1.0) * tail_gain * np.float32(_TAIL)

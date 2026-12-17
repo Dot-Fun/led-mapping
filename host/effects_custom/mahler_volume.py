@@ -440,7 +440,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     side = hko - hk * hko * k_inner
     # Skins: where the surface of a body crosses a wire, a short run at full drive in that body's own hue.
     # The outline of each body can be traced from strand to strand, also where it lies inside the other.
-    thin = np.float32(-1.0 / (0.04 + 0.6 * soft) ** 2)
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    thin = np.float32(-1.0 / ((0.04 + 0.6 * soft) * (1.0 + 0.09 * bass)) ** 2)
     skin_k, skin_ko = np.exp(np.square(g_k - _SKIN_AT) * thin), np.exp(np.square(g_ko - _SKIN_AT) * thin)
     level = np.maximum(level, np.maximum(skin_k, skin_ko))
 

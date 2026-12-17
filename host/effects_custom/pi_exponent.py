@@ -485,7 +485,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The star: white, with a wider hot corona while a great fraction seems to sit on it ──
     if star_amt > 0.01:
-        glow = geo["star"][:, None] + (geo["corona"][:, None] - geo["star"][:, None]) * at_star
+        _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        corona = at_star + (1.0 - at_star) * np.float32(0.09 * mid)
+        glow = geo["star"][:, None] + (geo["corona"][:, None] - geo["star"][:, None]) * corona
         rgb += (_WHITE + (_HOT - _WHITE) * at_star - rgb) * (glow * np.float32(min(1.0, 1.25 * star_amt)))
 
     # ── Dense-cluster damping and a clean dark floor ──

@@ -356,7 +356,8 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx=None) -> np.ndarray:
         gain = np.clip((f32(reach) - rho) * f32(1.0 / 0.5), 0.0, 1.0) * f32(w_lotus)
         if clear is not None:
             gain *= clear
-        v = gain * np.maximum(0.86 * body, rim)
+        _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        v = gain * np.maximum((0.86 + 0.035 * mid) * body, rim)
         mix = np.exp(-rho * f32(1.0 / 1.6))  # crown hue near the crown, violet far from it
         col = _lut(f32(night_hue + 0.07) + f32(heart_hue - night_hue - 0.07) * mix)
         col = col * (1.0 - rim)[:, None] + ROSE * rim[:, None]

@@ -488,7 +488,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── The unlock: the pearls stop and turn hot, and the lattice shows on every wire and starts to run ──
     heat = 0.0
     if after > 0.3:
-        grow = 0.35 + 0.65 * _ss(0.3, 2.6, after)
+        _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        grow = (0.35 + 0.65 * _ss(0.3, 2.6, after)) * (1.0 + 0.08 * mid)
         heat = heat_amt * _ss(0.3, 1.8, after) * (1.0 - _ss(_SLOT_S - 7.0, _SLOT_S - 4.5, tau))
         # The current keeps the beat of the last tick. Its hops are short, the rests between them close, and
         # the hops join into one glide.

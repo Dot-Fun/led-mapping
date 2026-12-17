@@ -272,7 +272,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         head_glow = np.exp(-((behind / 0.032) ** 2))
         in_tail = (behind >= 0.0) & (behind <= d_tail * 1.65)
         tail_u = np.clip(behind / d_tail, 0.0, 2.0)
-        tail_glow = np.where(in_tail, np.exp(-tail_u * 2.55), 0.0)
+        # Lengthen the luminous wake without changing the lifetime or spawning new stars.
+        bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        tail_glow = np.where(in_tail, np.exp(-tail_u * (2.55 - 0.25 * bass)), 0.0)
 
         # Hard bottom U-turn cut-off with a crisp soft fade right before the cut
         fade_band = 0.07
@@ -294,7 +296,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         #   mid wake (tail_u ~ 0.35): bright ice cyan (0.55, 0.92, 1.0)
         #   deep tail (tail_u ~ 1.0): rich winter glacier blue (0.04, 0.32, 0.95)
         whiteness = np.clip(head_glow * 1.15 + np.exp(-np.maximum(behind, 0.0) / (d_tail * 0.16)) * 0.55, 0.0, 1.0)
-        cyan_mix = np.exp(-np.maximum(behind, 0.0) / (d_tail * 0.52))
+        cyan_mix = np.exp(-np.maximum(behind, 0.0) / (d_tail * (0.52 + 0.05 * mid)))
 
         r_col = np.clip(intensity * (0.04 + 0.96 * whiteness) + spark * 0.85, 0.0, 1.0)
         g_col = np.clip(intensity * (0.22 + 0.52 * cyan_mix + 0.26 * whiteness) + spark * 0.95, 0.0, 1.0)

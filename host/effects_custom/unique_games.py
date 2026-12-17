@@ -312,6 +312,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # label. When the form settles, the field hardens from the heart outward ─────────────────────────
     tau = np.float32(0.8 * led) + np.float32(_SOFT * omega) * radius
     width = np.float32(_GLOW[0] * led) + np.float32(_GLOW[1] + _SOFT * omega) * radius
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    width *= np.float32(1.0 + 0.1 * bass)
     amp = sharp = np.float32(1.0)
     crest = None
     if length > 0.0 and doubt > 0.01 and age > -_DOUBT_S:

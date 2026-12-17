@@ -432,7 +432,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # which read olive on these LEDs.
     anchor = _HUE_EMBER + 6.0 * math.sin(_turn(tt, _period(9)) + 0.8 * math.sin(_turn(tt, _period(8), 0.3)))
     body2 = np.float32((_LUT - 1) / geo["body"] ** 2)
-    dye = np.float32(0.55 + 0.75 * wake_amt)  # the slider scales the wake between a faint and a full dye
+    _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    dye = np.float32(0.55 + (0.75 + 0.08 * mid) * wake_amt)  # the slider scales the wake between a faint and a full dye
     far = geo["far"]
     # Every LED shows one hue: the mean place on the arc of all the light that reaches it, weighted by the fourth
     # power of each level, so the brightest light decides and a handover still takes several frames. Mixing the

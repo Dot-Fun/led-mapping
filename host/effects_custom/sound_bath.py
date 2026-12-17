@@ -285,6 +285,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     wake = np.zeros(n, dtype=np.float32)
     stroke = strike_ctrl * float(strike_w)
     if stroke > 0.01:
+        bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        ring_width = _RING_WIDTH * (1.0 + 0.1 * bass)
         energy = np.bincount(_INSTRUMENT, weights=amp2, minlength=3)
         energy = (energy / (float(energy.max()) + 1e-6)).astype(np.float32)
         slot = math.floor(t64 / _STROKE_SECONDS)
@@ -296,8 +298,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             lift += attack * math.exp(-age / 5.0)
             gap = dist - np.float32(_RING_SPEED * age)
             fade = np.float32(attack * math.exp(-age / 9.0))
-            ring += (np.exp(-np.square(gap / _RING_WIDTH)) @ energy) * fade
-            wake += (np.exp(-np.square((gap + 0.25) / 0.35)) @ energy) * fade  # just behind the crest
+            ring += (np.exp(-np.square(gap / ring_width)) @ energy) * fade
+            wake += (np.exp(-np.square((gap + 0.25) / (0.35 + 0.03 * mid))) @ energy) * fade  # just behind the crest
         lum = lum * np.float32(1.0 - 0.32 * stroke + 0.20 * stroke * lift) + np.float32(stroke) * ring * (0.90 + 1.60 * lum)
 
     # ── 4. Colour: one rainbow of nested bowls. A ring pushes the hue outward along its crest ──

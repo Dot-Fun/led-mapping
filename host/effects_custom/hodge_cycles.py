@@ -389,8 +389,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # Outside the radius the ember sinks to a wide glow in the shaft's own hue, and the glow gives way to the ground.
     # Glow and ground are mixed as light, not led round the hue circle: a path round the circle would have to
     # choose a side, and it would jump each time the choice changed.
-    glow = ember * (1.0 - (1.0 - _GLOW / _EMBER) * _TO_GLOW[None])
-    lut = (crest + _TO_EMBER[None] * (glow - crest)) * (1.0 - _FAR[None]) + ground[None, None, :] * _FAR[None]
+    # Widen the light profile, leaving the beads and shaft crossings in place.
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    to_ember = _ss(0.72, 1.0 + 0.10 * bass, _x)[:, None] if bass else _TO_EMBER
+    glow = ember * (1.0 - (1.0 - _GLOW * (1.0 + 0.12 * mid) / _EMBER) * _TO_GLOW[None])
+    lut = (crest + to_ember[None] * (glow - crest)) * (1.0 - _FAR[None]) + ground[None, None, :] * _FAR[None]
     lut = lut.reshape(-1, 3)
     # Shaft i of each further quadruple takes the hue of shaft i + 1 of the one before, so equal hues do not run side by side.
     shade = (first + first // 4) % 4

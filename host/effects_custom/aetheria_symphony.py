@@ -568,6 +568,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     intensity = float(np.clip(params.get("intensity", 0.90), 0.10, 1.0))
     contrast = float(np.clip(params.get("contrast", 0.80), 0.0, 1.0))
     cascades_amt = float(np.clip(params.get("cascades", 0.82), 0.0, 1.0))
+    bass, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
     sparkle_amt = float(np.clip(params.get("sparkle", 0.58), 0.0, 1.0))
     act_offset = float(params.get("act_offset", 0.0))
 
@@ -629,7 +630,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
         # Soft broad golden water ripple radiating from Bell Tent moon-pool
         rip_r = ((t_eff * 0.085) % 1.0) * 1.15
-        rip = np.exp(-(((dist_pool - rip_r) / 0.14) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
+        rip = np.exp(-(((dist_pool - rip_r) / (0.14 + 0.014 * bass)) ** 2)) * np.sin(np.pi * np.clip(rip_r / 1.15, 0.0, 1.0))
         act_rgb += _C_GOLD * (rip[:, None] * 0.34)
 
         if len(ring_idxs) > 0:
@@ -674,8 +675,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         d2 = (x_n * 0.80 - z_n * 0.60) - (0.44 * np.cos(z_n * 1.8 + t_eff * 0.22) - 0.24 * np.sin(t_eff * 0.20))
         rays1 = 0.55 + 0.45 * (0.5 + 0.5 * np.sin(x_n * 2.6 - t_eff * 0.68)) ** 1.4
         rays2 = 0.55 + 0.45 * (0.5 + 0.5 * np.cos(z_n * 2.4 + t_eff * 0.56)) ** 1.4
-        sheet1 = np.exp(-((d1 / 0.42) ** 2)) * rays1
-        sheet2 = np.exp(-((d2 / 0.42) ** 2)) * rays2
+        width = 0.42 + 0.04 * mid
+        sheet1 = np.exp(-((d1 / width) ** 2)) * rays1
+        sheet2 = np.exp(-((d2 / width) ** 2)) * rays2
         curtain = np.clip(np.maximum(sheet1, sheet2 * 0.92), 0.0, 1.0)
 
         yc = np.clip(y01, 0.0, 1.15)
@@ -923,7 +925,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
             tip = np.exp(-((behind / 0.085) ** 2))
             in_wake = (behind >= 0.0) & (behind <= d_tail * 1.8)
             wake_u = np.clip(behind / np.maximum(0.10, d_tail), 0.0, 2.0)
-            wake = np.where(in_wake, np.exp(-wake_u * 2.0), 0.0)
+            wake = np.where(in_wake, np.exp(-wake_u * (2.0 - 0.2 * mid)), 0.0)
             p_int = np.where(d_on, np.maximum(tip * 0.95, wake * 0.78) * skirt_fade, 0.0)
             p_int *= (0.32 + 0.68 * cascades_amt) * (0.72 + 0.45 * w3)
 
@@ -953,7 +955,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     if sparkle_amt > 0.01:
         tw1 = 0.5 + 0.5 * np.sin(t_eff * st["star_freq"] + st["star_phase"])
         tw2 = 0.5 + 0.5 * np.cos(t_eff * (st["star_freq"] * 0.58) - st["star_phase"] * 1.4)
-        spark = (tw1 ** 6.0) * (tw2 ** 3.0) * st["star_gate"] * (0.25 + 0.45 * sparkle_amt)
+        spark = (tw1 ** (6.0 - 0.6 * high)) * (tw2 ** 3.0) * st["star_gate"] * (0.25 + 0.45 * sparkle_amt)
         rgb += _C_PEARL * spark[:, None]
 
     # ── Chroma-Preserving Tone Map, Smooth Gamma, & Anti-Dither Low-End Snap ─────────────────────

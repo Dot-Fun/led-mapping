@@ -146,6 +146,7 @@ class DDPStreamer:
             except OSError:
                 pass
         self._seq = 1
+        self.last_push_start = 0.0
         self._layout_sig: tuple | None = None
         self._prepared: list[_PreparedController] = []
         self._dither_err: np.ndarray | None = None
@@ -441,6 +442,7 @@ class DDPStreamer:
                                 return
 
         # Phase 2: Synchronized DDP_PUSH latch barrier (slowest WS2812B bus first)
+        self.last_push_start = time.perf_counter()
         push_spacing_s = (DDP_PUSH_SPACING_US * 1e-6) if pace_us > 0.0 else 0.0
         if sync_latch and frame_budget_s > 0.0 and len(active) > 1:
             elapsed_phase1 = time.perf_counter() - t_send_start

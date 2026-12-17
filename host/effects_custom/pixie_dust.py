@@ -344,6 +344,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── 2. Fairies: a white head races along a strand and leaves a trail of glitter ──────────
     gain = np.float32(min(1.0, 1.25 * fairy_ctrl))
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     quiet = float(_smoothstep(-4.0, -1.0, since) * (1.0 - _smoothstep(4.5, 7.0, since)))  # only the white lights fly
     present = _smoothstep(0.0, 0.16, np.float32(magic + 0.08) - _WAKE_AT) * gain * np.float32(1.0 - quiet)
     total_leds = int(topo["seg_cum"][-1])
@@ -385,7 +386,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
                 on_path = gain * ((along >= 0.0) & (along <= travel))
                 sl = slice(s0, s0 + length)
                 head[sl] += on_path * _bell(np.square(behind), np.float32(_SHOT_HEAD**2))
-                streak = np.power(np.clip(1.0 - behind / np.float32(_SHOT_TAIL), 0.0, 1.0), 1.3)
+                streak = np.power(np.clip(1.0 - behind / np.float32(_SHOT_TAIL * (1.0 + 0.10 * bass)), 0.0, 1.0), 1.3)
                 # The whole route stays drawn as a fading silver line after the head has passed.
                 passed = np.maximum(behind, 0.0) * np.float32(seconds / max(travel, 1.0))  # seconds ago
                 streak = np.maximum(streak, 0.22 * np.exp(-passed / np.float32(_SHOT_AFTERGLOW)))
@@ -422,7 +423,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         idx = np.flatnonzero(trail > 0.02)
         if len(idx) > 0:
             twinkle = _sparkle(t64, topo["fast_rate"][idx], topo["phase"][idx], topo["seed"][idx] + 2 * n, 0.20, keep=0.65)
-            silver[idx] += np.minimum(trail[idx], 1.0) * twinkle
+            silver[idx] += np.minimum(trail[idx] * np.float32(1.0 + 0.09 * mid), 1.0) * twinkle
         idx = np.flatnonzero(slow + everyday > 0.02)
         if len(idx) > 0:
             twinkle = _sparkle(t64, topo["slow_rate"][idx], topo["phase"][idx], topo["seed"][idx] + n, 0.22)

@@ -509,7 +509,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Light of the rooms ──────────────────────────────────────────────────────────────────────
     sett = settled.take(room)
     bead = _SWELL.take(((venue["bead"] - phase.take(room)) % np.float32(1.0) * np.float32(1023.0)).astype(np.intp)) * (np.float32(1.0) - np.float32(0.4) * sett)  # at rest the swells stand still, fainter
-    level = (np.float32(0.25) + np.float32(0.6) * bead) * (np.float32(lift) + np.float32(1.0 - lift) * sett) + sett * (np.float32(0.9) * glow)
+    bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
+    level = (np.float32(0.25) + np.float32(0.6 + 0.035 * high) * bead) * (np.float32(lift) + np.float32(1.0 - lift) * sett) + sett * (np.float32(0.9 + 0.06 * bass) * glow)
     level *= np.float32(1.0) + swell_room.take(room)  # a room swells once as it settles
     level = np.float32(_FLOOR) + (level * np.float32(scale) - np.float32(_FLOOR)) * inside
     hue = hue_room.take(room) + cur["lean"].take(room) * (bead * np.float32(1.0 - melt) * inside)  # a swell is a mark of a second hue on the wire

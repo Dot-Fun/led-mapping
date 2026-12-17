@@ -384,6 +384,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     wander = float(np.clip(params.get("wander", DEFAULTS["wander"]), 0.0, 1.5)) / 0.6
     night = _NIGHT * float(np.clip(params.get("glow", DEFAULTS["glow"]), 0.2, 1.0)) / 0.5  # how bright the ground is
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     tt = _EXTRAS.show_time(float(t))
     f32 = np.float32
 
@@ -410,7 +411,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     tint = f32(math.cos(slow)) * geo["cos"] + f32(math.sin(slow)) * geo["sin"]  # one wide arm with no edge
     hue = f32(_HUE_OPEN) + f32(_HUE_KNOWN - _HUE_OPEN) * known + f32(16.0) * tint
     front = np.exp(-np.square((reach * f32(_SPREAD_S) - f32(2.0)) * f32(1.0 / 1.6)))  # the edge of certainty, as it passes
-    rgb = _VIVID.take((hue * f32(4.0)).astype(np.intp) % 1440, axis=0) * (f32(night) * (1.0 + f32(0.2) * tint + f32(0.15) * front + f32(0.07) * (1.0 - known)))[:, None]
+    rgb = _VIVID.take((hue * f32(4.0)).astype(np.intp) % 1440, axis=0) * (f32(night) * (1.0 + f32(0.2 + 0.06 * mid) * tint + f32(0.15) * front + f32(0.07) * (1.0 - known)))[:, None]
 
     # ── Bodies: the pearls of this curve, and for a few seconds those of its neighbour in time ──
     casts = [c for c in (_cast(geo, j, tt, wander) for j in (k - 1, k, k + 1)) if c is not None]
@@ -463,7 +464,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
                 at = _spots(geo, loop + math.fmod(tt / _TURN_S, 1.0), loop + tilt + math.fmod(tt / _ROLL_S, 1.0))
                 at = (at / [1.0, _OBLATE, 1.0]).astype(f32)
                 d2 = geo["sq"][:, None] + np.einsum("ij,ij->i", at, at)[None, :] - f32(2.0) * (geo["pts"] @ at.T)
-                lit = _ease(1.0 - d2.min(axis=1) * f32(1.0 / (_THICK * geo["radius"]) ** 2)) * f32(_THREAD * hold)
+                radius = _THICK * geo["radius"] * (1.0 + 0.1 * bass)
+                lit = _ease(1.0 - d2.min(axis=1) * f32(1.0 / radius**2)) * f32(_THREAD * hold)
                 on = np.flatnonzero(lit > 0.0)
                 rgb[on] = np.maximum(rgb[on], _THREAD_RGB * lit[on, None])
         # The ground makes up what the bodies cannot, so the venue holds one level while they come and go.

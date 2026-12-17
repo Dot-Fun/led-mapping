@@ -439,8 +439,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     dash = beads(prob["flow"], 1.75, _QUICK)  # dashes that run toward the answer place from every side
     lively = np.float32(min(1.0, restless / 0.6))
     level = np.float32(0.12) + np.float32(0.12) * lively * quick + np.float32(0.14) * near
-    level += slack * (np.float32(0.22) + np.float32(0.4) * lively * comet - level)
-    level += taut * (np.float32(0.62) + np.float32(0.38) * dash - level)
+    _, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
+    level += slack * (np.float32(0.22) + np.float32(0.4 + 0.04 * mid) * lively * comet - level)
+    level += taut * (np.float32(0.62) + np.float32(0.38 + 0.025 * high) * dash - level)
     level = np.minimum(level * (np.float32(1.0) + np.float32(_SWELL) * swell.astype(np.float32)[part]), np.float32(1.0))
 
     drift = np.float32(5.0 * _drift(tt, 233.0, 0.2))  # the whole scheme drifts together

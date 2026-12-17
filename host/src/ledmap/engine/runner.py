@@ -21,11 +21,18 @@ from ledmap.wled.ddp import (
 )
 
 MODE_FADE_S = 2.0  # length of the dissolve into a newly started or hot-reloaded mode
+SILENCE = (0.0, 0.0, 0.0)
+
+
+def _motion_scale(audio: tuple[float, float, float]) -> float:
+    bass, mid, _ = audio
+    return 1.0 + 0.12 * bass + 0.06 * mid
 
 
 class EffectEngine:
     def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None, scene_effects_dir: Path | None = None) -> None:
         self.ddp = ddp
+        self.audio_source: Callable[[float, float], tuple[float, float, float]] | None = None
         self.custom_dir = custom_dir
         self.scene_effects_dir = scene_effects_dir
         self.scene_name: str = ""
@@ -260,6 +267,15 @@ class EffectEngine:
             masks_by_id=masks_by_id,
             groups=[dict(g) for g in groups] if groups is not None else list(self._ctx_template.groups),
         )
+        if len(ctx_xyz):
+            # Overlapping low, middle and high regions, along the widest axis for flat strips.
+            span = np.ptp(ctx_xyz, axis=0)
+            axis = 1 if span[1] > 0.05 * span.max() else int(span.argmax())
+            coord = ctx_xyz[:, axis]
+            h = (coord - coord.min()) / span[axis] if span[axis] else np.full_like(coord, 0.5)
+            ctx_template.audio_weights = 0.1 + 0.7 * np.column_stack(
+                ((1 - h) ** 2, 2 * h * (1 - h), h ** 2)
+            )
 
         sim_active = self.simulation_mode if simulation_mode is None else bool(simulation_mode)
         # Compute safe fleet-wide sync FPS ceiling & longest WS2812B bus latch time
@@ -432,6 +448,27 @@ class EffectEngine:
         if blackout and ctrls and not self.simulation_mode:
             self.ddp.blackout(ctrls)
 
+    def _sample_audio(
+        self, eid: str, params: dict[str, Any], latency_ms: float,
+        frozen: tuple[float, float, float] | None = None,
+    ) -> tuple[float, float, float]:
+        params.pop("_audio", None)
+        source = self.audio_source
+        if source is None or (eid == "plane_corridor" and params.get("preview_planes")):
+            return SILENCE
+        if eid == "group_show" and params.get("preview_group_id") and params.get("preview_mode") in ("planes", "paint"):
+            return SILENCE
+        try:
+            audio = frozen if frozen is not None else source(time.monotonic(), latency_ms)
+            if len(audio) != 3 or not all(0.0 <= band <= 1.0 for band in audio):
+                return SILENCE
+        except Exception:
+            # An unavailable capture service must never interrupt DDP.
+            return SILENCE
+        if any(audio):
+            params["_audio"] = audio
+        return audio
+
     def _invoke_effect(
         self,
         eff: dict[str, Any],
@@ -442,6 +479,7 @@ class EffectEngine:
         dt: float,
         all_effects: dict[str, dict[str, Any]] | None = None,
     ) -> np.ndarray:
+        audio = params.get("_audio")
         if eff.get("wants_ctx"):
             eid = str(eff["id"])
             st = self._effect_states.setdefault(eid, {})
@@ -460,8 +498,17 @@ class EffectEngine:
                 state=st,
                 dt=dt,
             )
-            return eff["fn"](pts, t, params, ctx)
-        return eff["fn"](pts, t, params)
+            rgb = eff["fn"](pts, t, params, ctx)
+        else:
+            rgb = eff["fn"](pts, t, params)
+        if audio is not None and ctx_template.audio_weights is not None:
+            # Lift midtones while rolling off highlights, preserving hue and exact black.
+            amount = ctx_template.audio_weights @ np.asarray(audio, dtype=np.float32)
+            peak = np.max(rgb, axis=1).astype(np.float32)
+            rgb = rgb * (1.0 + amount * (0.24 - (0.28 / 255.0) * peak))[:, None]
+            if not params.get("_float32"):
+                rgb = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+        return rgb
 
     def render_once(self, t: float, dt: float = 0.033) -> np.ndarray:
         with self._lock:
@@ -473,6 +520,7 @@ class EffectEngine:
             params = dict(self.params)
         if n == 0:
             return np.zeros((0, 3), dtype=np.uint8)
+        dt *= _motion_scale(self._sample_audio(eid, params, 0.0))
         effs = self._all_effects(force_custom=False)
         eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
         rgb = np.zeros((n, 3), dtype=np.uint8)
@@ -498,6 +546,8 @@ class EffectEngine:
         prev_fn: Any = None
         fade_from: np.ndarray | None = None
         fade_t0: float | None = None
+        audio = SILENCE
+        pre_push_ms = 0.0
 
         while not self._stop_evt.is_set():
             frame_start = time.perf_counter()
@@ -518,6 +568,7 @@ class EffectEngine:
                 sync_latch = self.sync_latch
                 mode_fade = self.mode_fade
                 sim_mode = self.simulation_mode
+                latch_ms = self._max_bus_latch_ms
                 paused = self._paused
                 step_dt = self._pending_step_dt
                 self._pending_step_dt = 0.0
@@ -526,6 +577,7 @@ class EffectEngine:
 
             if reset_req:
                 phase_t = 0.0
+                audio = SILENCE
 
             # Integrate continuous phase so dragging the Speed slider smoothly accelerates/decelerates
             # without phase-teleporting t * speed by dozens of seconds!
@@ -533,10 +585,10 @@ class EffectEngine:
                 speed_mult = float(params.get("speed", 1.0))
             except (TypeError, ValueError):
                 speed_mult = 1.0
-            if paused:
-                dt_scaled = step_dt * speed_mult
-            else:
-                dt_scaled = dt_phase * speed_mult
+            audio = self._sample_audio(
+                eid, params, 0.0 if sim_mode else pre_push_ms + latch_ms, audio if paused else None
+            )
+            dt_scaled = (step_dt if paused else dt_phase) * speed_mult * _motion_scale(audio)
             phase_t += dt_scaled
             render_params = dict(params)
             render_params["speed"] = 1.0
@@ -604,6 +656,10 @@ class EffectEngine:
                         dither=True,
                         bus_guard=not sync_fps,
                     )
+                    # First PUSH already includes shader, dither and packet preload time.
+                    push_start = getattr(self.ddp, "last_push_start", 0.0)
+                    if push_start >= frame_start:
+                        pre_push_ms += 0.1 * (min(period, push_start - frame_start) * 1000.0 - pre_push_ms)
 
                 # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected
                 has_ws = self._has_ws_clients

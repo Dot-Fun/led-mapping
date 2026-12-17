@@ -166,7 +166,16 @@ class SceneEffectSettings(BaseModel):
     running: bool = False
 
 
+class SpeakerSync(BaseModel):
+    measured_ms: float | None = None
+    calibrated_at: str | None = None
+    trim_ms: int = Field(default=0, ge=-500, le=500)
+
+
 class StudioSettings(BaseModel):
+    audio_enabled: bool = False
+    audio_strength: float = Field(default=0.35, ge=0, le=1)
+    audio_speakers: dict[str, SpeakerSync] = Field(default_factory=dict)
     active_project: str = "default"
     color_mode: Literal["live", "coverage", "controller"] = "live"
     show_cameras: bool = True

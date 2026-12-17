@@ -515,7 +515,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     d2_heart = np.sum(dh * dh, axis=1) + np.float32(1e-4)
     # Tight pinpoint diamond heart + rich high-chroma corona (never washes out midtones!)
     heart_core = np.exp(-d2_heart / np.float32(0.014)) * np.float32(heart_breath)
-    heart_corona = np.exp(-d2_heart / np.float32(0.068)) * np.float32(heart_breath)
+    bass, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
+    heart_corona = np.exp(-d2_heart / np.float32(0.068 + 0.01 * bass)) * np.float32(heart_breath)
 
     star_pos, star_lum, star_infall, star_col, shell_r, shell_env = _eval_protostars(
         t64, topo["ring_center_iso"]
@@ -558,7 +559,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     rift_veil = 1.0 - np.float32(0.92) * (canyon_mask * canyon_mask)
 
     # Wide, crisp JWST ionization cliff edging the dark dust rifts
-    u_cb = (canyon_mask - np.float32(0.40)) / np.float32(0.20)
+    u_cb = (canyon_mask - np.float32(0.40)) / np.float32(0.20 + 0.012 * mid)
     contour_band = np.exp(-(u_cb * u_cb))
     cliff_diff = np.clip(rho0 - rho_star, 0.0, 1.4)
     rim_cliff = np.clip(
@@ -609,7 +610,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── 5. Pinpoint Protostars, Masked 3D God-Rays & Concentric Planetary Shells ─────────────────
     if stars_ctrl > 0.01:
         core_glow = np.exp(-d2_stars / np.float32(0.009))
-        corona_glow = np.exp(-d2_stars / np.float32(0.036))
+        corona_glow = np.exp(-d2_stars / np.float32(0.036 + 0.003 * high))
 
         infall_w = (core_glow @ star_infall) * np.float32(1.15 * stars_ctrl)
         star_rgb = ((corona_glow * star_lum[None, :]) @ star_col) * np.float32(0.92 * stars_ctrl)

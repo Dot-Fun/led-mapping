@@ -311,6 +311,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     sharp = resolve if resolve > 0.004 else float(_ss(-0.9, 0.5, math.sin(_turn(tt, _BREATH_S))))
     share = int((0.22 - 0.12 * sharp) * (n - 1))  # this share of the wire lies inside the filter
     width = max(float(np.partition(across2, share)[share]), 0.004)
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    width *= 1.0 + 0.07 * bass
     answer = np.exp(across2 * np.float32(-0.69 / width))  # the proof's Gaussian weight: one half at the filter's edge
 
     # ── Beads: the crests of the plane wave, seen along the wires that answer ───────────────────

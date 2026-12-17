@@ -293,7 +293,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Slow scalars: how full the currents are, how much violet, how closely regions breathe together ──
     events, drawn = _events(tt, revelation, len(topo["site_idx"]))
+    bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
     full = 0.65 + 0.35 * _drift(tt, 233.0, 0.1)
+    full += (1.0 - full) * 0.22 * bass
     violet = min(0.9, counterfield * (0.3 + 0.5 * _drift(tt, 181.0, 0.4)))
     together = max(float(_ss(0.55, 0.95, _drift(tt, 127.0, 0.7))), drawn)
 
@@ -321,7 +323,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     edge = float(np.partition(pool, k)[k])  # the pools hold the smaller share of the venue
     side = _ss(edge + 0.12, edge - 0.12, pool)
     hi = np.where(aureate, _WAKE[ix], (side + (np.float32(indigo) - side) * _TAIL[ix]) * np.float32(255.0)).astype(np.intp)
-    rim = (np.float32(0.42) * _RIM[ix])[:, None]  # the rim of a current pales toward white
+    rim = (np.float32(0.42 + 0.04 * high) * _RIM[ix])[:, None]  # the rim of a current pales toward white
     rgb = (vivid.take(hi, axis=0) * (1.0 - rim) + rim) * level[:, None]
     # The night under a pool takes the counterfield hue and glows a little more, so a pool reads as a place.
     night = (_NIGHT + (vivid[255] * np.float32(1.5 * _NIGHT_LEVEL) - _NIGHT) * _RAMP[:, None]).astype(np.float32)

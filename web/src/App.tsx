@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AudioReactive } from './components/AudioReactive'
 import { CameraPreview } from './components/CameraPreview'
 import { DotfunLogo } from './components/DotfunLogo'
 import { Viewport3D, type CaptureToolMode, type CaptureToolState } from './components/Viewport3D'
@@ -122,6 +123,8 @@ export default function App() {
   const [settleMs, setSettleMs] = useState(110)
   const [diffusedRecovery, setDiffusedRecovery] = useState(false)
   const [simulationMode, setSimulationMode] = useState(false)
+  const [audioEnabled, setAudioEnabled] = useState(false)
+  const [audioStrength, setAudioStrength] = useState(0.35)
   const [nightMode, setNightMode] = useState(false)
   const [ledSize, setLedSize] = useState(0.045)
   const [recordingClip, setRecordingClip] = useState(false)
@@ -227,6 +230,8 @@ export default function App() {
     if (typeof s.walk_interval_sec === 'number') setWalkIntervalSec(s.walk_interval_sec)
     if (typeof s.diffused_recovery === 'boolean') setDiffusedRecovery(s.diffused_recovery)
     if (typeof s.simulation_mode === 'boolean') setSimulationMode(s.simulation_mode)
+    if (typeof s.audio_enabled === 'boolean') setAudioEnabled(s.audio_enabled)
+    if (typeof s.audio_strength === 'number') setAudioStrength(s.audio_strength)
   }, [])
 
   const patchStudioSettings = useCallback(
@@ -2087,6 +2092,12 @@ export default function App() {
           <div className="drawer-body">
             {drawer === 'effects' && (
               <>
+                <AudioReactive
+                  enabled={audioEnabled}
+                  strength={audioStrength}
+                  apiPost={apiPost}
+                  onSettings={applyStudioSettings}
+                />
                 <div className="card-block groups-studio-card">
                   <div className="groups-head">
                     <div className="section-label" style={{ marginBottom: 0 }}>

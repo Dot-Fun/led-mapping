@@ -287,7 +287,7 @@ def _sources(venue: dict[str, Any], tt: float, doubling: float) -> tuple[list[tu
     return [(win, win_rim, 1.0), (lose, lose_rim, doubling * (1.0 - _ease(_HOLD_G + 0.05, _GONE_G, psi)))], cut, here, away
 
 
-def _rings(s: np.ndarray, tau: float, width: float, blur: float, rose: float, lean: float, spectrum: float) -> tuple[np.ndarray, np.ndarray]:
+def _rings(s: np.ndarray, tau: float, width: float, blur: float, rose: float, lean: float, spectrum: float, bass: float) -> tuple[np.ndarray, np.ndarray]:
     """Colour (linear RGB at drive) and presence over the ground of one disc, for radius share s (1 is the rim).
 
     blur is how far (venue units) the disc moves in _BLUR_S. Rings narrower than about twice that run together.
@@ -343,7 +343,7 @@ def _rings(s: np.ndarray, tau: float, width: float, blur: float, rose: float, le
 
     flare = np.where((cell == 0) & divides, np.sin(np.pi * rho), 0.0) * (1.0 - grown) * _FLARE
     age = np.maximum(_INV_PHI ** (0.5 * np.maximum(generation - 1.0, 0.0)), 0.5)
-    body = _LEVEL_BODY + (_LEVEL_MOTHER - _LEVEL_BODY) * (1.0 - grown)
+    body = (_LEVEL_BODY + 0.035 * bass) + (_LEVEL_MOTHER - _LEVEL_BODY) * (1.0 - grown)
     peak = 1.0 - (1.0 - _LEVEL_FAR * age) * grown
     level = (body + flare) * (1.0 - nucleus) + nucleus * peak
     since = (tau - split) / rate - _SPLIT_S
@@ -357,14 +357,14 @@ def _rings(s: np.ndarray, tau: float, width: float, blur: float, rose: float, le
     return rgb.astype(np.float32), presence.astype(np.float32)
 
 
-def _paint(dist: np.ndarray, rim: float, blur: float, tau: float, rose: float, lean: float, spectrum: float) -> np.ndarray:
+def _paint(dist: np.ndarray, rim: float, blur: float, tau: float, rose: float, lean: float, spectrum: float, bass: float) -> np.ndarray:
     """One disc over the ground, at distance dist from its centre. The picture changes only along the radius, so it
     is drawn once along a line of radii and read off per strand. A moving disc is averaged over a span of radius
     as wide as its blur: no edge, of ring or of hue, crosses a strand faster than a frame can follow."""
     half = 0.5 * blur
     grid = np.linspace(0.0, float(dist.max()) + half + 1e-3, _GRID_N, dtype=np.float32)
     s = np.square(grid / np.float32(rim))  # share of the disc's area inside this radius: equal shares, equal rings
-    rgb, presence = _rings(s, tau, rim, blur, rose, lean, spectrum)
+    rgb, presence = _rings(s, tau, rim, blur, rose, lean, spectrum, bass)
     line = _GROUND_RGB * (1.0 - presence)[:, None] + rgb * presence[:, None]
     step = float(grid[1] - grid[0])
 
@@ -408,11 +408,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     t_b, t_a = max(tt - 0.05, start), min(tt + 0.05, start + _GEN_S - 1e-3)
     rate = max(0.0, float(params.get("speed", 1.0))) / (t_a - t_b)
     before, after = _sources(venue, t_b, doubling)[0], _sources(venue, t_a, doubling)[0]
+    bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
     scaled, paints = [], []
     for (centre, rim, weight), b, a in zip(copies, before, after):
         speed = (float(np.hypot(*(a[0] - b[0]))) + abs(a[1] - b[1])) * rate
         dist = np.hypot(plan[:, 0] - np.float32(centre[0]), plan[:, 1] - np.float32(centre[1]))
-        paints.append(_paint(dist, rim, speed * _BLUR_S, tau, rose, lean, spectrum))
+        paints.append(_paint(dist, rim, speed * _BLUR_S, tau, rose, lean, spectrum, bass))
         scaled.append((np.square(dist / np.float32(rim)), rim, weight))
     # Each strand belongs to the copy whose rim it sits deeper inside, and the seam between them is soft.
     (s_a, rim_a, _), (s_b, rim_b, weight_b) = scaled

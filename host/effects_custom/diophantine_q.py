@@ -460,7 +460,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         if 0.0 < since < _STAR_S:
             marks.append(topo["marks"][at])
             sinces.append(since)
+    _, _, high = params.get("_audio", (0.0, 0.0, 0.0))
     breath = np.float32(0.88 + 0.12 * math.sin(2.0 * math.pi * math.fmod(tt / (_PULSE_S * _PHI), 1.0)))
+    breath += (np.float32(1.0) - breath) * np.float32(0.25 * high)
     # Two stars can stand at one site. Each lays its light over what is there, the older first, so a new
     # star brightens shared LEDs only as fast as its own envelope rises.
     for (led, rung, drive), since in zip(marks[::-1], sinces[::-1]):

@@ -232,6 +232,9 @@ def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: An
 
         anim = str(grp.get("animation") or "icy_shooting_stars")
         g_params = dict(grp.get("params") or {})
+        g_params.pop("_audio", None)
+        if "_audio" in params:
+            g_params["_audio"] = params["_audio"]
         g_speed = float(g_params.get("speed", 1.0))
         g_bri = float(np.clip(grp.get("brightness", 1.0), 0.0, 1.0))
         dt_g = base_dt * max(0.05, g_speed)

@@ -420,10 +420,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         + np.sin(3.1 * x + 1.7 * z - 0.55 * t)
         + np.sin(-2.4 * x + 2.9 * z + 0.47 * t + 1.3)
     )
-    filament = 1.0 / (1.0 + 9.0 * wave * wave)
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    filament = 1.0 / (1.0 + (9.0 - 1.2 * bass) * wave * wave)
     # Moonlight runs slowly down each drape like water on silk.
     silk = np.where(st["canopy"], 0.5 + 0.5 * np.sin(9.0 * st["drop_s"] - 1.3 * t + st["drop_id"] * 1.7), 0.5)
-    moon_level = moonlight * (1.0 - 0.35 * lock) * (0.55 + 0.45 * y01) * (0.75 + 0.5 * silk)
+    moon_level = moonlight * (1.0 + 0.08 * mid) * (1.0 - 0.35 * lock) * (0.55 + 0.45 * y01) * (0.75 + 0.5 * silk)
     moon_tint = _C_DEEP_WATER + (_C_EMBER_GOLD * 0.05 - _C_DEEP_WATER * 0.2) * lock
     rgb += moon_level[:, None] * (moon_tint[None, :] + _C_CAUSTIC[None, :] * (0.32 * filament)[:, None])
 

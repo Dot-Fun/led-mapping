@@ -393,6 +393,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         # The hush collapses each curtain down onto its hem.
         reach = reach * (1.0 - np.float32(0.95) * hush)
     x = np.minimum(x / reach, 1.0)
+    bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    if bass:
+        x -= np.maximum(x - 0.22, 0.0) * (1.0 - x) * np.float32(0.23 * bass)
 
     # ── 2. Light and colour. Each arc breathes on its own phase and the rays make strands flare and
     # dim. Both only scale the light above the night level, so they never shift a hue. Both stay
@@ -431,7 +434,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         picked = _vhash01(topo["wire_id"] * 7919 + kt % 1_000_003) < (1.0 if shower else 0.25)
         ahead = topo["wire01"] - ((np.float32(tau_t) - topo["wire_delay"]) * np.float32(1.0 / 14.0) - np.float32(0.12))
         env = picked * np.float32(1.0 - _ss(28.0, 31.5, tau_t))
-        tail = np.exp(np.minimum(ahead, 0.0) * np.float32(1.0 / 0.07)) * _ss(0.08, 0.0, ahead) * (np.float32(0.85) * env)
+        tail = np.exp(np.minimum(ahead, 0.0) * np.float32(1.0 / (0.07 + 0.01 * mid))) * _ss(0.08, 0.0, ahead) * (np.float32(0.85) * env)
         # The tail lifts each LED toward full drive in its own hue, so it never mixes two colours.
         peak = np.maximum(rgb.max(axis=1), np.float32(1e-3))
         rgb *= (1.0 + tail * (1.0 / peak - 1.0))[:, None]

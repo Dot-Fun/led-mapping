@@ -525,6 +525,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     else:
         rgb = paint((_MIXES - 1) * block)
     if knots > 0.01:
+        bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
+        if bass:
+            knot *= np.float32(1.0 / (1.0 + 0.06 * bass))
         glow = (np.float32(min(1.0, knots / 0.6) * 0.95) * np.exp(-np.square(np.square(knot))))[:, None]  # a sharp-edged knot: white inside, little grey at its rim
         rgb += (_WHITE - rgb) * glow
 

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>co.dotfun.led-mapping-studio.audio</string>
+  <key>CFBundleName</key>
+  <string>StudioAudio</string>
+  <key>CFBundleExecutable</key>
+  <string>StudioAudio</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>15.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Studio measures the sound playing through your default output to animate your lights. No recordings are saved.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Studio uses your built-in microphone for eight seconds when you calibrate speaker delay. No recordings are saved.</string>
+</dict>
+</plist>

@@ -686,6 +686,7 @@ kbd {
   right: 14px;
   bottom: 78px;
   width: 358px;
+  max-width: calc(100vw - 28px);
   display: flex;
   flex-direction: column;
   border-radius: 15px;
@@ -763,6 +764,35 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.audio-reactive {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.audio-reactive .mini-btn,
+.audio-transport {
+  flex: none;
+}
+.audio-transport {
+  max-width: 40%;
+}
+.audio-reactive .tiny {
+  line-height: 1.5;
+}
+.audio-level {
+  height: 6px;
+  margin-top: -3px;
+  background: var(--df-border);
+  border-radius: 2px;
+  overflow: hidden;
+  mask-image: repeating-linear-gradient(to right, black 0 5px, transparent 5px 7px);
+}
+.audio-level > div {
+  height: 100%;
+  background: var(--df-gold);
+  transform-origin: left;
+  transition: transform 250ms linear;
 }
 .effect-grid {
   display: flex;
