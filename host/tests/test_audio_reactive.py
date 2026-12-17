@@ -8,6 +8,7 @@ from fastapi import WebSocketDisconnect
 
 from ledmap.api import server
 from ledmap.engine import audio
+from ledmap.engine.runner import _motion_scale
 from ledmap.models import StudioSettings
 from ledmap.storage import ProjectStore
 
@@ -116,6 +117,22 @@ async def test_delayed_output_plays_the_last_buffered_frames_after_capture_stops
     capture.history.extend([(10., (0.1, 0., 0., 0., 0., 0.)), (10.1, (0.1, 0., 0., 0., 0., 0.))])
     assert capture.sample(10.75, 20)[0] == pytest.approx(0.035)
     assert capture.sample(11., 20) == audio.SILENCE
+
+
+async def test_full_strength_kick_accelerates_smoothly_and_settles():
+    settings = StudioSettings(audio_strength=1)
+    capture = audio.AudioReactive(lambda: settings, lambda: None)
+    await capture._event(route("speaker"))
+    capture.profile.measured_ms = 300
+    for i in range(60):
+        bass = 0.1 if 10 <= i < 22 else 0.
+        await capture._event(dict(type="sample", t=i / 100, bass=bass, mid=0., high=0., level=bass))
+    frames = [capture.sample(i / 1000, 20) for i in range(300, 1201, 20)]
+    pulse = [frame[3] for frame in frames]
+    assert pulse[0] == pulse[-1] == 0 and max(pulse) > 0.9
+    assert max(abs(b - a) for a, b in zip(pulse, pulse[1:])) <= 0.16001
+    assert 2 < max(map(_motion_scale, frames)) < 3
+    assert _motion_scale(frames[-1]) == 1
 
 
 async def test_audio_trace_matches_light_attack_and_resets_on_route(monkeypatch):
