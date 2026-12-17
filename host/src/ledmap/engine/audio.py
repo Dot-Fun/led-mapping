@@ -16,7 +16,7 @@ from ledmap.models import SpeakerSync, StudioSettings
 ROOT = Path(__file__).resolve().parents[4]
 HELPER = ROOT / "macos-audio/.build/StudioAudio.app"
 LAUNCHER = ROOT / "scripts/run-macos-audio.sh"
-SILENCE = (0., 0., 0.)
+SILENCE = (0.,) * 6
 
 
 class AudioReactive:
@@ -33,6 +33,7 @@ class AudioReactive:
         self.profile = SpeakerSync()
         self.limited = False
         self.history = deque(maxlen=250)
+        self.trace = deque(maxlen=500)
         self.envelope = Envelope()
         self.output = deque(maxlen=1500)
         self.mic = []
@@ -42,10 +43,14 @@ class AudioReactive:
     def state(self):
         level = 0.
         if self.history and time.monotonic() - self.history[-1][0] < 0.3:
-            level = max(self.history[-1][1])
+            level = max(self.history[-1][1][:3])
         return dict(status=self.status, error=self.error, uid=self.uid, name=self.name,
                     transport=self.transport, level=level, latency_ms=self.latency_ms,
                     limited=self.limited, **self.profile.model_dump())
+
+    @property
+    def delay_ms(self) -> float:
+        return self.latency_ms if self.profile.measured_ms is None else self.profile.measured_ms
 
     async def set_enabled(self, enabled: bool):
         async with self._transition:
@@ -90,6 +95,7 @@ class AudioReactive:
         self.mic.clear()
         self.output.clear()
         self.history.clear()
+        self.trace.clear()
         self.envelope = Envelope()
         self.limited = False
 
@@ -139,7 +145,8 @@ class AudioReactive:
                 return
             self.output.append((t, event["level"]))
             bands = self.envelope.push(t, event["bass"], event["mid"], event["high"])
-            self.history.append((t, bands))
+            self.history.append((t, bands + self.envelope.motion))
+            self.trace.append((t, *self.envelope.trace))
         elif kind == "error":
             self._clear()
             self.status, self.error = "error", event["message"]
@@ -161,18 +168,15 @@ class AudioReactive:
                     self.mic.clear()
                     self.status = "listening"
 
-    def sample(self, now: float, light_ms: float) -> tuple[float, float, float]:
+    def sample(self, now: float, light_ms: float) -> tuple[float, ...]:
         """Read on the DDP thread without waiting for capture or calibration."""
         if not self.history and self.last_bands == SILENCE:
             return SILENCE
         frames = tuple(self.history)
         target = SILENCE
         if frames:
-            delay = self.profile.measured_ms
-            if delay is None:
-                delay = self.latency_ms
             # Align the envelope's attack with audible playback at the LED latch.
-            t = now - (delay + self.profile.trim_ms - light_ms - ENVELOPE_DELAY_MS) / 1000
+            t = now - (self.delay_ms + self.profile.trim_ms - light_ms - ENVELOPE_DELAY_MS) / 1000
             self.limited = t > frames[-1][0] + 0.02
             i = bisect_left(frames, (t,))
             if i < len(frames) and frames[i][0] == t:
@@ -187,8 +191,13 @@ class AudioReactive:
                 target = tuple(x + (y - x) * f for x, y in zip(left, right))
         # Bound changes on seeks, route changes, loss of input and live trim adjustments.
         strength = self.settings().audio_strength
-        step = min(0.1, max(0., now - self.last_frame) * 2.5)
+        dt = max(0., now - self.last_frame)
         self.last_frame = now
-        self.last_bands = tuple(max(old - step, min(old + step, strength * value))
-                                for old, value in zip(self.last_bands, target))
+        # Give motion more range than shading at moderate strength, without
+        # raising peak brightness. Limit the slope even when trim changes.
+        motion = strength * (2 - strength)
+        gains = (strength,) * 3 + (motion,) * 3
+        steps = (min(0.1, dt * 2.5),) * 3 + (min(0.1, dt * 3.5),) * 3
+        self.last_bands = tuple(max(old - step, min(old + step, gain * value))
+                                for old, value, gain, step in zip(self.last_bands, target, gains, steps))
         return self.last_bands

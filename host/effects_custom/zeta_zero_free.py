@@ -434,6 +434,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     alive.sort()
 
     _, mid, high = params.get("_audio", (0.0, 0.0, 0.0))
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     stars = []
     for _, slot, epoch, u in alive:
         q = _question(topo, slot, epoch)
@@ -451,6 +452,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         calm = 1.0 - fall
         grown = _s1(_U_BORN, _U_BORN + 0.17, u)
         r = q["radius"] * grown * (1.0 - (1.0 - _STRIP) * fall)
+        # Draw the shell towards its star on the downbeat. Leave the final collapse undisturbed.
+        r *= 1.0 - calm * (0.11 * kick + 0.08 * swell)
         ph = q["phase"]
         drift = [math.sin(_TWO_PI * math.fmod(tt / (8.0 * _PHI ** (a / 3.0)), 1.0) + ph[a]) + 0.6 * math.sin(_TWO_PI * math.fmod(tt / (13.0 * _PHI ** (a / 3.0)), 1.0) + ph[a + 3]) for a in range(3)]
         centre = np.array(drift, dtype=np.float32) * np.float32(0.2 * q["radius"] * calm * min(1.0, restless / 0.7))
@@ -520,7 +523,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         for direction, length, hue in ((1, q["runs"][0], own), (-1, q["runs"][1], other)):
             lasts = length / _COMET_V
             if flare > 0.0 and 0.0 < run < lasts:
-                at = _COMET_V * run
+                at = _COMET_V * run + 5.0 * treble
                 x = _COMET_J - (at - math.floor(at))  # LEDs ahead of the head
                 shape = np.where(x > 0.0, np.clip(1.0 - x / 11.0, 0.0, 1.0), np.exp(x / 16.0)) * (_s1(0.0, 0.8, run) * (1.0 - _s1(0.72 * lasts, lasts, run)) * min(1.0, flare / 0.7))
                 cidx = order[(q["o0"] + direction * (math.floor(at) + _COMET_J)) % n]

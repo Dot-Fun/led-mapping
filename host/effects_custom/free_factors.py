@@ -476,6 +476,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         threading.Thread(target=lambda rows=topo: [_row(rows, i) for i in range(_PHASES)], daemon=True).start()
 
     slot, into, u = _flow(tt)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    # Lean into the next fork on the beat without changing the painting schedule.
+    u += 0.065 * beat + 0.10 * swell
     k = math.floor(u)
     f = (u - k) * _PHASES
     i = min(int(f), _PHASES - 1)
@@ -526,8 +529,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         rgb = paint((_MIXES - 1) * block)
     if knots > 0.01:
         bass, _, _ = params.get("_audio", (0.0, 0.0, 0.0))
-        if bass:
-            knot *= np.float32(1.0 / (1.0 + 0.06 * bass))
+        if bass or treble:
+            knot *= np.float32(1.0 / (1.0 + 0.06 * bass + 0.24 * treble))
         glow = (np.float32(min(1.0, knots / 0.6) * 0.95) * np.exp(-np.square(np.square(knot))))[:, None]  # a sharp-edged knot: white inside, little grey at its rim
         rgb += (_WHITE - rgb) * glow
 

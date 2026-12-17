@@ -362,6 +362,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         return np.zeros((0, 3), dtype=np.float32 if as_f32 else np.uint8)
 
     pulse = float(np.clip(params.get("pulse", DEFAULTS["pulse"]), 0.0, 1.5))
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     tt = _EXTRAS.show_time(float(t) * max(0.0, float(params.get("speed", 1.0))))
     topo = _topology(xyz, ctx)
     dist, order, near = topo["dist"], topo["order"], topo["sorted"]
@@ -411,11 +412,14 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
                     edge += 0.04 * _s1(0.0, 1.0, since)  # a shrinking surface moves faster, so it is wider
                     radius = stop * (1.0 - _s1(1.0, _SHRINK_S, since))
                     fade *= 1.0 - _s1(_SHRINK_S - 1.0, _SHRINK_S, since)
+        # Swells widen the soft edge inward without moving a globe past its stopping point.
+        edge *= 1.0 + 0.9 * swell
         radius = max(radius, 1e-6)
         zone = min(0.6, max(0.10, edge / radius))
         # Pulse periods of the globes stand in golden-ratio powers to each other, so no two stay in step.
         every = _PULSE_S * _PHI ** (math.fmod((k - back) / _PHI, 1.0) % 1.0)
-        args = (hue, radius, zone, fade, turn, math.fmod(tt / every, 1.0), _PULSE_V * every * min(1.0, pulse / 0.6) if pulse > 0.01 else 0.0)
+        phase = math.fmod(tt / every, 1.0) + 0.24 * kick + 0.11 * treble
+        args = (hue, radius, zone, fade, turn, phase, _PULSE_V * every * min(1.0, pulse / 0.6) if pulse > 0.01 else 0.0)
         scale = np.float32((_LUT - 1.0) / radius)
         m = int(near[site].searchsorted(np.float32(radius)))
         if todo is None or m < len(todo):  # a small globe: its LEDs come sorted by distance

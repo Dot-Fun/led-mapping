@@ -304,6 +304,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     q2 = _pose(tt + 0.2)[0]
     dot = min(1.0, abs(q[0] * q2[0] + q[1] * q2[1] + q[2] * q2[2] + q[3] * q2[3]))
     omega = 2.0 * math.acos(dot) / 0.2
+    kick, swell, _ = params.get("_music", (0.0, 0.0, 0.0))
+    if kick or swell:
+        # The facets rock with the kick and lean with the phrase. Soften the moving pearl seams.
+        q = _qmul(_qaxis(0, 1, 0, 0.09 * kick), _qmul(_qaxis(1, 0, 0, 0.12 * swell), q))
+        omega += 0.16 * kick + 0.14 * swell
     d = topo["rel"] @ (_matrix(q) @ _CORNERS.T).astype(np.float32)  # (N, 4): nearness to each corner
 
     # ── Walls. Each wall has two widths. The hue changes inside a hairline (tau). Round the hairline

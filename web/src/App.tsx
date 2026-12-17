@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AudioReactive } from './components/AudioReactive'
+import { AudioButton } from './components/AudioButton'
 import { CameraPreview } from './components/CameraPreview'
 import { DotfunLogo } from './components/DotfunLogo'
 import { Viewport3D, type CaptureToolMode, type CaptureToolState } from './components/Viewport3D'
@@ -125,6 +126,8 @@ export default function App() {
   const [simulationMode, setSimulationMode] = useState(false)
   const [audioEnabled, setAudioEnabled] = useState(false)
   const [audioStrength, setAudioStrength] = useState(0.35)
+  const audioScope = useRef<HTMLCanvasElement>(null)
+  const drawerBody = useRef<HTMLDivElement>(null)
   const [nightMode, setNightMode] = useState(false)
   const [ledSize, setLedSize] = useState(0.045)
   const [recordingClip, setRecordingClip] = useState(false)
@@ -1977,6 +1980,14 @@ export default function App() {
             <kbd>⌘K</kbd>
           </button>
         </div>
+        <AudioButton enabled={audioEnabled} scope={audioScope} open={() => {
+          setDrawer('effects')
+          requestAnimationFrame(() => {
+            const body = drawerBody.current
+            if (body) body.scrollTop = 0
+            body?.querySelector<HTMLInputElement>('.audio-reactive input')?.focus({ preventScroll: true })
+          })
+        }} />
       </header>
 
       {/* TOAST / SCAN PROGRESS PILL */}
@@ -2089,10 +2100,11 @@ export default function App() {
             <button className="icon-btn" title="Collapse Panel" onClick={() => setDrawer('closed')}>⟩</button>
           </div>
 
-          <div className="drawer-body">
+          <div className="drawer-body" ref={drawerBody}>
             {drawer === 'effects' && (
               <>
                 <AudioReactive
+                  scope={audioScope}
                   enabled={audioEnabled}
                   strength={audioStrength}
                   apiPost={apiPost}

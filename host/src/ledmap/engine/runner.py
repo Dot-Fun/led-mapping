@@ -24,15 +24,16 @@ MODE_FADE_S = 2.0  # length of the dissolve into a newly started or hot-reloaded
 SILENCE = (0.0, 0.0, 0.0)
 
 
-def _motion_scale(audio: tuple[float, float, float]) -> float:
-    bass, mid, _ = audio
-    return 1.0 + 0.12 * bass + 0.06 * mid
+def _motion_scale(audio: tuple[float, ...]) -> float:
+    # All modes, including imported shaders using only t or ctx.dt, ride the beat.
+    beat = audio[3] if len(audio) == 6 else 0.
+    return 1.0 + 0.12 * audio[0] + 0.06 * audio[1] + 0.65 * beat
 
 
 class EffectEngine:
     def __init__(self, ddp: DDPStreamer, custom_dir: Path | None = None, scene_effects_dir: Path | None = None) -> None:
         self.ddp = ddp
-        self.audio_source: Callable[[float, float], tuple[float, float, float]] | None = None
+        self.audio_source: Callable[[float, float], tuple[float, ...]] | None = None
         self.custom_dir = custom_dir
         self.scene_effects_dir = scene_effects_dir
         self.scene_name: str = ""
@@ -452,9 +453,10 @@ class EffectEngine:
 
     def _sample_audio(
         self, eid: str, params: dict[str, Any], latency_ms: float,
-        frozen: tuple[float, float, float] | None = None,
-    ) -> tuple[float, float, float]:
+        frozen: tuple[float, ...] | None = None,
+    ) -> tuple[float, ...]:
         params.pop("_audio", None)
+        params.pop("_music", None)
         source = self.audio_source
         if source is None or (eid == "plane_corridor" and params.get("preview_planes")):
             return SILENCE
@@ -462,13 +464,15 @@ class EffectEngine:
             return SILENCE
         try:
             audio = frozen if frozen is not None else source(time.monotonic(), latency_ms)
-            if len(audio) != 3 or not all(0.0 <= band <= 1.0 for band in audio):
+            if len(audio) not in (3, 6) or not all(0.0 <= band <= 1.0 for band in audio):
                 return SILENCE
         except Exception:
             # An unavailable capture service must never interrupt DDP.
             return SILENCE
         if any(audio):
-            params["_audio"] = audio
+            params["_audio"] = audio[:3]
+            if len(audio) == 6:
+                params["_music"] = audio[3:]
         return audio
 
     def _invoke_effect(

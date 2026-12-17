@@ -430,7 +430,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── Depth of every piece, reduced in float64: months of uptime lose no precision ──
     span = _TEX["span"]
-    depth = np.mod(np.mod(geo["rate"] * tt, span) + geo["start"], span)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    # A fixed step in log depth pushes distant rings farther than those beside each star.
+    depth = np.mod(np.mod(geo["rate"] * tt, span) + geo["start"] + 0.155 * beat + 0.24 * swell, span)
     at = np.mod(depth.take(piece) - geo["ln_u"], span)  # the depth each LED shows: nearer the star is deeper
 
     # ── Warmth: how deep each LED sits in the Ford circle of a fraction on show ──
@@ -486,7 +488,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── The star: white, with a wider hot corona while a great fraction seems to sit on it ──
     if star_amt > 0.01:
         _, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
-        corona = at_star + (1.0 - at_star) * np.float32(0.09 * mid)
+        corona = at_star + (1.0 - at_star) * np.float32(0.09 * mid + 0.55 * treble)
         glow = geo["star"][:, None] + (geo["corona"][:, None] - geo["star"][:, None]) * corona
         rgb += (_WHITE + (_HOT - _WHITE) * at_star - rgb) * (glow * np.float32(min(1.0, 1.25 * star_amt)))
 

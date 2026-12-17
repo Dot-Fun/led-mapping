@@ -294,6 +294,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Slow scalars: how full the currents are, how much violet, how closely regions breathe together ──
     events, drawn = _events(tt, revelation, len(topo["site_idx"]))
     bass, _, high = params.get("_audio", (0.0, 0.0, 0.0))
+    beat, swell, sparkle = params.get("_music", (0.0, 0.0, 0.0))
     full = 0.65 + 0.35 * _drift(tt, 233.0, 0.1)
     full += (1.0 - full) * 0.22 * bass
     violet = min(0.9, counterfield * (0.3 + 0.5 * _drift(tt, 181.0, 0.4)))
@@ -303,6 +304,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     pool = _soft_min(tt, topo["pool_exp"], 163.0, 2.4)
     born = math.floor(tt / _WAVE_S)  # number of the current now leaving the wells
     u = np.float32(tt / _WAVE_S - born) - _soft_min(tt, topo["well_exp"], 199.0, 4.0)
+    # Push the current outward along the graph, keeping its crown and wake together.
+    u += np.float32(0.016 * beat + 0.060 * swell)
     crest = np.floor(u)  # 0 for the newest current, -1 for the one before it, and so on outward
     u -= crest
     ix = (u * np.float32(1023.0)).astype(np.intp)
@@ -339,6 +342,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         for site, age in events:
             idx, d = topo["site_idx"][site], topo["site_d"][site]
             grow = age / 8.5
+            grow += (0.28 * beat + 0.18 * sparkle) * grow * (1.0 - grow)
             front = np.float32(_RING_LEDS * (1.0 - (1.0 - grow) ** 1.5))  # quicker at first, then it settles
             thick = np.float32(0.12 * _RING_LEDS * (1.0 - _ss(0.5, 1.0, grow)))  # the ring thins as it slows
             # Edges stay soft while the ring is fast and sharpen as it slows. Gold at part strength is ochre,

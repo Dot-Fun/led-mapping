@@ -488,6 +488,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     lean = _TWO_PI * np.mod(tt / (89.0 * _PHI**seed) + 5.0 * seed, 1.0)
     tilt = 1.3 + 2.1 * seed + 0.6 * np.sin(_TWO_PI * np.mod(tt / (144.0 * _PHI**seed) + 3.0 * seed, 1.0))
     spin = _TWO_PI * np.mod(tt / num[:, 3] + num[:, 4], 1.0)
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    # Both rings hinge on the same diameter as their heads surge in opposite directions.
+    tilt += 0.34 * swell
     sl, cl, st, ct, ss_, cs = np.sin(lean), np.cos(lean), np.sin(tilt), np.cos(tilt), np.sin(spin), np.cos(spin)
     e1, e2 = np.stack([cl, 0.0 * cl, -sl], axis=-1), np.stack([ct * sl, -st, ct * cl], axis=-1)
     axis = np.stack([st * sl, ct, st * cl], axis=-1)  # the diameter the plane turns about
@@ -496,6 +499,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     centres, radius, tube = np.array([h[0] for h in rings]), num[:, 0], num[:, 1]
     going = _TWO_PI * np.mod(tt / num[:, 5] + num[:, 6], 1.0)  # where the head is, as an angle from the diameter
     sense = np.sign(num[:, 5])
+    going += sense * (0.36 * beat + 0.15 * treble)
     cg, sg = np.cos(going)[:, None], np.sin(going)[:, None]
     per = np.empty((27, len(rings)), dtype=np.float32)
     per[0:3] = centres.T

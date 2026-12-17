@@ -415,8 +415,9 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
 
     # ── Moonlit pool: rings spread from the Bell Tent and cross a drifting swell; filaments where they cancel ──
     x, z = pts[:, 0] + 0.35 * pts[:, 1], pts[:, 2] - 0.25 * pts[:, 1]
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     wave = (
-        np.sin(7.5 * st["halo_xz"] - 0.9 * t)
+        np.sin(7.5 * st["halo_xz"] - 0.9 * t - 0.8 * beat)
         + np.sin(3.1 * x + 1.7 * z - 0.55 * t)
         + np.sin(-2.4 * x + 2.9 * z + 0.47 * t + 1.3)
     )
@@ -440,7 +441,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     if len(lit):
         p_frac = np.mod(theta_r[lit], 2.0 * np.pi) / (2.0 * np.pi)
         drift = 0.09 * np.sin(st["drift_f"][lit] * t * 2.0 * np.pi + st["drift_p"][lit])
-        drift[:, 1] += 0.22 * np.minimum(p_frac, 0.22)  # J-stroke: compact lift while glowing
+        drift[:, 1] += 0.22 * np.minimum(p_frac, 0.22) + 0.06 * swell  # J-stroke: compact lift while glowing
         flies = st["homes"][lit] + drift
         rows = st["fly_rows"]
         fp = pts[rows]
@@ -464,7 +465,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         beads = np.exp(-(((st["art_u"][:, None] - pos[None, :]) / 0.014) ** 2)) ** 1.5
         fly_light[art] = (beads @ pulse[af])[:, None] * ((_C_FIREFLY * (1.0 - r) + _C_EMBER_GOLD * r) * 1.85)[None, :]
 
-    decay = np.float32(np.exp(-dt / (0.11 + 0.22 * lock)))
+    decay = np.float32(np.exp(-dt / (0.11 + 0.22 * lock + 0.09 * treble)))
     trail = np.maximum(st["trail"] * decay, fly_light)
     st["trail"] = trail
     # Synchronized flashes leave warm embers that fade over seconds, so the pauses glow instead of going black.

@@ -230,11 +230,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     star_tail: np.ndarray = st["star_tail"]
     rng: np.random.Generator = st["rng"]
 
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     visible_end = max(0.25, 1.0 - bottom_cut)
 
     # Advance active falling stars downward (head moves 0.0 -> visible_end + tail)
     if np.any(active):
-        head[active] += dt * 0.95 * star_speed[active]
+        head[active] += dt * 0.95 * star_speed[active] * (1.0 + 0.5 * beat)
         finished = active & (head > visible_end + tail_len * star_tail + 0.12)
         if np.any(finished):
             n_fin = int(np.sum(finished))
@@ -264,6 +265,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     if np.any(d_active):
         d_head = head[v_drops]
         d_tail = np.maximum(0.06, tail_len * star_tail[v_drops])
+
+        # Retract the extra wake before the star retires at its original cutoff.
+        remaining = np.clip((visible_end + d_tail - d_head) / d_tail, 0.0, 1.0)
+        d_tail *= 1.0 + remaining * (0.55 * swell + 0.4 * treble)
 
         # Distance behind the leading white tip: 0 at tip, positive along trailing wake
         behind = d_head - v_s

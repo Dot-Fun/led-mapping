@@ -378,14 +378,18 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         hush = np.float32(quiet) * (1.0 - _ss(0.45, 1.0, front - h))
 
     # ── 1. The hem field and the position of each LED inside its arc ────────────────────────────
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     phase = np.mod(tt * _W_FOLD + _O_FOLD, _TWO_PI).astype(np.float32)
+    phase[0] += np.float32(0.5 * swell)
     f0, f1 = topo["fold_p"]
     hem = np.sin(f0 + phase[0]) * np.float32(_A_FOLD[0] * amp) + np.sin(f1 + phase[1]) * np.float32(_A_FOLD[1] * amp)
     hem += np.float32(tilt * math.cos(theta)) * s + np.float32(tilt * math.sin(theta)) * topo["r"]
+    hem += np.float32(0.07 * beat)
     x = (h - hem) * np.float32(1.0 / arc) - np.float32(math.fmod(tt / _RISE_S, 1.0))
     arc_i = np.floor(x)
     x -= arc_i
     ray_phase = np.mod(tt * _W_RAY, _TWO_PI).astype(np.float32)
+    ray_phase[0] += np.float32(0.65 * treble)
     r0, r1 = topo["ray_p"]
     rays = np.sin(r0 - ray_phase[0]) + np.sin(r1 - ray_phase[1])
     reach = np.float32(0.84) + np.float32(0.10) * rays

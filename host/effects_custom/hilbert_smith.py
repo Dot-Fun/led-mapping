@@ -413,9 +413,12 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     flow = max(1.0 - _ss(0.0, 6.0, tau), _ss(1.0, 6.0, after))  # 0 while it counts, 1 while it flows
 
     # ── The swells: long waves that travel round the chain, always there, and the whole picture in the flow ──
+    kick, lift, treble = params.get("_music", (0.0, 0.0, 0.0))
     coef, coef2 = [], []
     for _, weight, period in _SWELLS:
         th, th2 = _turn(tt, period), _turn(tt, period / _PHI)  # the lift rides the same waves at its own speeds
+        th += 0.36 * kick + 0.90 * lift
+        th2 += 0.20 * kick + 0.60 * lift
         coef += [weight * math.cos(th), weight * math.sin(th)]
         coef2 += [weight * math.cos(th2), weight * math.sin(th2)]
     swell = np.asarray(coef, dtype=np.float32) @ geo["waves"]
@@ -496,6 +499,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         run = max(0.0, after - 2.4)
         beat = cyc["tick"][-1]
         shift = _GLIDE * (run - 0.6 * (1.0 - _ss(4.0, 16.0, run)) * beat / _TWO_PI * math.sin(_TWO_PI * run / beat))
+        shift += _LATTICE * (0.10 * kick + 0.24 * lift + 0.06 * treble)
         pitch = n / max(1, round(n / _PITCH))  # a whole number of pearls round the closed chain
         d = np.abs(np.mod(geo["at"] - np.float32(math.fmod(shift, pitch)), np.float32(pitch)) - np.float32(0.5 * pitch))
         # A pearl is longer on the crest of a swell, so the current itself rises and falls in long waves.

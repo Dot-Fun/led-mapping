@@ -309,12 +309,15 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     since = g - _CLIMAX  # seconds since the first white light launched
 
     # ── 1. Landscape: a ring of deep colour in shells that flow outward, lit by swirling arcs ──
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     turn = math.fmod(t64 * _TWO_PI / _ARM_TURN_SECONDS, _TWO_PI)
+    turn += 0.65 * swell
     arc_phase = (
         d * np.float32(_TWO_PI / _ARC_LEN)
         + 0.9 * axis * np.sin(2.0 * theta + 3.0 * d - np.float32(turn))
         - np.float32(math.fmod(t64 * _TWO_PI * _ARC_SPEED / _ARC_LEN, _TWO_PI))
     )
+    arc_phase -= np.float32(0.95 * beat)
     arc = _smoothstep(0.12, 0.88, 0.5 + 0.5 * np.cos(arc_phase))
     shimmer = np.prod(np.sin(p @ _K_SHIMMER.T + _mod2pi(t64, _F_SHIMMER)[None, :]), axis=1)
     lum = (np.float32(_GLOW_FLOOR) + np.float32(1.0 - _GLOW_FLOOR) * arc) * (1.0 + 0.18 * shimmer)
@@ -360,7 +363,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         behind = flown - (np.arange(length, dtype=np.float32) - np.float32(start)) * np.float32(dirn)  # LEDs behind her
         sl = slice(s0, s0 + length)
         head[sl] += shown * _bell(np.square(behind), np.float32(_FAIRY_HEAD**2))
-        wake_w = np.sqrt(np.clip(1.0 - behind / np.float32(_FAIRY_TRAIL), 0.0, 1.0))
+        wake_w = np.sqrt(np.clip(1.0 - behind / np.float32(_FAIRY_TRAIL * (1.0 + 0.8 * treble)), 0.0, 1.0))
         trail[sl] += shown * wake_w * ((behind > 0.0) & (behind <= flown))
         at = p[s0 + int(np.clip(round(start + dirn * flown), 0, length - 1))]
         off = p - at[None, :]

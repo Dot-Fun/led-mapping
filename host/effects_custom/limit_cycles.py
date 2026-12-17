@@ -528,7 +528,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     amp = np.concatenate([_amplitudes(topo, tt, wild, reach) if count else np.zeros(0), topo["fixed"]])
 
     # ── Beat: an oscillator on a cycle keeps that cycle's beat. Between two cycles it shows both, each fainter. ──
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    # The short cycles answer the high notes, longer ones lean into the phrase.
     beat = np.array([math.fmod(tt / s, 1.0) for s in _BEAT_S])
+    beat += 0.034 * kick + 0.03 * swell + 0.02 * (treble - swell) * (_BEAT_S[0] / _BEAT_S)
     k = np.clip(np.searchsorted(_TEETH, amp), 1, len(_TEETH) - 1)
     lean = _ss(0.2, 0.8, (amp - _TEETH[k - 1]) / (_TEETH[k] - _TEETH[k - 1]))
     lean = np.where(amp < 1.0, 0.0, lean)  # below the repelling cycle there is its beat, fading, and then rest

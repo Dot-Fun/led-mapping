@@ -486,9 +486,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     y01 = st["world_y01"]
 
     # ── Pass 1: Gossamer Celestial Silk Aurora Curtains (all N LEDs) ─────────────────────────────
-    w1 = np.sin(x_n * 2.15 + z_n * 1.45 - t * 0.42 + 0.7 * np.sin(y01 * 2.8 + t * 0.25))
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    w1 = np.sin(x_n * 2.15 + z_n * 1.45 - t * 0.42 - 0.8 * swell + 0.7 * np.sin(y01 * 2.8 + t * 0.25))
     w2 = np.cos(z_n * 2.55 - x_n * 1.25 + t * 0.31 + y01 * 2.2)
-    w3 = np.sin((x_n + z_n) * 3.1 - y01 * 3.6 + t * 0.54)
+    w3 = np.sin((x_n + z_n) * 3.1 - y01 * 3.6 + t * 0.54 + 0.8 * treble)
     silk = np.clip(0.5 + 0.5 * (0.48 * w1 + 0.32 * w2 + 0.20 * w3), 0.0, 1.0)
     bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
     silk_ribbon = silk ** (1.85 - 0.14 * mid)
@@ -511,7 +512,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     d_diff = dist_halo - wave_r
 
     # Sharp incandescent crest + trailing opalescent shimmer wake
-    crest = np.exp(-((d_diff / (0.105 + 0.009 * bass)) ** 2))
+    crest = np.exp(-((d_diff / (0.105 + 0.009 * bass + 0.07 * beat)) ** 2))
     wake = np.where((d_diff <= 0.0) & (d_diff > -0.58), np.exp(d_diff * 4.8), 0.0)
     wave_fade = np.maximum(0.0, np.sin(np.pi * np.clip(wave_phase / 0.94, 0.0, 1.0))) ** 0.55
     blessing_env = (crest * 0.95 + wake * 0.34) * wave_fade
@@ -523,7 +524,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
     if len(tent_idxs) > 0:
         theta = st["ring_theta"]
         # Twin counter-rotating golden-ivory halo arcs + gentle breathing pulse
-        arc1 = (0.5 + 0.5 * np.cos(2.0 * theta - t * 0.85)) ** 2.6
+        arc1 = (0.5 + 0.5 * np.cos(2.0 * theta - t * 0.85 - 0.75 * beat)) ** 2.6
         arc2 = (0.5 + 0.5 * np.cos(3.0 * theta + t * 0.55 + 1.1)) ** 3.2
         launch_pulse = np.exp(-((wave_phase / 0.14) ** 2))
         halo_val = 0.26 + 0.62 * arc1 + 0.34 * arc2 + 0.55 * launch_pulse
@@ -544,7 +545,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any) -> np.nd
         if np.any(f_active) and dt > 0.0:
             # Gentle gravity deceleration near bottom of the hanging curtain
             decel = np.clip(1.12 - 0.52 * f_pos[f_active], 0.38, 1.15)
-            f_pos[f_active] += dt * f_vel[f_active] * decel
+            f_pos[f_active] += dt * f_vel[f_active] * decel * (1.0 + 0.65 * beat)
             done = f_active & (f_pos > 1.05 + f_tail)
             if np.any(done):
                 n_done = int(np.sum(done))

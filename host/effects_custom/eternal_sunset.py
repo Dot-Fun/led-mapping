@@ -234,7 +234,10 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── 1. Ripple bands: u runs 0 -> 1 from the lower edge of one ripple to the next ────────────
     pc: np.ndarray = topo["pc"]
     warp = np.cos(pc @ _K_WARP.T + _mod2pi(t64, _F_WARP, _O_WARP)[None, :]) @ _U_WARP
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     fld = (pc + warp) @ _K_FIELD.T + _mod2pi(t64, _F_FIELD, _O_FIELD)[None, :]
+    fld[:, 0] -= np.float32(0.45 * beat)
+    fld[:, 1] += np.float32(0.7 * swell)
     rib = np.cos(fld[:, 1])
     macro = 0.55 * np.cos(fld[:, 2]) + 0.45 * np.cos(fld[:, 3])
     deck = _smoothstep(-0.60, 0.20, macro + np.float32((cover - 0.5) * 1.2))
@@ -279,7 +282,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     if ray_gain > 0.01:
         theta = np.arctan2(db, da)
         fan = 0.5 + 0.5 * np.cos(
-            7.0 * theta
+            7.0 * theta + np.float32(0.8 * treble)
             + np.float32(math.fmod(t64 * 0.11, _TWO_PI))
             + 1.3 * np.sin(2.0 * theta + np.float32(math.fmod(t64 * 0.07, _TWO_PI)))
         )

@@ -498,6 +498,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     back = np.float32(_BACK_S) * cur["stagger"]
     travelled = np.clip(np.float32(tau), back, np.float32(_GLIDE_S)) - back + cur["work"] * (np.float32(1.0) - (np.float32(1.0) - done) ** 3) * np.float32(1.0 / 3.0)
     phase = cur["offset"] + travelled * cur["rate"]
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    phase += np.float32(0.10 * kick + 0.07 * swell)
     since = np.float32(tau - _GLIDE_S) - cur["work"]
     settled = _ss(-1.5, 0.0, since)  # a room comes to rest over 1.5 beats, about a second
     if answer:
@@ -553,7 +555,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         on = np.flatnonzero((gate > 0.01) & (venue["lane"][idx] < 0.8 * sparks))
         if len(on):
             idx = idx[on]
-            q = ((venue["spark"][idx] - np.float32(math.fmod(tt * _SPARK_V / _SPARK_LEDS, 1.0))) % np.float32(1.0) * np.float32(1023.0)).astype(np.intp)
+            spark = math.fmod(tt * _SPARK_V / _SPARK_LEDS, 1.0) + 0.04 * treble
+            q = ((venue["spark"][idx] - np.float32(spark)) % np.float32(1.0) * np.float32(1023.0)).astype(np.intp)
             _overlay(rgb, idx, *_paint(_SPARK, q, cur, gate[on] * links["edge"][on] * venue["open"][idx]))
 
     # ── The answer: the accent runs every wire at once, spreading from the heart ────────────────
@@ -566,7 +569,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             gate = np.ones(n, dtype=np.float32)
         idx = np.flatnonzero(gate > 0.01)
         if len(idx):
-            along = venue["run"][idx] - math.fmod(tt * _RUN_V / _RUN_LEDS, 1024.0)
+            along = venue["run"][idx] - (math.fmod(tt * _RUN_V / _RUN_LEDS, 1024.0) + 0.05 * kick + 0.03 * treble)
             train = np.floor(along)
             q = ((along - train) * 1023.0).astype(np.intp)
             cover = gate[idx] * venue["open"][idx]

@@ -479,6 +479,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         topo["ref"] = (xyz, ids)
 
     # ── Which computation is running, and how far each of its eddies has turned ──────────────────────
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
     slot = math.floor(tt / _SLOT_S)
     ts = tt - slot * _SLOT_S  # float64: months of uptime lose no precision
     comps = _core(slot)
@@ -513,7 +514,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         at *= g["inv_r2"]
         np.minimum(at, f32(_LUT - 1), out=at)  # outside the ball: the last entry, which turns nothing
         at = at.astype(np.intp)
-        ang = (-turned[j] * creep) * g["turn"]
+        ang = (-turned[j] * (creep + 0.032 * swell * settled)) * g["turn"]
         ca, sa = np.cos(ang).astype(f32)[at], np.sin(ang).astype(f32)[at]
         across = g["cross"] @ v
         y = v * ca + across * sa + g["axis"] * ((g["axis_row"] @ v) * (f32(1.0) - ca)) + g["c"]
@@ -552,7 +553,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     mix = _ease((ts - comp["start"]) / (comp["plain"][0][0] - comp["start"]))  # re-inked before the first eddy turns
     # Fresh ink spreads its rings outward from each home, by less than one ring, into this computation's pattern.
     phase = before["phase"] + mix * ((comp["phase"] - before["phase"]) % (2.0 * math.pi))
-    ring = np.cos(np.sqrt(np.maximum(nearest, f32(0.0))) * f32(2.0 * math.pi / (_RING * topo["size"])) - f32(phase))
+    ring = np.cos(np.sqrt(np.maximum(nearest, f32(0.0))) * f32(2.0 * math.pi / (_RING * topo["size"])) - f32(phase + 1.45 * kick))
     ring *= ((before["cores"] + mix * (comp["cores"] - before["cores"])).astype(f32) @ w) * crisp
     breath = 3.0 * math.sin(2.0 * math.pi * math.fmod(tt / 89.0, 1.0)) + 2.0 * math.sin(2.0 * math.pi * math.fmod(tt / (89.0 * _PHI), 1.0))
     inks = before["hues"] + mix * (comp["hues"] - before["hues"]) + breath
@@ -577,7 +578,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
             phase = rate * (ts - comp["start"])
         else:
             phase = rate * (comp["fwd_end"] - comp["start"]) - back_total * (ts - comp["fwd_end"]) / (comp["end"] - comp["fwd_end"])
-        pulse = np.cos(f32(2.0 * math.pi) * (topo["shell"] + f32(math.fmod(phase, 1.0))))
+        pulse = np.cos(f32(2.0 * math.pi) * (topo["shell"] + f32(math.fmod(phase, 1.0) + 0.12 * kick + 0.06 * treble)))
         pulse = np.square(np.square(f32(0.5) + f32(0.5) * pulse))
         pulse *= topo["outer"]
         level += f32(0.6 * beat) * pulse  # the beats light the dark outlying wires as they pass
@@ -606,7 +607,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
 
     # ── The drop: a gold ball with a short wake, carried by the exact motion ─────────────────────────
     if drop > 0.01:
-        radius = (0.6 + 0.57 * drop) * topo["drop_r"]
+        radius = (0.6 + 0.57 * drop) * topo["drop_r"] * (1.0 + 0.22 * kick)
         trail = [_drop_at(topo, comp, gates, ts - 0.17 * j).astype(f32)[:, None] for j in range(5)]
         speed = float(np.linalg.norm(trail[0] - trail[1])) / 0.17
         soft = max(0.4 * radius, 0.3 * speed)  # a soft edge, wider when fast, so no LED switches in one frame

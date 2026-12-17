@@ -16,6 +16,7 @@ interface AudioStatus {
 }
 
 interface Props {
+  scope: React.RefObject<HTMLCanvasElement>
   enabled: boolean
   strength: number
   apiPost: {
@@ -60,7 +61,7 @@ function AudioSlider({ label, value, trim = false, disabled, save }: {
   )
 }
 
-export function AudioReactive({ enabled, strength, apiPost, onSettings }: Props) {
+export function AudioReactive({ scope, enabled, strength, apiPost, onSettings }: Props) {
   const [audio, setAudio] = useState<AudioStatus | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -122,6 +123,7 @@ export function AudioReactive({ enabled, strength, apiPost, onSettings }: Props)
         <strong>Audio Reactive</strong>
         <span className="tiny muted">All modes</span>
       </label>
+      <div className="tiny muted">Play music in any app on the host Mac. Studio follows its default output.</div>
       {enabled && !offline && (
         <>
           {hasOutput ? (
@@ -130,8 +132,14 @@ export function AudioReactive({ enabled, strength, apiPost, onSettings }: Props)
                 <strong>{audio.name}</strong>
                 <span className="tiny muted audio-transport">{audio.transport}</span>
               </div>
-              <div className="audio-level" role="meter" aria-label="Output signal" aria-valuenow={Math.round(audio.level * 100)}>
-                <div style={{ transform: `scaleX(${audio.level})` }} />
+              <div className="audio-scope">
+                <canvas ref={scope} width={600} height={144} role="meter" aria-label="Output signal"
+                  aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(audio.level * 100)} />
+                <div className="tiny groups-head">
+                  <span className="audio-beat">● Beat</span>
+                  <span>│ Speaker now</span>
+                  <span className="audio-lights">┊ Light target {audio.trim_ms > 0 ? '+' : ''}{audio.trim_ms} ms</span>
+                </div>
               </div>
             </>
           ) : !warning && <span role="status">Connecting to the default output. Allow System Audio Recording on the host Mac if prompted.</span>}
@@ -157,7 +165,7 @@ export function AudioReactive({ enabled, strength, apiPost, onSettings }: Props)
               <div className="tiny muted" role="status">
                 {calibrating
                   ? 'Keep the music playing while the Mac listens…'
-                  : 'Play music through the speaker. Sync uses the host Mac’s microphone for a few seconds.'}
+                  : 'Sync listens through the Mac’s microphone for 8 seconds while music plays.'}
               </div>
               <AudioSlider key={audio.uid} label="Fine adjustment" trim disabled={calibrating}
                 value={audio.trim_ms} save={(trim_ms) => update({ trim_ms })} />

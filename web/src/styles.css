@@ -229,7 +229,11 @@ a:focus-visible {
 .bento-strip {
   display: flex;
   gap: 8px;
-  flex-wrap: wrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.bento-strip > * {
+  flex: none;
 }
 .kpi-chip {
   position: relative;
@@ -780,19 +784,98 @@ kbd {
 .audio-reactive .tiny {
   line-height: 1.5;
 }
-.audio-level {
-  height: 6px;
-  margin-top: -3px;
-  background: var(--df-border);
-  border-radius: 2px;
-  overflow: hidden;
-  mask-image: repeating-linear-gradient(to right, black 0 5px, transparent 5px 7px);
+.hud-audio {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px;
+  height: 40px;
+  border: 1px solid var(--df-border-strong);
+  border-radius: 11px;
+  background: var(--df-surface-solid);
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--df-cream);
+  cursor: pointer;
 }
-.audio-level > div {
-  height: 100%;
-  background: var(--df-gold);
-  transform-origin: left;
-  transition: transform 250ms linear;
+.hud-audio span {
+  color: var(--df-text-muted);
+}
+.hud-audio.enabled {
+  color: var(--df-gold);
+  border-color: rgba(233, 207, 119, 0.46);
+}
+.hud-audio:hover {
+  border-color: var(--df-gold);
+}
+.hud-audio canvas {
+  width: 50px;
+  height: 20px;
+}
+.audio-scope {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--df-border);
+  background: #0d0b0a;
+}
+.audio-scope canvas {
+  display: block;
+  width: 100%;
+  height: 72px;
+  background: repeating-linear-gradient(to right, transparent 0 calc(12.5% - 1px), #fffbed0d calc(12.5% - 1px) 12.5%);
+}
+.audio-scope[data-signal]:not([data-signal=""])::after {
+  position: absolute;
+  top: 36px;
+  left: 37.5%;
+  transform: translate(-50%, -50%);
+  content: attr(data-signal);
+  padding: 4px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--df-text-soft);
+  background: #0d0b0a;
+}
+.audio-scope .groups-head {
+  padding: 6px 8px;
+  background: var(--df-surface-strong);
+  flex-wrap: wrap;
+}
+.audio-beat {
+  color: var(--df-gold);
+}
+.audio-lights {
+  color: #63e3d5;
+}
+@media (max-width: 920px) {
+  .hud-top {
+    overflow-x: auto;
+    pointer-events: auto;
+    scrollbar-width: none;
+  }
+  .hud-top > * {
+    flex: none;
+  }
+  .hud-audio {
+    position: sticky;
+    right: 0;
+    box-shadow: -6px 0 12px var(--df-ground);
+  }
+  .floating-dock {
+    max-width: calc(100vw - 28px);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .dock-btn {
+    flex: none;
+  }
+}
+@media (max-width: 375px) {
+  .drawer-tabs kbd {
+    display: none;
+  }
 }
 .effect-grid {
   display: flex;

@@ -176,12 +176,20 @@ def generate_mode_guide_md(project: ProjectData, effect_files: list[str] | None 
         "    p = _normalize_bbox(xyz)  # isotropic [-1, 1] cube",
         '    scale = float(params.get("scale", 2.0))',
         '    hue_base = float(params.get("hue", 0.58))',
-        "    wave = 0.5 + 0.5 * np.sin(p[:, 1] * scale * np.pi - t * 2.4)",
+        '    beat, swell, air = params.get("_music", (0., 0., 0.))',
+        "    bend = beat + swell * p[:, 0] + air * p[:, 2]",
+        "    wave = 0.5 + 0.5 * np.sin(p[:, 1] * scale * np.pi - t * 2.4 - bend)",
         "    hue = (hue_base + 0.18 * p[:, 0] + 0.05 * t) % 1.0",
         "    sat = np.full(len(p), 0.85, dtype=np.float32)",
         "    val = (wave ** 1.6).astype(np.float32)",
         "    return _finalize_rgb(_hsv_to_rgb_f32(hue, sat, val), params)",
         "```",
+        "",
+        "### Music and motion",
+        "Studio already varies the animation clock with the rhythm. Map the optional",
+        "smoothed 0–1 beat, midrange swell and treble accents to the shapes in your mode.",
+        "Use bounded offsets or widths. Multiplying elapsed time by a live level causes jumps.",
+        "Keep the silent defaults and leave microphone and timing work to Studio.",
         "",
         "### Performance Tips",
         "- Keep `render()` vectorized with NumPy (< 2 ms for 4,000+ LEDs).",
@@ -532,6 +540,9 @@ def render(xyz: np.ndarray, t: float, params: dict, ctx) -> np.ndarray:
 
     # Smooth 3D diagonal wave with gentle vertical shimmer
     phase = (p[:, 1] * 1.2 + p[:, 0] * 0.65 + p[:, 2] * 0.45) * scale - t * 2.4
+    # Studio supplies smooth 0..1 accents. Bend the wave without resetting time.
+    beat, swell, air = params.get("_music", (0., 0., 0.))
+    phase -= beat + swell * p[:, 0] + air * p[:, 2]
     val = (0.5 + 0.5 * np.sin(phase)) ** 1.7
     hue = (hue_base + 0.16 * p[:, 1] + 0.04 * t) % 1.0
     sat = np.full(len(p), np.clip(sat_val, 0.0, 1.0), dtype=np.float32)

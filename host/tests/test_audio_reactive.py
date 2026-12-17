@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import WebSocketDisconnect
 
 from ledmap.api import server
 from ledmap.engine import audio
@@ -49,13 +50,13 @@ async def test_audio_clock_interpolates_and_recovers_from_stale_samples():
     st = StudioSettings(audio_strength=1)
     capture = audio.AudioReactive(lambda: st, lambda: None)
     await capture._event(route("a"))
-    capture.history.extend([(9.85, audio.SILENCE), (9.95, (0.1, 0., 0.))])
+    capture.history.extend([(9.85, audio.SILENCE), (9.95, (0.1, 0., 0., 0.1, 0., 0.))])
     # 180ms output less 20ms light pipeline and 60ms attack gives 100ms of history.
-    assert capture.sample(10, 20) == pytest.approx((0.05, 0., 0.))
+    assert capture.sample(10, 20) == pytest.approx((0.05, 0., 0., 0.05, 0., 0.))
     capture.update("a", 50, False)
-    assert capture.sample(10.02, 20) == pytest.approx((0.02, 0., 0.))
+    assert capture.sample(10.02, 20) == pytest.approx((0.02, 0., 0., 0.02, 0., 0.))
     capture.update("a", -500, False)
-    assert capture.sample(10.08, 20) == pytest.approx((0.1, 0., 0.))
+    assert capture.sample(10.08, 20) == pytest.approx((0.1, 0., 0., 0.1, 0., 0.))
     assert capture.state()["limited"]
     assert capture.sample(11, 20) == audio.SILENCE
 
@@ -112,6 +113,36 @@ async def test_delayed_output_plays_the_last_buffered_frames_after_capture_stops
     capture = audio.AudioReactive(StudioSettings, lambda: None)
     await capture._event(route("bluetooth"))
     capture.profile.measured_ms = 800
-    capture.history.extend([(10., (0.1, 0., 0.)), (10.1, (0.1, 0., 0.))])
+    capture.history.extend([(10., (0.1, 0., 0., 0., 0., 0.)), (10.1, (0.1, 0., 0., 0., 0., 0.))])
     assert capture.sample(10.75, 20)[0] == pytest.approx(0.035)
     assert capture.sample(11., 20) == audio.SILENCE
+
+
+async def test_audio_trace_matches_light_attack_and_resets_on_route(monkeypatch):
+    capture = audio.AudioReactive(StudioSettings, lambda: None)
+    await capture._event(route("speaker"))
+    capture.profile.measured_ms = 300
+    capture.update("speaker", 25, False)
+    for i in range(60):
+        await capture._event(dict(type="sample", t=i / 100, bass=0.1 if 10 <= i < 22 else 0,
+                                  mid=0., high=0., level=0.1))
+    with TestClient(server.app) as client, monkeypatch.context() as patch:
+        patch.setattr(server.state, "audio", capture)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect("/ws/audio", headers={"Origin": "https://other.example"}):
+                pass
+        assert closed.value.code == 1008
+        with client.websocket_connect("/ws/audio") as ws:
+            msg = ws.receive_json()
+            assert msg["delay_ms"] == 300 and msg["trim_ms"] == 25
+            assert [t for t, _, beat, _ in msg["samples"] if beat] == [0.1]
+            ws.send_text("ping")
+            while not (reply := ws.receive_json()).get("pong"):
+                assert not reply["samples"]
+            assert reply["now"] >= msg["now"]
+    # At 300ms speaker delay + 25ms trim - 20ms LED lag, the kick is halfway up.
+    pulse = [capture.sample(i / 1000, 20)[3] for i in range(305, 606, 10)]
+    assert pulse[3] == 0 and 0.18 < pulse[10] < 0.37 and max(pulse) > 0.4
+    assert max(abs(b-a) for a, b in zip(pulse, pulse[1:])) <= 0.03501
+    await capture._event(route("new"))
+    assert not capture.trace

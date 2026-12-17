@@ -3630,8 +3630,7 @@ async def install_landing_page(request: Request, platform: str | None = None):
 
 # ── Live WebSocket ──────────────────────────────────────────────────────────
 
-@app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
+async def _accept_studio_socket(ws: WebSocket) -> bool:
     origin = ws.headers.get("origin")
     if origin:
         ws_scheme = (
@@ -3640,8 +3639,45 @@ async def websocket_endpoint(ws: WebSocket):
         ).split(",")[0].strip().lower()
         if not _same_origin(origin, ws.headers.get("host", ""), expected_scheme=ws_scheme):
             await ws.close(code=1008)
-            return
+            return False
     await ws.accept()
+    return True
+
+
+@app.websocket("/ws/audio")
+async def audio_visualization(ws: WebSocket):
+    """Only source levels and onset markers, never microphone or PCM data."""
+    if not await _accept_studio_socket(ws):
+        return
+    audio = state.audio
+    last, uid = -1., ""
+    try:
+        while True:
+            if uid != audio.uid:
+                last, uid = -1., audio.uid
+            samples = [row for row in audio.trace if row[0] > last]
+            if samples:
+                last = samples[-1][0]
+            await ws.send_text(json.dumps(dict(uid=uid, now=time.monotonic(), delay_ms=audio.delay_ms,
+                                               trim_ms=audio.profile.trim_ms, samples=samples)))
+            # Keep visualization traffic independent of effect_state and RGB mirroring.
+            try:
+                message = await asyncio.wait_for(ws.receive_text(), timeout=0.04)
+            except TimeoutError:
+                continue
+            if message == "ping":
+                await ws.send_text(json.dumps(dict(pong=True, now=time.monotonic())))
+            else:
+                await ws.close(code=1008)
+                return
+    except (WebSocketDisconnect, OSError):
+        pass
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    if not await _accept_studio_socket(ws):
+        return
     state.ws_clients.add(ws)
     try:
         # Immediately hydrate new or reconnecting tabs with live scan, effect, and shared UI settings

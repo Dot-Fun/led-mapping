@@ -483,6 +483,13 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     w = [(1.0 + math.cos(phase - 2.0 * math.pi * i / 3.0)) / 3.0 for i in range(3)]
     crowd = topo["crowd"][0] * w[0] + topo["crowd"][1] * w[1] + topo["crowd"][2] * w[2]
     bass, mid, _ = params.get("_audio", (0.0, 0.0, 0.0))
+    beat, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    if beat or swell or treble:
+        # A warm front travels along the current row direction. Each post still moves as a whole.
+        angle = math.tau * math.fmod(tt / 233.0, 1.0)
+        along = topo["where"] @ [math.cos(angle), math.sin(angle)]
+        phase = math.tau * math.fmod(tt / 6.0, 1.0) + 1.4 * beat + 0.7 * treble
+        turn += (26.0 * swell + 15.0 * beat) * np.cos(along * (math.tau / (6 * _STEP_MAX)) - phase)
     member = _at_hue(21.0 + turn - 14.0 * crowd, _EVEN) * (_MEMBER * (1.0 + 0.06 * bass))
     ground = _at_hue(305.0 + turn - 12.0 * crowd, _EVEN) * (_GROUND * (1.0 + 0.05 * mid))
     colour = (ground + (member - ground) * m[:, None]).astype(np.float32)
@@ -490,7 +497,8 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     # ── Rows: posts lit ice cyan one after another, whiter for a longer row ─────────────────────
     live = _alive(topo, tt, alignments, thinning)
     if live is not None:
-        since = tt - live["start"]
+        # Carry the cyan leading edges smoothly into the next post on a swell.
+        since = tt - live["start"] + _HOP_S * (0.3 * beat + 0.5 * swell)
         lit = (_ss(0.0, _RISE_S, since) * (1.0 - _ss(0.0, _FADE_S, since - live["life"]))).astype(np.float32)
         on = lit > 0.0
         if on.any():

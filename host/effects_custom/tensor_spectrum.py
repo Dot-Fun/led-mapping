@@ -393,6 +393,11 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
         press = np.exp(-ring * ring) * np.float32(floor * _ss(age / 0.08) * (1.0 - _ss((age - 0.8) / 0.2)))
         push = (np.float32(_WAVE_PUSH * min(1.0, waves)) * _WAVENUMBER)[:, None] * press
 
+    # Move drill heads along their own tunnels, leaving the lattice and open fraction intact.
+    kick, swell, treble = params.get("_music", (0.0, 0.0, 0.0))
+    if kick or swell:
+        push = push - (_WAVENUMBER * np.float32(0.10 * kick + 0.07 * swell))[:, None]
+
     # ── The boring: how open each tunnel is here, and which matrix opened it ─────────────────────
     # The lattice turns a small fraction of an LED in a quarter of a second, so the tunnel lookup is redone that often.
     stamp = math.floor(tt * 4.0)
@@ -406,7 +411,7 @@ def render(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: Any = None) -
     bow = (np.clip(head * np.float32(1.0 / _BOW) + np.float32(1.0), 0.0, 1.0) * inside).max(axis=0)
     # A tunnel shines most where it was cut last, and pulses of light run down it to the drill head.
     fresh = np.minimum(u * (1.0 / np.repeat(now["open"], 3)).astype(np.float32)[:, None], np.float32(1.0))
-    beat = u * _PULSES[:, None] - np.float32(math.fmod(tt / _PULSE_S, 1.0))
+    beat = u * _PULSES[:, None] - np.float32(math.fmod(tt / _PULSE_S, 1.0) + 0.18 * treble)
     beat -= np.floor(beat)
     beat = np.abs(beat + beat - np.float32(1.0))
     # Each of the smallest blocks is brightest in its core, so the crystal shows the lattice the drills follow.
