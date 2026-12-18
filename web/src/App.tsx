@@ -2289,12 +2289,12 @@ export default function App() {
                                 </label>
                                 <label className="slider-row">
                                   <span>Group Speed</span>
-                                  <strong>{Number(grp.params.speed ?? 1.0).toFixed(1)}×</strong>
+                                  <strong>{Number(grp.params.speed ?? 1.0).toFixed(2)}×</strong>
                                   <input
                                     type="range"
                                     min={0.1}
                                     max={3.0}
-                                    step={0.1}
+                                    step={0.01}
                                     value={Number(grp.params.speed ?? 1.0)}
                                     onChange={(ev) =>
                                       patchGroupLive(grp.id, { params: { ...grp.params, speed: parseFloat(ev.target.value) } })
@@ -2568,7 +2568,7 @@ export default function App() {
                                         const numDef = Number(defVal)
                                         const cur = Number(grp.params[k] ?? numDef)
                                         const maxVal = numDef > 1.5 ? Math.max(5.0, numDef * 2.5) : 1.0
-                                        const stepVal = maxVal > 1.5 ? 0.1 : 0.02
+                                        const stepVal = maxVal > 1.5 ? 0.1 : 0.01
                                         return (
                                           <label key={k} className="slider-row">
                                             <span>{label}</span>
@@ -3016,13 +3016,13 @@ export default function App() {
                   <div className="parameter-list">
                     <label className="slider-row">
                       <span>Mode speed</span>
-                      <strong>{Number(effState.params.speed ?? 0.8).toFixed(1)}×</strong>
+                      <strong>{Number(effState.params.speed ?? 1.0).toFixed(2)}×</strong>
                       <input
                         type="range"
                         min={0.1}
                         max={3.0}
-                        step={0.1}
-                        value={Number(effState.params.speed ?? 0.8)}
+                        step={0.01}
+                        value={Number(effState.params.speed ?? 1.0)}
                         onChange={(ev) => {
                           const speed = parseFloat(ev.target.value)
                           const params = { ...effState.params, speed }
@@ -3059,7 +3059,7 @@ export default function App() {
                           const numDef = Number(defVal)
                           const cur = Number(effState.params[k] ?? numDef)
                           const maxVal = numDef > 1.5 ? Math.max(5.0, numDef * 2.5) : 1.0
-                          const stepVal = maxVal > 1.5 ? 0.1 : 0.02
+                          const stepVal = maxVal > 1.5 ? 0.1 : 0.01
                           return (
                             <label key={k} className="slider-row">
                               <span>{label}</span>

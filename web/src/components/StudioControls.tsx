@@ -59,8 +59,8 @@ export function Layers({ groups, selected, total, solo, mixer, choose, play, pat
       {mixer && <div className="layer-mix">
         <label>Level<input aria-label={group.name + ' brightness'} type="range" min="0.05" max="1" step="0.01" value={group.brightness}
           onChange={e => patch(group.id, { brightness: e.target.valueAsNumber })} /><output>{Math.round(group.brightness * 100)}%</output></label>
-        <label>Speed<input aria-label={group.name + ' speed'} type="range" min="0.1" max="3" step="0.1" value={Number(group.params.speed ?? 1)}
-          onChange={e => patch(group.id, { params: { speed: e.target.valueAsNumber } })} /><output>{Number(group.params.speed ?? 1).toFixed(1)}×</output></label>
+        <label>Speed<input aria-label={group.name + ' speed'} type="range" min="0.1" max="3" step="0.01" value={Number(group.params.speed ?? 1)}
+          onChange={e => patch(group.id, { params: { speed: e.target.valueAsNumber } })} /><output>{Number(group.params.speed ?? 1).toFixed(2)}×</output></label>
       </div>}
     </div>)}
     {groups.length ? <>
