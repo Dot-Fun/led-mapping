@@ -54,6 +54,7 @@ class EffectEngine:
         self.sync_latch = True  # Phase-align DDP_PUSH so short & long WS2812B strips visually latch together
         self.mode_fade = True  # Dissolve from the last frame sent into a new mode over MODE_FADE_S
         self.brightness = 0.75
+        self.master_speed = 1.0
         self.params: dict[str, Any] = dict(BUILTIN_EFFECTS["sweep_plane"]["defaults"])
         self._last_rgb: np.ndarray | None = None  # last frame sent, kept across stop and start
 
@@ -353,6 +354,7 @@ class EffectEngine:
                 "bottleneck_controller": self._bottleneck_controller,
                 "max_bus_latch_ms": self._max_bus_latch_ms,
                 "brightness": self.brightness,
+                "master_speed": self.master_speed,
                 "params": dict(self.params),
                 "actual_fps": round(self._actual_fps, 1) if self.running else 0.0,
                 "render_ms": round(self._render_ms, 2) if self.running else 0.0,
@@ -373,6 +375,7 @@ class EffectEngine:
         sync_fps: bool | None = None,
         sync_latch: bool | None = None,
         mode_fade: bool | None = None,
+        master_speed: float | None = None,
     ) -> None:
         with self._lock:
             if effect_id is not None:
@@ -381,6 +384,8 @@ class EffectEngine:
                 self.fps = max(5.0, min(120.0, float(fps)))
             if brightness is not None:
                 self.brightness = max(0.05, min(1.0, float(brightness)))
+            if master_speed is not None:
+                self.master_speed = master_speed
             if params is not None:
                 self.params.update(params)
             if sync_fps is not None:
@@ -402,6 +407,7 @@ class EffectEngine:
         sync_fps: bool | None = None,
         sync_latch: bool | None = None,
         mode_fade: bool | None = None,
+        master_speed: float | None = None,
     ) -> None:
         effs = self._all_effects(force_custom=True) if effect_id is not None else None
         with self._lock:
@@ -413,6 +419,8 @@ class EffectEngine:
                 self.fps = max(5.0, min(120.0, float(fps)))
             if brightness is not None:
                 self.brightness = max(0.05, min(1.0, float(brightness)))
+            if master_speed is not None:
+                self.master_speed = master_speed
             if params is not None:
                 self.params.update(params)
             if sync_fps is not None:
@@ -574,9 +582,11 @@ class EffectEngine:
             ctx_template = self._ctx_template
             eid = self.effect_id
             params = dict(self.params)
+            master_speed = self.master_speed
         if n == 0:
             return np.zeros((0, 3), dtype=np.uint8)
-        dt *= _motion_scale(self._sample_audio(eid, params, 0.0))
+        t *= master_speed
+        dt *= master_speed * _motion_scale(self._sample_audio(eid, params, 0.0))
         self._sample_activity(eid, params, n, ctx_template.global_ids)
         effs = self._all_effects(force_custom=False)
         eff = effs.get(eid, BUILTIN_EFFECTS["sweep_plane"])
@@ -622,6 +632,7 @@ class EffectEngine:
                 eid = self.effect_id
                 params = dict(self.params)
                 brightness = self.brightness
+                master_speed = self.master_speed
                 target_fps = self._effective_fps_locked()
                 sync_fps = self.sync_fps
                 sync_latch = self.sync_latch
@@ -653,7 +664,7 @@ class EffectEngine:
                 previous=activity if activity_context is ctx_template else None,
             )
             activity_context = ctx_template
-            dt_scaled = (step_dt if paused else dt_phase) * speed_mult * _motion_scale(audio)
+            dt_scaled = (step_dt if paused else dt_phase) * master_speed * speed_mult * _motion_scale(audio)
             phase_t += dt_scaled
             render_params = dict(params)
             render_params["speed"] = 1.0
@@ -729,7 +740,7 @@ class EffectEngine:
                 # Only copy RGB bytes for the browser mirror when a WebSocket client is actually connected
                 has_ws = self._has_ws_clients
                 if has_ws is None or has_ws():
-                    preview_rgb = rgb * np.float32(brightness) if (sim_mode and brightness < 0.999) else rgb
+                    preview_rgb = rgb * np.float32(brightness) if brightness < 1.0 else rgb
                     raw_bytes = np.clip(np.rint(preview_rgb), 0.0, 255.0).astype(np.uint8).tobytes()
                 else:
                     raw_bytes = None

@@ -253,13 +253,22 @@ def test_multi_group_show_isolation_previews_and_api_crud(tmp_path: Path, monkey
     assert np.any(rgb[20:40] > 0)     # Inside active simultaneously
     assert np.all(rgb[40:] == 0)      # Disabled Bushes strictly OFF
 
+    # Solo can audition a muted group without changing anyone's saved mute.
+    solo = {"solo_group_id": "g-bushes"}
+    rgb_solo = effect_group_show(xyz, 0.4, solo, ctx)
+    assert not rgb_solo[:40].any() and rgb_solo[40:].any()
+    assert [g["enabled"] for g in ctx.groups] == [True, True, False]
+    for gid in ("", "deleted"):
+        mix = effect_group_show(xyz, 0.4, {"solo_group_id": gid}, ctx)
+        assert mix[:20].any() and mix[20:40].any() and not mix[40:].any()
+
     # Physical paint preview highlights ONLY the editing group's LEDs
     rgb_paint = effect_group_show(xyz, 0.4, {"preview_group_id": "g-bushes", "preview_mode": "paint"}, ctx)
     assert np.all(rgb_paint[:40] == 0)
     assert np.any(rgb_paint[40:, 0] > 150)
 
     # Physical planes preview lights ONLY the editing group's Cyan/Coral planes
-    rgb_planes = effect_group_show(xyz, 0.4, {"preview_group_id": "g-tree", "preview_mode": "planes"}, ctx)
+    rgb_planes = effect_group_show(xyz, 0.4, {**solo, "preview_group_id": "g-tree", "preview_mode": "planes"}, ctx)
     assert np.all(rgb_planes[20:] == 0)
     assert int(rgb_planes[0, 2]) > 200  # Cyan Plane A at idx 0
 
@@ -301,9 +310,13 @@ def test_multi_group_show_isolation_previews_and_api_crud(tmp_path: Path, monkey
     assert r_patch.json()["group"]["enabled"] is False
     assert r_patch.json()["group"]["brightness"] == 0.6
 
+    r_solo = client.post("/api/effects/update", json={"effect_id": "group_show", "params": {"solo_group_id": gid}})
+    assert r_solo.json()["state"]["params"]["solo_group_id"] == gid
     r_play = client.post("/api/groups/play")
     assert r_play.status_code == 200
     assert r_play.json()["state"]["effect_id"] == "group_show"
+    assert r_play.json()["state"]["params"]["solo_group_id"] == ""
+    assert [g["enabled"] for g in client.get("/api/groups").json()["groups"]] == [True, False]
     client.post("/api/effects/stop")
 
     r_del = client.delete(f"/api/groups/{gid}")

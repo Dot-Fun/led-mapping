@@ -58,6 +58,7 @@ from ledmap.models import (
     PlaneCorridor,
     PlanePreset,
     ProjectData,
+    ScanRound,
     SceneEffectSettings,
     StudioSettings,
     WLEDController,
@@ -271,9 +272,10 @@ class AppState:
 
     def restore_project_effect_settings(self) -> None:
         es = self.project.effect_settings
-        if es is None:
-            return
         with self.engine._lock:
+            self.engine.master_speed = es.master_speed if es else 1.0
+            if es is None:
+                return
             self.engine.effect_id = es.effect_id
             self.engine.fps = max(5.0, min(120.0, float(es.fps)))
             self.engine.brightness = max(0.05, min(1.0, float(es.brightness)))
@@ -289,6 +291,7 @@ class AppState:
             effect_id=str(st["effect_id"]),
             fps=float(st["fps"]),
             brightness=float(st["brightness"]),
+            master_speed=st["master_speed"],
             params=dict(st["params"]),
             sync_fps=bool(st["sync_fps"]),
             sync_latch=bool(st["sync_latch"]),
@@ -544,11 +547,14 @@ class AppState:
         """Hold a static DDP frame indefinitely so WLED's ~2.5s DDP live timeout never reverts it."""
         # Cancel without clearing the flag, so a refresh does not flash the buttons off and on.
         await self._cancel_paint_task()
-        await self._set_paint_holding(True)
         ctrls_copy = list(controllers)
         table_copy = list(led_table)
         rgb_copy = rgb.copy()
-        self.ddp.send_global_frame(ctrls_copy, table_copy, rgb_copy)
+        try:
+            self.ddp.send_global_frame(ctrls_copy, table_copy, rgb_copy)
+        except Exception:
+            await self._set_paint_holding(False)
+            raise
 
         async def _hold_loop() -> None:
             try:
@@ -565,6 +571,7 @@ class AppState:
                 pass
 
         self._paint_hold_task = asyncio.create_task(_hold_loop())
+        await self._set_paint_holding(True)
 
     async def notify_state_changed(self, reason: str = "update") -> None:
         await self.broadcast({"type": "state_changed", "reason": reason})
@@ -954,6 +961,7 @@ class ScanStartRequest(BaseModel):
     brightness: int = 140
     settle_ms: int = 110
     diffused_recovery: bool | None = None
+    paint_after_scan: bool = False
 
 
 class SolveRequest(BaseModel):
@@ -967,6 +975,7 @@ class EffectStartRequest(BaseModel):
     effect_id: str | None = None
     fps: float | None = None
     brightness: float | None = None
+    master_speed: float | None = Field(default=None, ge=0.1, le=3.0)
     params: dict[str, Any] | None = None
     sync_fps: bool | None = None
     sync_latch: bool | None = None
@@ -1135,6 +1144,7 @@ async def set_controller_bridge(controller_id: str, req: BridgeRequest):
 @app.post("/api/controllers/{controller_id}/identify")
 async def identify_controller(controller_id: str):
     state.require_live_hardware("identify physical WLED controllers")
+    state.require_not_busy()
     c = state.wled.controllers.get(controller_id)
     if not c:
         raise HTTPException(status_code=404, detail="Controller not found")
@@ -1542,7 +1552,21 @@ async def register_webcam(req: WebCamRegisterRequest):
         intrinsics=req.intrinsics,
         gravity_cam=req.gravity_cam,
     )
+    await state.notify_state_changed("cameras")
     return {"ok": True, "camera": node.model_dump(), "status": state.status_dict()}
+
+
+@app.post("/api/webcam/{camera_id:path}/pause")
+async def pause_webcam(camera_id: str):
+    state.require_not_busy()
+    try:
+        state.fleet.pause_webcam(camera_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Webcam not registered")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    await state.notify_state_changed("cameras")
+    return {"ok": True}
 
 
 @app.get("/api/webcam/{camera_id:path}/poll")
@@ -1711,6 +1735,7 @@ async def create_project(req: ProjectCreateRequest):
     proj = ProjectData(name=clean_name, created_at=time.time())
     state.store.save(proj)
     state.project = proj
+    state.restore_project_effect_settings()
     # Fresh scene starts with all discovered online WLEDs selected and bridge flags cleared
     for ctrl in state.wled.controllers.values():
         ctrl.selected = bool(ctrl.online)
@@ -2092,6 +2117,29 @@ async def cancel_scan():
     return {"ok": True, "summary_text": "Scan cancelled"}
 
 
+async def _complete_scan(
+    req: ScanStartRequest, rnd: ScanRound, summary_text: str, patch_info: dict | None = None
+):
+    state.store.save(state.project)
+    state.sync_engine_scene()
+    # The round is committed. Keep the busy guard through the handoff to Paint.
+    state.scan_task = None
+    state.scanning = False
+    state.scan_progress = None
+    if req.paint_after_scan:
+        try:
+            await _hold_coverage()
+        except Exception:
+            logging.exception("Could not start Paint after saving %s", rnd.round_id)
+            summary_text += " · Round saved, but Paint could not start."
+    result = {"summary_text": summary_text, "paint_holding": state.paint_holding}
+    await state.broadcast({"type": "scan_complete", "round_id": rnd.round_id, **result})
+    state.finish_work("ok", summary_text)
+    if patch_info is not None:
+        result["patch_info"] = patch_info
+    return {"round": rnd.model_dump(), "map_3d": state.project.map_3d.model_dump(), **result}
+
+
 async def _scan_round_job(req: ScanStartRequest):
     state.require_live_hardware("run camera/WLED scans")
     state.require_not_busy()
@@ -2116,6 +2164,7 @@ async def _scan_round_job(req: ScanStartRequest):
             )
             await state.stop_paint_hold()
             await state.engine.stop(blackout=False)
+            await state.broadcast_effect_state()
 
             # Automatically discover any newly joined peers & refresh live WLED hardware lengths
             # so splitting/shortening/adding boxes works automatically on scan without manual Sync Lengths!
@@ -2237,10 +2286,6 @@ async def _scan_round_job(req: ScanStartRequest):
                 state.project.map_3d = patched_map
                 for g_m, r_m in patch_info.get("valid_from_round_updates", {}).items():
                     state.project.valid_from_round[int(g_m)] = int(r_m)
-                state.store.save(state.project)
-                state.sync_engine_scene()
-                state.scanning = False
-                state.scan_progress = None
                 m = state.project.map_3d
                 moved_n = int(patch_info.get("moved", 0))
                 new_n = int(patch_info.get("newly_mapped", 0))
@@ -2249,9 +2294,7 @@ async def _scan_round_job(req: ScanStartRequest):
                     f"Patch R{round_num} ({rnd.duration_sec}s): +{new_n} new{moved_str} · "
                     f"{m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · {m.median_reproj_px}px ({m.solve_time_sec}s)"
                 )
-                state.finish_work("ok", summary_text)
-                await state.broadcast({"type": "scan_complete", "round_id": round_id, "summary_text": summary_text})
-                return {"round": rnd.model_dump(), "map_3d": m.model_dump(), "summary_text": summary_text, "patch_info": patch_info}
+                return await _complete_scan(req, rnd, summary_text, patch_info)
 
             await state.emit_scan_progress(
                 {
@@ -2279,18 +2322,12 @@ async def _scan_round_job(req: ScanStartRequest):
                 state.project.valid_from_round,
             )
             state.project.patch_start_round = 0
-            state.store.save(state.project)
-            state.sync_engine_scene()
-            state.scanning = False
-            state.scan_progress = None
             m = state.project.map_3d
             summary_text = (
                 f"R{round_num} ({rnd.duration_sec}s): {m.measured_count}+{m.interpolated_count}/{m.total_leds} LEDs · "
                 f"{m.median_reproj_px}px · {len(m.components)} zone(s)"
             )
-            state.finish_work("ok", summary_text)
-            await state.broadcast({"type": "scan_complete", "round_id": round_id, "summary_text": summary_text})
-            return {"round": rnd.model_dump(), "map_3d": m.model_dump(), "summary_text": summary_text}
+            return await _complete_scan(req, rnd, summary_text)
         except HTTPException as he:
             state.scanning = False
             state.scan_progress = None
@@ -2622,6 +2659,11 @@ async def auto_level_map():
 
 @app.post("/api/map/paint-coverage")
 async def paint_coverage():
+    state.require_not_busy()
+    return await _hold_coverage()
+
+
+async def _hold_coverage():
     """Paint physical LEDs by 3D coverage status and hold via DDP keepalive:
     - BLACK (0,0,0): measured LEDs + temporary bridges (OFF)
     - BLUE (0,0,255): interpolated LEDs (filled between neighbors)
@@ -2629,26 +2671,24 @@ async def paint_coverage():
     Holds continuously via 0.8s DDP refresh so WLED's live timeout never switches back off!
     """
     state.require_live_hardware("paint physical WLEDs")
-    state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
-    await state.engine.stop(blackout=False)
+    if state.engine.running:
+        await state.engine.stop(blackout=False)
+        await state.broadcast_effect_state()
     n = led_table_capacity(state.project.led_table)
     rgb = np.zeros((n, 3), dtype=np.uint8)
-    rgb[:, 0] = 255  # default all LEDs to RED (unmapped)
-    if state.project.map_3d:
-        for led in state.project.map_3d.leds:
-            if 0 <= led.global_id < n:
-                if led.source == "measured":
-                    rgb[led.global_id] = (0, 0, 0)  # measured -> BLACK (off)
-                elif led.source == "interpolated":
-                    rgb[led.global_id] = (0, 0, 255)  # interpolated -> BLUE
-    # Keep temporary bridge controllers dark during paint mode
-    bridge_ids = state.bridge_controller_ids()
+    controllers = [c for c in state.project.controllers if c.selected]
+    active_ids = {c.id for c in controllers if not c.bridge_only}
+    sources = {led.global_id: led.source for led in state.project.map_3d.leds} if state.project.map_3d else {}
+    # Leave gaps in sparse tables and temporary bridges black.
     for d in state.project.led_table:
-        if d.controller_id in bridge_ids:
-            rgb[d.global_id] = (0, 0, 0)
-    await state.start_paint_hold(state.project.controllers, state.project.led_table, rgb)
+        if d.controller_id not in active_ids:
+            continue
+        source = sources.get(d.global_id, "unmapped")
+        if source != "measured":
+            rgb[d.global_id] = (0, 0, 255) if source == "interpolated" else (255, 0, 0)
+    await state.start_paint_hold(controllers, state.project.led_table, rgb)
     unmapped_red = int(np.sum(rgb[:, 0] > 0))
     interpolated_blue = int(np.sum(rgb[:, 2] > 0))
     return {
@@ -2669,6 +2709,7 @@ async def stop_paint_coverage():
 
 @app.post("/api/map/blink-led")
 async def blink_single_led(req: BlinkLedRequest):
+    state.require_not_busy()
     if not state.project.led_table:
         raise HTTPException(status_code=400, detail="No active project LEDs")
     cap = led_table_capacity(state.project.led_table)
@@ -2811,12 +2852,14 @@ async def get_effects():
 
 @app.post("/api/effects/start")
 async def start_effect(req: EffectStartRequest):
+    state.require_not_busy()
     await state.stop_paint_hold()
     state.sync_engine_scene()
     await state.engine.start(
         effect_id=req.effect_id,
         fps=req.fps,
         brightness=req.brightness,
+        master_speed=req.master_speed,
         params=req.params,
         on_frame_bytes=state.broadcast_bytes,
         has_ws_clients=lambda: bool(state.ws_clients),
@@ -2835,6 +2878,7 @@ async def update_effect(req: EffectStartRequest):
         effect_id=req.effect_id,
         fps=req.fps,
         brightness=req.brightness,
+        master_speed=req.master_speed,
         params=req.params,
         sync_fps=req.sync_fps,
         sync_latch=req.sync_latch,
@@ -2898,6 +2942,7 @@ def _resolve_custom_effect_path(effect_id: str) -> tuple[str, Path]:
 
 @app.post("/api/effects/custom/new")
 async def create_custom_effect_route(req: CustomEffectNewRequest):
+    state.require_not_busy()
     scope = "custom" if req.scope == "custom" else "scene"
     target_dir = (
         CUSTOM_EFFECTS_DIR
@@ -2907,6 +2952,7 @@ async def create_custom_effect_route(req: CustomEffectNewRequest):
     eid, path, code = scaffold_custom_effect(target_dir, req.name, scope=scope)
     effects = state.engine.list_effects()
     meta = next((e for e in effects if e["id"] == eid), None)
+    await state.stop_paint_hold()
     await state.engine.start(
         effect_id=eid,
         params=dict(meta["defaults"]) if meta else {},
@@ -2987,6 +3033,7 @@ async def import_custom_effect_route(
     activate: bool = True,
 ):
     raw = await _read_limited_body(request, 10 * 1024 * 1024)
+    state.require_not_busy()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty upload body")
     try:
@@ -3015,6 +3062,7 @@ async def import_custom_effect_route(
     if activate and first_eid:
         meta = next((e for e in effects if e["id"] == first_eid), None)
         if meta is not None:
+            await state.stop_paint_hold()
             await state.engine.start(
                 effect_id=first_eid,
                 params=dict(meta["defaults"]),
@@ -3095,6 +3143,7 @@ async def save_plane_preset(req: PlanePresetSaveRequest):
 
 @app.post("/api/plane-presets/{preset_id}/activate")
 async def activate_plane_preset(preset_id: str):
+    state.require_not_busy()
     preset = next((pp for pp in state.project.plane_presets if pp.id == preset_id), None)
     if preset is None:
         raise HTTPException(status_code=404, detail="Plane preset not found")
@@ -3336,11 +3385,11 @@ async def delete_group(group_id: str):
 
 @app.post("/api/groups/play")
 async def play_groups_show():
+    state.require_not_busy()
     await state.stop_paint_hold()
     state.engine.set_groups([g.model_dump() for g in state.project.led_groups])
     await state.engine.start(
         effect_id="group_show",
-        params={"speed": 1.0, "preview_group_id": "", "preview_mode": ""},
         on_frame_bytes=state.broadcast_bytes,
         has_ws_clients=lambda: bool(state.ws_clients),
     )

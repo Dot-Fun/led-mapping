@@ -86,8 +86,10 @@ def test_field_api_and_manual_placement(tmp_path, monkeypatch):
             assert ws.receive_json()["mics"][2]["activity"] > .5
         with client.websocket_connect("/ws/acoustic?compact=true") as ws:
             assert set(ws.receive_json()["mics"][0]) == {"online", "activity"}
+        assert any("box2" in heard for _, heard in tuple(server.state.acoustic.recent))
         assert patch(controller="box2", microphone={"muted":True}).is_success
-        assert not server.state.acoustic.recent
+        # A simulator tick can already have repopulated history for the other mics.
+        assert all("box2" not in heard for _, heard in tuple(server.state.acoustic.recent))
         assert client.post(path+"/calibrate", json={"project":p.name,"action":"solo","controller":"box2"}).status_code == 409
         p.map_3d.leds[0].x += 2
         server.state.sync_engine_scene()

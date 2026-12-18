@@ -98,6 +98,37 @@ def test_same_sample_reaches_groups_once_and_preserves_preview(engine, monkeypat
     assert len(samples) == 1
 
 
+async def test_layer_clocks_and_live_preview_follow_master_controls(engine, monkeypatch):
+    phases = {}
+
+    def shader(xyz, t, params, ctx):
+        phases[ctx.global_ids[0]] = t
+        return np.full((len(xyz), 3), 200, dtype=np.uint8)
+
+    monkeypatch.setitem(BUILTIN_EFFECTS, "probe", {"fn": shader, "wants_ctx": True})
+    monkeypatch.setattr(engine.ddp, "send_global_frame", lambda *a, **kw: None)
+    engine.simulation_mode = False
+    engine.set_groups([
+        {"id": "a", "led_ids": [0], "animation": "probe", "params": {"speed": 0.5}},
+        {"id": "b", "led_ids": [80], "animation": "probe", "params": {"speed": 2}, "brightness": 0.5},
+    ])
+    engine.sim_control("step", step_dt=0.1)
+    await engine.start(effect_id="group_show", params={"speed": 1.5}, master_speed=2, brightness=0.5, mode_fade=False)
+    try:
+        await asyncio.sleep(0.08)
+        assert phases == pytest.approx({0: 0.15, 80: 0.6})
+        assert engine._latest_rgb[:3] == bytes([100] * 3)
+        assert engine._latest_rgb[-3:] == bytes([50] * 3)
+        engine.update_live(master_speed=0.5)
+        engine.sim_control("step", step_dt=0.1)
+        await asyncio.sleep(0.08)
+        assert phases == pytest.approx({0: 0.1875, 80: 0.75})
+        await engine.start(effect_id="plasma_3d")
+        assert engine.state_dict()["master_speed"] == 0.5
+    finally:
+        await engine.stop()
+
+
 def test_capture_failure_leaves_original_render(engine):
     def broken(*_):
         raise OSError("disconnected")

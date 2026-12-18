@@ -658,6 +658,7 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
     from ledmap.storage import ProjectStore
 
     store = ProjectStore(tmp_path)
+    monkeypatch.setattr(server.state.engine, "master_speed", 1.0)
     orig_store = server.state.store
     orig_project = server.state.project
     orig_settings = server.state.studio_settings
@@ -678,6 +679,11 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
 
         client = TestClient(server.app)
 
+        assert client.post("/api/effects/update", json={"master_speed": 3.1}).status_code == 422
+        updated = client.post("/api/effects/update", json={"master_speed": 1.6}).json()["state"]
+        assert updated["master_speed"] == 1.6
+        store.save(p1)
+
         # 1. Shared settings persist across reload
         r_upd = client.post("/api/settings", json={"color_mode": "coverage", "show_cameras": False, "scan_settle_ms": 150})
         assert r_upd.status_code == 200
@@ -690,6 +696,7 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
         r_new = client.post("/api/projects", json={"name": "scene-b"})
         assert r_new.status_code == 200
         assert store.load_studio_settings().active_project == "scene-b"
+        assert client.get("/api/effects").json()["state"]["master_speed"] == 1.0
 
         r_ren = client.post("/api/projects/scene-b/rename", json={"new_name": "scene-b2"})
         assert r_ren.status_code == 200
@@ -702,6 +709,7 @@ def test_studio_settings_persistence_and_scene_lifecycle(tmp_path, monkeypatch):
         est = client.get("/api/effects").json()["state"]
         assert est["effect_id"] == "helix_vortex"
         assert est["brightness"] == 0.85
+        assert est["master_speed"] == 1.6
         assert est["params"]["speed"] == 1.7
 
         r_del = client.delete("/api/projects/scene-b2")

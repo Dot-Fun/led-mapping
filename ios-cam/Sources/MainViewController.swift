@@ -10,7 +10,9 @@ final class MainViewController: UIViewController {
     private let lblEndpoint = UILabel()
     private let lblStatus = UILabel()
     private let lblRemote = UILabel()
+    private let lblPaint = UILabel()
 
+    private let btnTouch = UIButton(type: .system)
     private let btnScan = UIButton(type: .system)
     private let btnHeatmap = UIButton(type: .system)
     private let btnUndo = UIButton(type: .system)
@@ -23,6 +25,7 @@ final class MainViewController: UIViewController {
     private var cameraController: CameraController?
     private var httpServer: CameraHttpServer?
     private var beacon: DiscoveryBeacon?
+    private var fieldActive = false
 
     private let preferredHttpPort: UInt16 = 8788
     private var activeHttpPort: UInt16 = 8788
@@ -63,11 +66,8 @@ final class MainViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        UIDevice.current.isBatteryMonitoringEnabled = true
-        UIApplication.shared.isIdleTimerDisabled = true
         haptic.prepare()
         buildUI()
-        requestCameraAndStart()
     }
 
     override func viewDidLayoutSubviews() {
@@ -141,14 +141,21 @@ final class MainViewController: UIViewController {
         lblFun.font = .systemFont(ofSize: 20, weight: .bold)
 
         let lblTitle = UILabel()
-        lblTitle.text = "  LEDMAP CAM · iOS"
+        lblTitle.text = "  Field controls"
         lblTitle.textColor = UIColor(hex: 0xE9CF77)
         lblTitle.font = .systemFont(ofSize: 12, weight: .bold)
+        lblTitle.adjustsFontSizeToFitWidth = true
+
+        styleButton(btnTouch, title: "Touch workspace ↗", bg: 0x322924, fg: 0xFFFBED, bold: true, fontSize: 12)
+        btnTouch.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        btnTouch.accessibilityHint = "Opens Studio in your browser and pauses this camera until you return."
+        btnTouch.addTarget(self, action: #selector(onTapTouch), for: .touchUpInside)
 
         brandStack.addArrangedSubview(lblDot)
         brandStack.addArrangedSubview(lblFun)
         brandStack.addArrangedSubview(lblTitle)
         brandStack.addArrangedSubview(UIView()) // spacer
+        brandStack.addArrangedSubview(btnTouch)
 
         lblEndpoint.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         lblEndpoint.textColor = UIColor(hex: 0xE9CF77)
@@ -181,10 +188,12 @@ final class MainViewController: UIViewController {
         bottomDock.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(bottomDock)
 
-        styleButton(btnScan, title: "⚡ SCAN ROUND", bg: 0xFF3C00, fg: 0xFFFBED, bold: true, fontSize: 13)
-        styleButton(btnHeatmap, title: "🎯 PAINT", bg: 0x26211E, fg: 0xFFFBED, bold: false, fontSize: 13)
+        styleButton(btnScan, title: "Scan round", bg: 0xFF3C00, fg: 0xFFFBED, bold: true, fontSize: 13)
+        styleButton(btnHeatmap, title: "Paint", bg: 0x26211E, fg: 0xFFFBED, bold: false, fontSize: 13)
         styleButton(btnUndo, title: "↩", bg: 0x26211E, fg: 0xFFFBED, bold: true, fontSize: 16)
         styleButton(btnFx, title: "▶ FX", bg: 0x26211E, fg: 0xE9CF77, bold: true, fontSize: 13)
+        btnUndo.accessibilityLabel = "Undo last round"
+        btnFx.accessibilityLabel = "Toggle effects"
 
         styleButton(btnLedPreset, title: "LED Lock", bg: 0x1E1A18, fg: 0xDFD6CC, bold: false, fontSize: 12)
         styleButton(btnAuto, title: "Auto AE", bg: 0x1E1A18, fg: 0xDFD6CC, bold: false, fontSize: 12)
@@ -212,7 +221,13 @@ final class MainViewController: UIViewController {
         row2.distribution = .fillEqually
         row2.translatesAutoresizingMaskIntoConstraints = false
 
-        let dockStack = UIStackView(arrangedSubviews: [row1, row2])
+        lblPaint.text = "Measured off  ·  Blue interpolated  ·  Red unmapped"
+        lblPaint.font = .systemFont(ofSize: 12, weight: .medium)
+        lblPaint.textColor = UIColor(hex: 0xFFFBED)
+        lblPaint.textAlignment = .center
+        lblPaint.numberOfLines = 0
+        lblPaint.isHidden = true
+        let dockStack = UIStackView(arrangedSubviews: [lblPaint, row1, row2])
         dockStack.axis = .vertical
         dockStack.spacing = 6
         dockStack.translatesAutoresizingMaskIntoConstraints = false
@@ -264,6 +279,31 @@ final class MainViewController: UIViewController {
 
     // MARK: - Camera & Services Lifecycle
 
+    func resumeField() {
+        guard !fieldActive else { return }
+        fieldActive = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        requestCameraAndStart()
+        if let host = studioHostUrl { startStatusPolling(host: host) }
+    }
+
+    func suspendField() {
+        guard fieldActive else { return }
+        fieldActive = false
+        statusPollTask?.cancel()
+        statusPollTask = nil
+        restoreBrightnessIfDimmed()
+        audioPlayer?.stop()
+        beacon?.stop()
+        beacon = nil
+        httpServer?.stop()
+        httpServer = nil
+        cameraController?.stop()
+        UIDevice.current.isBatteryMonitoringEnabled = false
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     private func requestCameraAndStart() {
         #if targetEnvironment(simulator)
         startServices()
@@ -289,7 +329,8 @@ final class MainViewController: UIViewController {
     }
 
     private func startServices() {
-        let controller = CameraController { [weak self] msg in
+        guard fieldActive, httpServer == nil else { return }
+        let controller = cameraController ?? CameraController { [weak self] msg in
             self?.lblStatus.text = msg
         }
         self.cameraController = controller
@@ -298,11 +339,13 @@ final class MainViewController: UIViewController {
             self?.layoutOverlay()
         }
 
-        let pLayer = AVCaptureVideoPreviewLayer(session: controller.session)
-        pLayer.videoGravity = .resizeAspect
-        pLayer.frame = previewContainer.bounds
-        previewContainer.layer.addSublayer(pLayer)
-        self.previewLayer = pLayer
+        if previewLayer == nil {
+            let pLayer = AVCaptureVideoPreviewLayer(session: controller.session)
+            pLayer.videoGravity = .resizeAspect
+            pLayer.frame = previewContainer.bounds
+            previewContainer.layer.addSublayer(pLayer)
+            self.previewLayer = pLayer
+        }
 
         controller.start()
 
@@ -328,7 +371,7 @@ final class MainViewController: UIViewController {
             },
             onHostDiscovered: { [weak self] hostUrl in
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    guard let self = self, self.fieldActive else { return }
                     if self.studioHostUrl != hostUrl {
                         self.studioHostUrl = hostUrl
                         self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
@@ -385,8 +428,8 @@ final class MainViewController: UIViewController {
 
     @MainActor
     private func updateUiBusyState() {
-        let locked = studioBusy || localBusy
-        let btns = [btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnLink]
+        let locked = studioBusy || studioScanning || localBusy
+        let btns = [btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnLink, btnTouch]
         for b in btns {
             b.isEnabled = !locked
             b.alpha = locked ? 0.35 : 1.0
@@ -396,7 +439,7 @@ final class MainViewController: UIViewController {
             btnScan.isEnabled = true
             btnScan.alpha = 1.0
         }
-        btnScan.setTitle(studioScanning ? "✕ CANCEL SCAN" : "⚡ SCAN ROUND", for: .normal)
+        btnScan.setTitle(studioScanning ? "Cancel scan" : "Scan round", for: .normal)
     }
 
     @MainActor
@@ -430,22 +473,23 @@ final class MainViewController: UIViewController {
         notifyHaptic.notificationOccurred(isError ? .error : .success)
     }
 
+    private static func readStatus(host: String) async throws -> [String: Any] {
+        guard let url = URL(string: "\(host)/api/status") else { throw URLError(.badURL) }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return status
+    }
+
     private func startStatusPolling(host: String) {
         statusPollTask?.cancel()
         statusPollTask = Task { [weak self] in
-            guard let url = URL(string: "\(host)/api/status") else { return }
             while !Task.isCancelled {
-                do {
-                    var req = URLRequest(url: url, timeoutInterval: 2.5)
-                    req.cachePolicy = .reloadIgnoringLocalCacheData
-                    let (data, resp) = try await URLSession.shared.data(for: req)
-                    if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                        await MainActor.run {
-                            self?.applyStudioStatus(obj)
-                        }
-                    }
-                } catch {
+                if let status = try? await Self.readStatus(host: host), !Task.isCancelled {
+                    self?.applyStudioStatus(status)
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -456,6 +500,8 @@ final class MainViewController: UIViewController {
     private func setPaintHolding(_ on: Bool) {
         paintHolding = on
         btnHeatmap.backgroundColor = UIColor(hex: on ? 0x15803D : 0x26211E)
+        btnHeatmap.setTitle(on ? "Stop Paint" : "Paint", for: .normal)
+        lblPaint.isHidden = !on
     }
 
     @MainActor
@@ -515,6 +561,35 @@ final class MainViewController: UIViewController {
 
     // MARK: - Button Actions
 
+    @objc private func onTapTouch() {
+        guard !studioBusy, !studioScanning, !localBusy else { return }
+        guard let host = studioHostUrl, let url = URL(string: "\(host)/?touch=1") else {
+            onTapLink()
+            return
+        }
+        haptic.impactOccurred()
+        localBusy = true
+        updateUiBusyState()
+        Task {
+            // Another operator may have started a scan since the last poll.
+            let status = try? await Self.readStatus(host: host)
+            localBusy = false
+            updateUiBusyState()
+            guard fieldActive, studioHostUrl == host, !studioBusy, !studioScanning,
+                  let scene = view.window?.windowScene, scene.activationState == .foregroundActive else { return }
+            guard status?["busy"] as? Bool == false, status?["scanning"] as? Bool == false else {
+                lblRemote.text = "Open Touch when Studio is connected and idle."
+                return
+            }
+            suspendField()
+            scene.open(url, options: nil) { [weak self] opened in
+                guard !opened else { return }
+                self?.resumeField()
+                self?.lblRemote.text = "Could not open Studio in a browser."
+            }
+        }
+    }
+
     @objc private func onTapScan() {
         if studioScanning {
             guard let host = studioHostUrl else { return }
@@ -539,12 +614,13 @@ final class MainViewController: UIViewController {
                 let scanBody: [String: Any] = [
                     "mode": "ternary_ecc",
                     "brightness": 165,
-                    "settle_ms": 140
+                    "settle_ms": 140,
+                    "paint_after_scan": true
                 ]
                 let resp = try await postJson("\(host)/api/scan/start", body: scanBody, timeoutSec: 240)
                 let summary = (resp["summary_text"] as? String) ?? "Scan complete!"
-                _ = try? await postJson("\(host)/api/map/paint-coverage", body: [:])
                 await MainActor.run {
+                    if let holding = resp["paint_holding"] as? Bool { self.setPaintHolding(holding) }
                     self.lblRemote.textColor = UIColor(hex: 0x4ADE80)
                     self.lblRemote.text = "✓ \(summary)"
                     self.localBusy = false
@@ -563,7 +639,8 @@ final class MainViewController: UIViewController {
 
     @objc private func onTapHeatmap() {
         haptic.impactOccurred()
-        triggerRemoteAction(paintHolding ? "/api/map/paint-coverage/stop" : "/api/map/paint-coverage", fallback: "Painted Accuracy Heatmap (Green/Yellow/Red)")
+        triggerRemoteAction(paintHolding ? "/api/map/paint-coverage/stop" : "/api/map/paint-coverage",
+                            fallback: paintHolding ? "Paint stopped" : "Paint on")
     }
 
     @objc private func onTapUndo() {

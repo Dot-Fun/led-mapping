@@ -21,7 +21,10 @@ import type {
 } from './types'
 import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanStarted } from './utils/sound'
 
-type DrawerMode = 'field' | 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed'
+import { FXPreview, FXTray } from './components/FXTray'
+import { Icon } from './components/Icon'
+import { PhoneSetup, usePhoneSetup } from './components/PhoneSetup'
+import { InspectorTabs, Layers, ServerBadge, Transport, touch, type DrawerMode, type Workspace } from './components/StudioControls'
 
 interface CmdItem {
   id: string
@@ -52,10 +55,25 @@ const SPARK_VECTORS = [
 ]
 
 export default function App() {
+  const [workspace, setWorkspace] = useState<Workspace>(() => {
+    try {
+      const saved = localStorage.getItem('dotfun_ledmap_workspace')
+      if (saved === 'console' || saved === 'immersion') return saved
+    } catch {}
+    return 'studio'
+  })
+  const [connected, setConnected] = useState(false)
+  const [railOpen, setRailOpen] = useState(false)
+  const [fieldOverlay, setFieldOverlay] = useState(false)
+  const [layerCreator, setLayerCreator] = useState(false)
+  const immersion = workspace === 'immersion'
+  useEffect(() => {
+    try { localStorage.setItem('dotfun_ledmap_workspace', workspace) } catch {}
+  }, [workspace])
   const [drawer, setDrawer] = useState<DrawerMode>(() => {
     try {
       const saved = localStorage.getItem('dotfun_ledmap_drawer')
-      if (saved === 'effects' || saved === 'scan' || saved === 'cameras' || saved === 'controllers' || saved === 'closed') {
+      if (saved === 'audio' || saved === 'field' || saved === 'effects' || saved === 'scan' || saved === 'cameras' || saved === 'controllers' || saved === 'closed') {
         return saved
       }
     } catch {
@@ -68,8 +86,12 @@ export default function App() {
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmdQuery, setCmdQuery] = useState('')
   const [qrOpen, setQrOpen] = useState(false)
-  const [qrLoading, setQrLoading] = useState(false)
-  const [installUrls, setInstallUrls] = useState<Array<{ label: string; ip: string; url: string }>>([])
+  const phone = usePhoneSetup()
+  const inspect = useCallback((tab: DrawerMode) => {
+    setDrawer(tab)
+    setRailOpen(false)
+    setWorkspace(w => w === 'immersion' ? 'studio' : w)
+  }, [])
   const [scenes, setScenes] = useState<ProjectSummary[]>([])
   const [scenesOpen, setScenesOpen] = useState(false)
   const [newSceneName, setNewSceneName] = useState('')
@@ -127,8 +149,8 @@ export default function App() {
   const [simulationMode, setSimulationMode] = useState(false)
   const [audioSettings, setAudioSettings] = useState<Partial<StudioSettings>>({})
   const audioEnabled = audioSettings.audio_enabled ?? false
-  const fieldOpen = drawer === 'field'
-  const field = useField(fieldOpen, project?.name)
+  const fieldOpen = !immersion && drawer === 'field'
+  const field = useField(fieldOpen, project?.name, fieldOverlay && !fieldOpen, () => inspect('field'))
   const audioScope = useRef<HTMLCanvasElement>(null)
   const drawerBody = useRef<HTMLDivElement>(null)
   const [nightMode, setNightMode] = useState(false)
@@ -155,6 +177,12 @@ export default function App() {
   const [deletingCamView, setDeletingCamView] = useState(false)
   const [colorMode, setColorMode] = useState<'live' | 'coverage' | 'controller'>('live')
   const [paintHolding, setPaintHolding] = useState(false)
+  useEffect(() => {
+    if (paintHolding && fieldOpen) {
+      field.setMode('inspect')
+      field.setPreview(true)
+    }
+  }, [paintHolding, fieldOpen, field.setMode, field.setPreview])
   const [showCameras, setShowCameras] = useState(true)
   const [newWledIp, setNewWledIp] = useState('')
   const [newCamUrl, setNewCamUrl] = useState('')
@@ -298,7 +326,7 @@ export default function App() {
         setScanPct(0)
       }
       setEffects(eRes.effects || [])
-      setEffState(eRes.state || null)
+      if (!pendingEffectPatchRef.current && !effectInFlightRef.current) setEffState(eRes.state || null)
     } catch (e) {
       notify('error', `Studio host offline: ${String(e)}`)
     }
@@ -356,6 +384,7 @@ export default function App() {
           } else if (msg.type === 'ui_settings' && msg.settings) {
             applyStudioSettings(msg.settings)
           } else if (msg.type === 'sync_status') {
+            setConnected(true)
             if (typeof msg.server_boot_id === 'string' && msg.server_boot_id) {
               if (serverBootIdRef.current && serverBootIdRef.current !== msg.server_boot_id) {
                 window.location.reload()
@@ -384,7 +413,8 @@ export default function App() {
             setScanning(false)
             playScanComplete(sfxRef.current)
             triggerCoverageSpark()
-            notify('celebrate', `Round ${msg.round_id} stitched into the 3D map.`)
+            setPaintHolding(Boolean(msg.paint_holding))
+            notify(msg.paint_holding ? 'celebrate' : 'info', msg.summary_text || `Round ${msg.round_id} stitched into the 3D map.`)
             refreshAll()
           } else if (msg.type === 'scan_failed') {
             setScanning(false)
@@ -416,6 +446,7 @@ export default function App() {
       }
       ws.onclose = () => {
         if (!closed) {
+          setConnected(false)
           reconnectTimer = window.setTimeout(connect, 1500)
         }
       }
@@ -524,7 +555,7 @@ export default function App() {
   const sceneLocked = Boolean(project?.locked)
 
   const handleStartScan = useCallback(async () => {
-    if (scanning) return
+    if (scanning || simulationMode) return
     if (sceneLocked) {
       notify('error', `Scene "${project?.name || 'default'}" is locked — unlock it in the Scene Picker before scanning.`)
       return
@@ -538,32 +569,36 @@ export default function App() {
         brightness,
         settle_ms: settleMs,
         diffused_recovery: diffusedRecovery,
+        paint_after_scan: true,
       })
       await refreshAll()
     } catch {
       setScanning(false)
     }
-  }, [apiPost, brightness, diffusedRecovery, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs])
+  }, [apiPost, brightness, diffusedRecovery, notify, project?.name, refreshAll, scanMode, scanning, sceneLocked, settleMs, simulationMode])
 
   const handleCancelScan = useCallback(async () => {
     await apiPost('/api/scan/cancel').catch(() => {})
   }, [apiPost])
 
   const togglePlay = useCallback(async () => {
+    if (scanning) return
     if (effState?.running) {
       const res = await apiPost('/api/effects/stop?blackout=false')
       setEffState(res.state)
     } else {
       const res = await apiPost('/api/effects/start', {
         effect_id: effState?.effect_id || 'sweep_plane',
+        params: effState?.params,
         brightness: effState?.brightness ?? 0.75,
       })
       setEffState(res.state)
       void patchStudioSettings({ color_mode: 'live' })
     }
-  }, [apiPost, effState, patchStudioSettings])
+  }, [apiPost, effState, patchStudioSettings, scanning])
 
   const handlePaintUnmapped = useCallback(async () => {
+    if (scanning || simulationMode) return
     if (paintHolding) {
       const res = await apiPost('/api/map/paint-coverage/stop')
       setPaintHolding(Boolean(res.holding))
@@ -572,9 +607,8 @@ export default function App() {
     }
     const res = await apiPost('/api/map/paint-coverage')
     setPaintHolding(Boolean(res.holding))
-    void patchStudioSettings({ color_mode: 'coverage' })
     notify('info', res.summary_text || 'Holding: RED unmapped · BLUE interpolated · measured OFF.')
-  }, [apiPost, notify, paintHolding, patchStudioSettings])
+  }, [apiPost, notify, paintHolding, scanning, simulationMode])
 
   const handleLoadScene = useCallback(
     async (name: string) => {
@@ -754,7 +788,6 @@ export default function App() {
         setWalkCountdown(remaining)
         try {
           await handleStartScan()
-          await apiPost('/api/map/paint-coverage')
         } catch {
           // keep running or let user toggle off
         }
@@ -804,6 +837,7 @@ export default function App() {
   const handleSelectLed = useCallback(async (led: MappedLED3D) => {
     setSelectedCamera(null)
     setSelectedLed(led)
+    if (scanning || paintHolding) return
     playLedPing(sfxRef.current)
     try {
       await fetch('/api/map/blink-led', {
@@ -814,11 +848,12 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [])
+  }, [paintHolding, scanning])
 
   // Global keyboard shortcuts (field-friendly zero-mouse workflow)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || codeEditor || qrOpen || document.querySelector('dialog[open]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCmdOpen((v) => !v)
@@ -830,10 +865,6 @@ export default function App() {
         setCmdOpen(false)
         return
       }
-      if (e.key === 'Escape' && qrOpen) {
-        setQrOpen(false)
-        return
-      }
       if (e.key === 'Escape' && scenesOpen) {
         setScenesOpen(false)
         return
@@ -842,10 +873,16 @@ export default function App() {
         setTrimOpen(false)
         return
       }
+      if (e.ctrlKey || e.metaKey || e.altKey || scenesOpen || trimOpen) return
+      if (e.key === 'Escape' && (immersion || railOpen)) {
+        setWorkspace(w => w === 'immersion' ? 'studio' : w)
+        setRailOpen(false)
+        return
+      }
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || cmdOpen) return
       if (e.key === 'Escape' && fieldOpen) {
-        setDrawer('effects')
+        inspect('effects')
       } else if (e.key === ' ' && tag !== 'BUTTON') {
         e.preventDefault()
         togglePlay()
@@ -858,48 +895,18 @@ export default function App() {
       } else if (e.key.toLowerCase() === 'c') {
         handleToggleShowCameras()
       } else if (e.key === '1') {
-        setDrawer('effects')
+        inspect('effects')
       } else if (e.key === '2') {
-        setDrawer('scan')
+        inspect('scan')
       } else if (e.key === '3') {
-        setDrawer('cameras')
+        inspect('cameras')
       } else if (e.key === '4') {
-        setDrawer('controllers')
+        inspect('controllers')
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [fieldOpen, cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, handleToggleShowCameras, qrOpen, scenesOpen, togglePlay, trimOpen])
-
-  const loadInstallUrls = useCallback(async () => {
-    setQrLoading(true)
-    try {
-      const r = await fetch('/api/install-urls')
-      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-      const data = await r.json()
-      setInstallUrls(data.urls || [])
-    } catch {
-      setTimeout(async () => {
-        try {
-          const r2 = await fetch('/api/install-urls')
-          if (r2.ok) {
-            const d2 = await r2.json()
-            setInstallUrls(d2.urls || [])
-          }
-        } catch {
-          // ignore
-        } finally {
-          setQrLoading(false)
-        }
-      }, 600)
-      return
-    }
-    setQrLoading(false)
-  }, [])
-
-  useEffect(() => {
-    loadInstallUrls()
-  }, [loadInstallUrls])
+  }, [inspect, immersion, railOpen, codeEditor, fieldOpen, cmdOpen, handleLockAllCams, handlePaintUnmapped, handleStartScan, handleToggleShowCameras, qrOpen, scenesOpen, togglePlay, trimOpen])
 
   const loadWledDiagnostics = useCallback(async () => {
     setDiagLoading(true)
@@ -979,13 +986,25 @@ export default function App() {
     }
   }, [apiPost, notify])
 
-  const openQrModal = useCallback(() => {
-    setQrOpen(true)
-    loadInstallUrls()
-  }, [loadInstallUrls])
+  const openQrModal = useCallback(() => setQrOpen(true), [])
+  const playMode = useCallback(async (effect: EffectMeta) => {
+    if (scanning) return
+    const res = await apiPost('/api/effects/start', { effect_id: effect.id, params: effect.defaults })
+    setEffState(res.state)
+    setSelectedGroupId(null)
+    setEditingGroupId(null)
+    setGroupPreviewMode('')
+    setCaptureMode('orbit')
+    inspect('effects')
+    void patchStudioSettings({ color_mode: 'live' })
+    drawerBody.current?.scrollTo(0, 0)
+  }, [apiPost, inspect, patchStudioSettings, scanning])
 
   const commands = useMemo<CmdItem[]>(() => {
     const base: CmdItem[] = [
+      { id: 'audio', group: 'View', label: 'Audio Reactive · Mixer and speaker sync', action: () => inspect('audio') },
+      { id: 'field', group: 'View', label: 'Acoustic Field · Microphones and calibration', action: () => inspect('field') },
+      { id: 'scenes', group: 'View', label: 'Manage saved scenes', action: () => setScenesOpen(true) },
       { id: 'qr', group: 'Fleet', label: 'Add Phone — iPhone or Android (Show Install QR Code)', action: openQrModal },
       { id: 'scan', group: 'Field Actions', label: 'Run Multi-Camera Scan Round', hint: 'S', action: handleStartScan },
       { id: 'paint', group: 'Field Actions', label: 'Paint Unmapped Physical LEDs (Red = Unmapped, Blue = Interpolated, Measured = Off)', hint: 'P', action: handlePaintUnmapped },
@@ -1000,11 +1019,7 @@ export default function App() {
         id: `eff:${e.id}`,
         group: '3D Effects',
         label: `Play Effect: ${e.name}`,
-        action: async () => {
-          const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
-          setEffState(res.state)
-          setColorMode('live')
-        },
+        action: () => playMode(e),
       })
     }
     for (const c of controllers) {
@@ -1017,7 +1032,7 @@ export default function App() {
       })
     }
     return base
-  }, [apiPost, controllers, effState?.running, effects, handleLockAllCams, handlePaintUnmapped, handleStartScan, openQrModal, refreshAll, sfxEnabled, showPip, togglePlay])
+  }, [apiPost, inspect, playMode, controllers, effState?.running, effects, handleLockAllCams, handlePaintUnmapped, handleStartScan, openQrModal, refreshAll, sfxEnabled, showPip, togglePlay])
 
   const filteredCmds = useMemo(() => {
     const q = cmdQuery.trim().toLowerCase()
@@ -1091,15 +1106,26 @@ export default function App() {
     if (!patch) return
     delete groupPatchPendingRef.current[gid]
     try {
-      await fetch(`/api/groups/${encodeURIComponent(gid)}`, {
+      const res = await fetch(`/api/groups/${encodeURIComponent(gid)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       })
+      if (!res.ok) throw new Error('Layer update failed')
     } catch {
-      // ignore transient drag patch error
+      notify('error', 'Could not save this layer. Reloading the saved values.')
+      projectRevRef.current = -1
+      await refreshAll()
     }
-  }, [])
+  }, [notify, refreshAll])
+
+  const scheduleLayers = useCallback(() => {
+    if (groupPatchTimerRef.current !== null) window.clearTimeout(groupPatchTimerRef.current)
+    groupPatchTimerRef.current = window.setTimeout(() => {
+      groupPatchTimerRef.current = null
+      for (const id of Object.keys(groupPatchPendingRef.current)) void flushGroupPatch(id)
+    }, 85)
+  }, [flushGroupPatch])
 
   const patchGroupLive = useCallback(
     (gid: string, patch: Partial<LEDGroup> & { clear_shape?: boolean; capture_from_shape?: boolean }, immediate = false) => {
@@ -1124,20 +1150,10 @@ export default function App() {
           : {}),
         ...(patch.params ? { params: { ...(prevPending.params || {}), ...patch.params } } : {}),
       }
-      if (groupPatchTimerRef.current !== null) {
-        window.clearTimeout(groupPatchTimerRef.current)
-        groupPatchTimerRef.current = null
-      }
-      if (immediate) {
-        void flushGroupPatch(gid)
-      } else {
-        groupPatchTimerRef.current = window.setTimeout(() => {
-          groupPatchTimerRef.current = null
-          void flushGroupPatch(gid)
-        }, 85)
-      }
+      if (immediate) void flushGroupPatch(gid)
+      else scheduleLayers()
     },
-    [flushGroupPatch]
+    [flushGroupPatch, scheduleLayers]
   )
 
   const setGroupPhysicalPreview = useCallback(
@@ -1179,12 +1195,11 @@ export default function App() {
       setNewGroupName('')
       setGroups(res.groups || [])
       if (res.group?.id) {
+        setLayerCreator(false)
         setSelectedGroupId(res.group.id)
         setEditingGroupId(res.group.id)
         setCaptureMode('poly_add')
       }
-      const playRes = await apiPost('/api/groups/play', {})
-      setEffState(playRes.state)
       notify('celebrate', `Created "${name}" — draw a polygon, brush LEDs in 3D, or tap a Box/Pin chip to add lights!`)
     } catch (e) {
       notify('error', `Could not create group: ${String(e)}`)
@@ -1252,15 +1267,11 @@ export default function App() {
           ...(groupPatchPendingRef.current[editingGroupId] || {}),
           led_ids: nextIds,
         }
-        if (groupPatchTimerRef.current !== null) window.clearTimeout(groupPatchTimerRef.current)
-        groupPatchTimerRef.current = window.setTimeout(() => {
-          groupPatchTimerRef.current = null
-          void flushGroupPatch(editingGroupId)
-        }, 120)
+        scheduleLayers()
         return prev.map((g) => (g.id === editingGroupId ? { ...g, led_ids: nextIds } : g))
       })
     },
-    [editingGroupId, flushGroupPatch]
+    [editingGroupId, scheduleLayers]
   )
 
   const editingGroupBounds = useMemo(() => {
@@ -1783,9 +1794,45 @@ export default function App() {
     [handleImportModeFile, handleImportSceneFile, notify]
   )
 
+  const activeEffect = effects.find(effect => effect.id === effState?.effect_id)
+  const solo = effState?.running && effState.effect_id === 'group_show' ? String(effState.params.solo_group_id || '') : ''
+  const selectLayer = (id: string | null) => {
+    closeGroupEditor()
+    setSelectedGroupId(id)
+    setEditingGroupId(id)
+    setLayerCreator(false)
+    inspect('effects')
+    drawerBody.current?.scrollTo(0, 0)
+  }
+  const playLayers = async (id?: string) => {
+    const res = id
+      ? await apiPost('/api/effects/start', {
+          effect_id: 'group_show', params: { solo_group_id: id, preview_group_id: '', preview_mode: '' },
+        })
+      : await apiPost('/api/groups/play', {})
+    setEffState(res.state)
+    setGroupPreviewMode('')
+    void patchStudioSettings({ color_mode: 'live' })
+  }
+  const copyLayers = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify({ scene: project?.name, led_groups: groups }, null, 2))
+      notify('info', 'Copied layer definitions, LED IDs, animations and parameters.')
+    } catch {
+      notify('error', 'Could not copy the layers. Allow clipboard access and try again.')
+    }
+  }
+  const paintButton = <button className="paint-action" aria-pressed={paintHolding} disabled={scanning || simulationMode}
+    onClick={handlePaintUnmapped}>{paintHolding ? 'Stop Paint' : 'Paint unmapped'}<kbd>P</kbd></button>
+  const cameraControls = <div className="camera-controls">
+    <button onClick={handleLockAllCams} disabled={simulationMode || scanning} title="Lock all camera exposures (L)">Lock cams</button>
+    <button onClick={handleToggleShowCameras} aria-pressed={showCameras} title="Show camera positions (C)">3D cams</button>
+    <button onClick={() => void patchStudioSettings({ show_pip: !showPip })} aria-pressed={showPip}
+      title={pipPausedForFx ? 'Preview paused during playback' : 'Show camera previews'}>PIP</button>
+  </div>
   return (
     <div
-      className={fieldOpen ? 'stage-root field-open' : 'stage-root'}
+      className={`stage-root ${workspace} ${railOpen ? 'rail-open' : ''} ${fieldOpen ? 'field-open' : ''} ${drawer === 'closed' ? 'collapsed' : ''}`}
       onDragOver={handleStageDragOver}
       onDragLeave={handleStageDragLeave}
       onDrop={(ev) => void handleStageDrop(ev)}
@@ -1820,50 +1867,10 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* FULL-BLEED 3D STAGE */}
-      <div className="stage-canvas">
-        <Viewport3D
-          acoustic={field.overlay}
-          map3d={map3d}
-          liveRgbRef={liveRgbRef}
-          subscribeLiveRgb={subscribeLiveRgb}
-          selectedLedId={selectedLed?.global_id ?? null}
-          onSelectLed={handleSelectLed}
-          selectedCameraViewId={selectedCamera?.view_id ?? null}
-          onSelectCamera={handleSelectCamera}
-          showCameras={!fieldOpen && showCameras}
-          colorMode={fieldOpen ? 'live' : colorMode}
-          offlineControllerIds={offlineControllerIds}
-          planeEditor={fieldOpen ? undefined : planeEditor}
-          onChangePlanes={handleViewportPlanesChange}
-          captureTool={fieldOpen ? undefined : captureTool}
-          onPaintLeds={handlePaintLeds}
-          nightMode={nightMode}
-          ledSize={ledSize}
-          onCanvasReady={(c) => {
-            canvasRef.current = c
-          }}
-        />
-      </div>
 
-      {/* TOP BENTO TELEMETRY HUD */}
-      <header className="hud-top">
-        <button
-          className="hud-brand"
-          onClick={handleBrandClick}
-          title="dotfun 3D LED Mapping Studio"
-        >
-          <span className="brand-logo-wrap">
-            <DotfunLogo height={20} />
-          </span>
-          <span className="brand-divider" />
-          <div className="brand-meta">
-            <div className="brand-title">
-              <span className={`status-orb ${effState?.running ? 'live' : ''}`} />
-              <span>LEDMAP 3D</span>
-            </div>
-            <div className="brand-sub">Spatial Studio</div>
-          </div>
+      <header className="masthead">
+        <button className="wordmark" onClick={handleBrandClick} title="DotFun LED Mapping Studio">
+          <DotfunLogo height={26} /><strong>LED Studio</strong>
           {brandSparkKey > 0 && (
             <span key={brandSparkKey} className="spark-layer" aria-hidden="true">
               {SPARK_VECTORS.map((v, i) => (
@@ -1876,127 +1883,32 @@ export default function App() {
             </span>
           )}
         </button>
-
-        {/* SCENE PICKER (CYCLE + MODAL) */}
-        <div className="scene-switcher" title="Switch or manage saved 3D scenes">
-          <button
-            className="scene-cycle-btn"
-            disabled={scenes.length <= 1 || sceneBusy || scanning}
-            onClick={() => void handleCycleScene(-1)}
-            aria-label="Previous scene"
-          >
-            ◀
-          </button>
-          <button
-            className="scene-pill"
-            onClick={() => setScenesOpen(true)}
-          >
-            <span className="scene-pill-name">
-              {sceneLocked && <span title="Scene locked — scans disabled" aria-label="Locked">🔒</span>}
-              <span>{project?.name || 'default'}</span>
-              <span style={{ opacity: 0.55, fontSize: 10 }}>▾</span>
-            </span>
-            <span className="scene-pill-meta">
-              {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
-              {sceneLocked ? ' · Locked' : ''}
-              {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
-            </span>
-          </button>
-          <button
-            className="scene-cycle-btn"
-            disabled={scenes.length <= 1 || sceneBusy || scanning}
-            onClick={() => void handleCycleScene(1)}
-            aria-label="Next scene"
-          >
-            ▶
-          </button>
-        </div>
-
-        <div className="bento-strip">
-          <button
-            className="kpi-chip"
-            onClick={() => setDrawer(drawer === 'controllers' ? 'closed' : 'controllers')}
-            title={
-              offlineMappedNames.length > 0
-                ? `Offline boxes shown in RED on map: ${offlineMappedNames.join(', ')}`
-                : 'WLED Controller Fleet'
-            }
-          >
-            <span className="kpi-label">{simulationMode ? 'SIMULATED FLEET' : 'WLED FLEET'}</span>
-            <span className="kpi-val">
-              {selectedCtrls.length} <small>({totalSelectedLeds} LEDs)</small>
-              {simulationMode ? (
-                <small className="sim-kpi-badge"> · SIM</small>
-              ) : (
-                offlineMappedNames.length > 0 && (
-                  <small className="offline-kpi-badge"> · {offlineMappedNames.length} offline</small>
-                )
-              )}
-            </span>
-          </button>
-          <button className="kpi-chip" onClick={() => setDrawer(drawer === 'cameras' ? 'closed' : 'cameras')}>
-            <span className="kpi-label">CAMERA FLEET</span>
-            <span className="kpi-val">{enabledCams.length}/{cameras.length} <small>online</small></span>
-          </button>
-          <button className="kpi-chip" onClick={() => setDrawer(drawer === 'scan' ? 'closed' : 'scan')}>
-            <span className="kpi-label">3D COVERAGE</span>
-            <span className="kpi-val accent">{coveragePct}% <small>{map3d ? `${map3d.measured_count}/${map3d.total_leds}` : 'unscanned'}</small></span>
-            <span className="mini-bar"><span style={{ width: `${coveragePct}%` }} /></span>
-            {sparkKey > 0 && (
-              <span key={sparkKey} className="spark-layer" aria-hidden="true">
-                {SPARK_VECTORS.map((v, i) => (
-                  <span
-                    key={i}
-                    className="spark-dot"
-                    style={{ '--sx': v.sx, '--sy': v.sy, background: v.color } as React.CSSProperties}
-                  />
-                ))}
-              </span>
-            )}
-          </button>
-          <div className="kpi-chip static">
-            <span className="kpi-label">PRECISION</span>
-            <span className="kpi-val">{map3d ? `${map3d.median_reproj_px}px` : '—'} <small>{map3d ? `${map3d.components.length} zone${map3d.components.length === 1 ? '' : 's'}` : ''}</small></span>
-          </div>
-        </div>
-
-        <div className="hud-right-tools">
-          <button
-            className={`sim-pill-btn ${simulationMode ? 'active' : ''}`}
-            onClick={() => void handleToggleSimulationMode()}
-            title={
-              simulationMode
-                ? 'Simulation Mode ON (zero UDP/WLED traffic) — click to switch to Live Hardware Mode'
-                : 'Switch to Offline Simulation Mode (preview & develop modes with zero WLED hardware)'
-            }
-          >
-            <span className="sim-dot" />
-            <span>{simulationMode ? 'SIM MODE' : 'LIVE'}</span>
-          </button>
+        <nav className="workspace-switch" aria-label="Workspace">
+          {(['studio','console','immersion'] as const).map(mode =>
+            <button key={mode} aria-pressed={workspace === mode} title={mode} aria-label={mode} onClick={() => {
+              setWorkspace(mode)
+              setRailOpen(false)
+            }}><Icon name={mode} /><span>{mode}</span></button>
+          )}
+        </nav>
+        <div className="mast-actions">
+          <ServerBadge connected={connected} />
           <button
             className={`sfx-btn ${sfxEnabled ? '' : 'muted-sfx'}`}
             onClick={() => setSfxEnabled((v) => !v)}
             title={sfxEnabled ? 'Mute sound cues' : 'Unmute sound cues'}
             aria-label={sfxEnabled ? 'Mute sound cues' : 'Unmute sound cues'}
           >
-            {sfxEnabled ? '♪' : '✕'}
+            {sfxEnabled ? '♪' : '♩̸'}
           </button>
-          <button className="cmd-trigger" onClick={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>
-            <span>Command</span>
-            <kbd>⌘K</kbd>
+          <button className="command" aria-label="Search commands" title="Search commands (⌘K)"
+            onClick={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>
+            <Icon name="search" /><kbd>⌘K</kbd>
           </button>
+          {touch ? <a className="add-phone" href="/cam"><Icon name="cam" />Field</a>
+            : <button className="add-phone" onClick={openQrModal} aria-label="Add Phone QR"><Icon name="phone" /><span>Add phone</span></button>}
         </div>
-        <FieldButton field={field} open={fieldOpen} onClick={() => setDrawer(fieldOpen ? 'effects' : 'field')} />
-        <AudioButton enabled={audioEnabled} scope={audioScope} open={() => {
-          setDrawer('effects')
-          requestAnimationFrame(() => {
-            const body = drawerBody.current
-            if (body) body.scrollTop = 0
-            body?.querySelector<HTMLInputElement>('.audio-reactive input')?.focus({ preventScroll: true })
-          })
-        }} />
       </header>
-
       {/* TOAST / SCAN PROGRESS PILL */}
       {(scanning || toast) && (
         <div className={`hud-toast ${toast?.kind === 'error' ? 'error' : toast?.kind === 'celebrate' ? 'celebrate' : ''}`}>
@@ -2017,19 +1929,112 @@ export default function App() {
         </div>
       )}
 
-      {/* COLLAPSIBLE BOTTOM-LEFT LIVE CAMERA PIP STRIP (auto-yields when Cams drawer is open to avoid duplicate MJPEG decoders) */}
-      {!fieldOpen && showPip && enabledCams.length > 0 && !pipPausedForFx && drawer !== 'cameras' && (
+
+      <main className="workspace">
+        <div className="scene-area">
+          <div className="scene-bar">
+            <button className="rail-toggle" aria-label="Scene layers" aria-pressed={railOpen} onClick={() => setRailOpen(v => !v)}>
+              <Icon name="layers" />
+            </button>
+            <Icon name="cube" size={20} />
+        <div className="scene-switcher" title="Switch or manage saved 3D scenes">
+          <button
+            className="scene-cycle-btn"
+            disabled={scenes.length <= 1 || sceneBusy || scanning}
+            onClick={() => void handleCycleScene(-1)}
+            aria-label="Previous scene"
+          >
+            ‹
+          </button>
+          <button
+            className="scene-pill"
+            onClick={() => setScenesOpen(true)}
+          >
+            <span className="scene-pill-name">
+              {sceneLocked && <span title="Scene locked — scans disabled" aria-label="Locked"><Icon name="lock" size={13} /></span>}
+              <span>{project?.name || 'default'}</span>
+              <span style={{ opacity: 0.55, fontSize: 10 }}>▾</span>
+            </span>
+            <span className="scene-pill-meta">
+              {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
+              {sceneLocked ? ' · Locked' : ''}
+              {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
+            </span>
+          </button>
+          <button
+            className="scene-cycle-btn"
+            disabled={scenes.length <= 1 || sceneBusy || scanning}
+            onClick={() => void handleCycleScene(1)}
+            aria-label="Next scene"
+          >
+            ›
+          </button>
+        </div>
+          <button
+            className={`sim-pill-btn ${simulationMode ? 'active' : ''}`}
+            disabled={scanning || !connected} onClick={() => void handleToggleSimulationMode()}
+            title={
+              simulationMode
+                ? 'Simulation Mode ON (zero UDP/WLED traffic) — click to switch to Live Hardware Mode'
+                : 'Switch to Offline Simulation Mode (preview & develop modes with zero WLED hardware)'
+            }
+          >
+            <span className="sim-dot" />
+            <span>{!connected ? 'Connecting…' : simulationMode ? 'Simulation' : 'Live'}</span>
+          </button>
+            <div className="scene-stats">
+              {offlineMappedNames.length > 0 && <button className="offline" title={offlineMappedNames.join(', ')}
+                onClick={() => inspect('controllers')}>{offlineMappedNames.length} offline</button>}
+              {map3d && <button title="Median reprojection error and zones" onClick={() => inspect('scan')}>
+                {map3d.median_reproj_px}px · {map3d.components.length} zone{map3d.components.length !== 1 ? 's' : ''}
+              </button>}
+              {effState?.running && <span>{Math.round(effState.actual_fps ?? 0)} fps</span>}
+            </div>
+            <button className="fold" aria-label="Toggle inspector" title="Toggle inspector" onClick={() => inspect(drawer === 'closed' ? 'effects' : 'closed')}>
+              <Icon name="studio" />
+            </button>
+          </div>
+          <div className="scene-content">
+            {railOpen && <button aria-label="Close layers" className="rail-dismiss" onClick={() => setRailOpen(false)} />}
+            <aside className="scene-rail">
+              <Layers groups={groups} selected={editingGroup?.id} solo={solo} total={map3d?.total_leds ?? totalSelectedLeds}
+                mixer={workspace === 'console'} choose={selectLayer} play={playLayers} patch={patchGroupLive}
+                disabled={scanning} copy={copyLayers} add={() => { selectLayer(null); setLayerCreator(true) }} />
+              <section className="installation">
+                <div className="rail-label">Installation</div>
+                <button onClick={() => inspect('controllers')} title={totalSelectedLeds + ' selected LEDs'}>
+                  <Icon name="chip" />Controllers<small>{selectedCtrls.length} / {controllers.length}</small>
+                </button>
+                <button onClick={() => inspect('cameras')}><Icon name="cam" />Cameras<small>{enabledCams.length} / {cameras.length}</small></button>
+                <button onClick={() => inspect('scan')}><Icon name="scan" />Coverage<small>{coveragePct}%</small>
+            {sparkKey > 0 && (
+              <span key={sparkKey} className="spark-layer" aria-hidden="true">
+                {SPARK_VECTORS.map((v, i) => (
+                  <span
+                    key={i}
+                    className="spark-dot"
+                    style={{ '--sx': v.sx, '--sy': v.sy, background: v.color } as React.CSSProperties}
+                  />
+                ))}
+              </span>
+            )}
+                </button>
+                <FieldButton field={field} open={fieldOpen} onClick={() => inspect(fieldOpen ? 'effects' : 'field')} />
+                <button onClick={openQrModal}><Icon name="phone" />Add phone QR</button>
+              </section>
+              {cameraControls}
+      {!touch && !fieldOpen && showPip && enabledCams.length > 0 && !pipPausedForFx && drawer !== 'cameras' && (
         <div className="pip-tray">
           <div className="pip-header">
             <span>LIVE CAMERAS ({enabledCams.length})</span>
             <div className="pip-actions">
               <button className="mini-btn" onClick={handleLockAllCams}>Lock AE</button>
-              <button className="mini-btn" onClick={() => setShowPip(false)}>Hide</button>
+              <button className="mini-btn" onClick={() => void patchStudioSettings({ show_pip: false })}>Hide</button>
             </div>
           </div>
           <div className="pip-row">
             {enabledCams.map((cam) => (
-              <div key={cam.id} className="pip-tile" onClick={() => setDrawer('cameras')}>
+              <div key={cam.id} className="pip-tile" onClick={() => inspect('cameras')}>
                 <CameraPreview cameraId={cam.id} alt={cam.name} online={cam.online} paused={scanning} intervalMs={350} />
                 <div className="pip-caption">
                   <span>{cam.name}</span>
@@ -2041,6 +2046,58 @@ export default function App() {
         </div>
       )}
 
+            </aside>
+            <div className="stage-canvas">
+        <Viewport3D
+          acoustic={field.overlay}
+          sceneName={project?.name}
+          controllers={project?.controllers}
+          projectedField={field.projection}
+          paintHolding={paintHolding}
+          ledInspector={!fieldOpen && selectedLed && (
+        <div className="led-inspector">
+          <div className="inspector-head">
+            <strong>LED #{selectedLed.global_id}</strong>
+            <button className="icon-btn" onClick={() => setSelectedLed(null)} aria-label="Close inspector">✕</button>
+          </div>
+          <div className="inspector-meta">
+            <span>{selectedLed.controller_name} · idx {selectedLed.led_index}</span>
+            <span style={{ display: 'flex', gap: 5 }}>
+              {offlineControllerIds.has(selectedLed.controller_id) && (
+                <span className="tag offline">offline</span>
+              )}
+              <span className={`tag ${selectedLed.source}`}>{selectedLed.source}</span>
+            </span>
+          </div>
+          <div className="mono-coords">
+            X {selectedLed.x.toFixed(3)} · Y {selectedLed.y.toFixed(3)} · Z {selectedLed.z.toFixed(3)}
+          </div>
+          <div className="inspector-foot">
+            <span>{selectedLed.views_count} views · {selectedLed.reproj_error_px}px err</span>
+            <button className="mini-btn primary" disabled={paintHolding || scanning} onClick={() => handleSelectLed(selectedLed)}>Blink LED</button>
+          </div>
+        </div>
+      )}
+          map3d={map3d}
+          liveRgbRef={liveRgbRef}
+          subscribeLiveRgb={subscribeLiveRgb}
+          selectedLedId={selectedLed?.global_id ?? null}
+          onSelectLed={handleSelectLed}
+          selectedCameraViewId={selectedCamera?.view_id ?? null}
+          onSelectCamera={handleSelectCamera}
+          showCameras={!fieldOpen && showCameras}
+          colorMode={fieldOpen ? 'live' : colorMode}
+          offlineControllerIds={offlineControllerIds}
+          planeEditor={fieldOpen || drawer !== 'effects' || immersion ? undefined : planeEditor}
+          onChangePlanes={handleViewportPlanesChange}
+          captureTool={fieldOpen || drawer !== 'effects' || immersion ? undefined : captureTool}
+          onPaintLeds={handlePaintLeds}
+          nightMode={nightMode}
+          ledSize={ledSize}
+          onCanvasReady={(c) => {
+            canvasRef.current = c
+          }}
+        />
       {/* SELECTED CAMERA SHOT FLOATING INSPECTOR CARD */}
       {!fieldOpen && selectedCamera && (
         <div className="led-inspector">
@@ -2068,46 +2125,24 @@ export default function App() {
         </div>
       )}
 
-      {/* SELECTED LED FLOATING INSPECTOR CARD */}
-      {!fieldOpen && selectedLed && (
-        <div className="led-inspector">
-          <div className="inspector-head">
-            <strong>LED #{selectedLed.global_id}</strong>
-            <button className="icon-btn" onClick={() => setSelectedLed(null)} aria-label="Close inspector">✕</button>
-          </div>
-          <div className="inspector-meta">
-            <span>{selectedLed.controller_name} · idx {selectedLed.led_index}</span>
-            <span style={{ display: 'flex', gap: 5 }}>
-              {offlineControllerIds.has(selectedLed.controller_id) && (
-                <span className="tag offline">offline</span>
-              )}
-              <span className={`tag ${selectedLed.source}`}>{selectedLed.source}</span>
-            </span>
-          </div>
-          <div className="mono-coords">
-            X {selectedLed.x.toFixed(3)} · Y {selectedLed.y.toFixed(3)} · Z {selectedLed.z.toFixed(3)}
-          </div>
-          <div className="inspector-foot">
-            <span>{selectedLed.views_count} views · {selectedLed.reproj_error_px}px err</span>
-            <button className="mini-btn primary" onClick={() => handleSelectLed(selectedLed)}>Blink LED</button>
+              {!fieldOpen && <div className="stage-tools">
+                {!paintHolding && <div className="views">
+                  {(['live','coverage','controller'] as const).map(mode => <button key={mode}
+                    onClick={() => void patchStudioSettings({ color_mode: mode })} aria-pressed={colorMode === mode}>
+                    {mode === 'live' ? 'Effect' : mode}
+                  </button>)}
+                </div>}
+                <button className="field-toggle" aria-label="Field overlay" aria-pressed={fieldOverlay} title="Show microphone activity over the scene"
+                  onClick={() => setFieldOverlay(v => !v)}><Icon name="field" /><span>Field overlay</span></button>
+                <button aria-label={immersion ? 'Exit Immersion' : 'Enter Immersion'} title="Immersion" onClick={() => setWorkspace(immersion ? 'studio' : 'immersion')}><Icon name="expand" /></button>
+              </div>}
+              {!fieldOpen && <div className="stage-hint">{map3d ? 'Drag to orbit · Scroll to zoom' : 'Choose Map to capture your first round'}</div>}
+            </div>
           </div>
         </div>
-      )}
-
-      {/* RIGHT SLIDE-OVER PRECISION DRAWER */}
-      {drawer !== 'closed' && (
-        <aside className="hud-drawer">
-          <div className="drawer-tabs">
-            {(['effects', 'scan', 'cameras', 'controllers'] as const).map((m, idx) => (
-              <button key={m} className={drawer === m ? 'active' : ''} onClick={() => setDrawer(m)}>
-                <kbd>{idx + 1}</kbd>{' '}
-                {m === 'effects' ? '3D FX' : m === 'scan' ? 'Scan' : m === 'cameras' ? 'Cams' : 'WLED'}
-              </button>
-            ))}
-            {fieldOpen && effState?.running && <button className="field-stop" onClick={togglePlay}>Stop</button>}
-            <button className="icon-btn" title="Collapse Panel" onClick={() => setDrawer('closed')}>⟩</button>
-          </div>
-
+        {!immersion && <aside className="inspector">
+          <InspectorTabs drawer={drawer} select={inspect} audio={audioEnabled} field={Boolean(field.summary?.settings.enabled)} />
+          {drawer !== 'closed' && <>
           <div className="drawer-body" key={drawer} ref={drawerBody}>
             {fieldOpen && <FieldPanel field={field} hasMap={Boolean(map3d?.leds.length)}
               simulate={handleToggleSimulationMode} current={effState?.running ? effState.effect_id : undefined}
@@ -2118,37 +2153,37 @@ export default function App() {
                 field.setPreview(true)
                 field.setMode('inspect')
               }} />}
-            {drawer === 'effects' && (
-              <>
-                <button className="field-entry" onClick={() => setDrawer('field')}>Acoustic Field <span>Sound map ›</span></button>
+            {drawer === 'audio' &&
                 <AudioReactive
                   scope={audioScope}
                   settings={audioSettings}
                   apiPost={apiPost}
                   onSettings={applyStudioSettings}
                 />
+            }
+            {(drawer === 'cameras' || drawer === 'controllers') && <>
+              <div className="device-choice">
+                <button aria-pressed={drawer === 'cameras'} onClick={() => inspect('cameras')}>Cameras · {enabledCams.length}/{cameras.length}</button>
+                <button aria-pressed={drawer === 'controllers'} onClick={() => inspect('controllers')}>Controllers · {selectedCtrls.length}/{controllers.length}</button>
+              </div>
+              {cameraControls}
+            </>}
+            {drawer === 'effects' && (
+              <>
+                {editingGroup && <button className="back-all" onClick={() => selectLayer(null)}>‹ All LEDs</button>}
+                {(editingGroup || layerCreator || activeEffect?.id === 'group_show') &&
                 <div className="card-block groups-studio-card">
                   <div className="groups-head">
                     <div className="section-label" style={{ marginBottom: 0 }}>
                       LED Groups ({groups.filter((g) => g.enabled).length}/{groups.length} on)
                     </div>
-                    <button
-                      className={`mini-btn ${effState?.effect_id === 'group_show' && effState?.running ? 'primary' : ''}`}
-                      disabled={groups.length === 0}
-                      onClick={async () => {
-                        const res = await apiPost('/api/groups/play', {})
-                        setEffState(res.state)
-                        setGroupPreviewMode('')
-                        void patchStudioSettings({ color_mode: 'live' })
-                      }}
-                    >
-                      {effState?.effect_id === 'group_show' && effState?.running ? 'Playing Groups' : 'Play All'}
-                    </button>
+                    {layerCreator && <button className="mini-btn" onClick={() => setLayerCreator(false)}>Done</button>}
+                    <button className="mini-btn" onClick={() => void playLayers()} disabled={scanning || !groups.length}>Play all</button>
                   </div>
                   <div className="plane-preset-save-row" style={{ marginTop: 6 }}>
                     <input
                       type="text"
-                      placeholder="New group (Tree, Sidewalk, Bushes, Inside...)"
+                      placeholder="Layer name"
                       value={newGroupName}
                       onChange={(ev) => setNewGroupName(ev.target.value)}
                       onKeyDown={(ev) => {
@@ -2166,7 +2201,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="group-list">
-                      {groups.map((grp) => {
+                      {groups.filter(g => !editingGroup || g.id === editingGroup.id).map((grp) => {
                         const isEditing = editingGroupId === grp.id
                         const isSelected = selectedGroupId === grp.id || isEditing
                         const activeGroupEffectMeta = effects.find((ef) => ef.id === grp.animation)
@@ -2207,16 +2242,9 @@ export default function App() {
                                 onClick={(ev) => {
                                   ev.stopPropagation()
                                   if (isEditing) {
-                                    closeGroupEditor()
+                                    selectLayer(null)
                                   } else {
-                                    if (editingGroupId) void flushGroupPatch(editingGroupId)
-                                    setSelectedGroupId(grp.id)
-                                    setEditingGroupId(grp.id)
-                                    setCaptureMode('orbit')
-                                    setGroupPreviewMode('')
-                                    if (effState?.effect_id !== 'group_show') {
-                                      void apiPost('/api/groups/play', {}).then((r) => setEffState(r.state))
-                                    }
+                                    selectLayer(grp.id)
                                   }
                                 }}
                               >
@@ -2227,9 +2255,11 @@ export default function App() {
                                 title="Delete group"
                                 onClick={async (ev) => {
                                   ev.stopPropagation()
+                                  if (!window.confirm('Delete layer “' + grp.name + '”?')) return
                                   if (isEditing) closeGroupEditor()
                                   if (selectedGroupId === grp.id) setSelectedGroupId(null)
-                                  await fetch(`/api/groups/${encodeURIComponent(grp.id)}`, { method: 'DELETE' })
+                                  const result = await fetch(`/api/groups/${encodeURIComponent(grp.id)}`, { method: 'DELETE' })
+                                  if (!result.ok) return notify('error', 'Could not delete this layer.')
                                   setGroups((prev) => prev.filter((x) => x.id !== grp.id))
                                   projectRevRef.current = -1
                                   await refreshAll()
@@ -2241,8 +2271,124 @@ export default function App() {
 
                             {isEditing && (
                               <div className="group-editor">
+                                <button className="mini-btn" aria-pressed={solo === grp.id} disabled={scanning}
+                                  onClick={() => void playLayers(solo === grp.id ? undefined : grp.id)}>
+                                  {solo === grp.id ? 'End solo' : 'Solo ' + grp.name}
+                                </button>
+                                <label className="slider-row" style={{ marginTop: 6 }}>
+                                  <span>Group Brightness</span>
+                                  <strong>{Math.round(grp.brightness * 100)}%</strong>
+                                  <input
+                                    type="range"
+                                    min={0.05}
+                                    max={1}
+                                    step={0.05}
+                                    value={grp.brightness}
+                                    onChange={(ev) => patchGroupLive(grp.id, { brightness: parseFloat(ev.target.value) })}
+                                  />
+                                </label>
+                                <label className="slider-row">
+                                  <span>Group Speed</span>
+                                  <strong>{Number(grp.params.speed ?? 1.0).toFixed(1)}×</strong>
+                                  <input
+                                    type="range"
+                                    min={0.1}
+                                    max={3.0}
+                                    step={0.1}
+                                    value={Number(grp.params.speed ?? 1.0)}
+                                    onChange={(ev) =>
+                                      patchGroupLive(grp.id, { params: { ...grp.params, speed: parseFloat(ev.target.value) } })
+                                    }
+                                  />
+                                </label>
+
+                                <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>
+                                  Animation for {grp.name}
+                                </div>
+                                <div className="plane-anim-grid">
+                                  {[
+                                    { id: 'icy_shooting_stars', label: 'Icy Stars' },
+                                    { id: 'matrix_rain', label: 'Matrix Rain' },
+                                    { id: 'fire_embers', label: 'Fire Embers' },
+                                    { id: 'prism_comets', label: 'Prism Comets' },
+                                    { id: 'laser_pulse', label: 'Laser Pulse' },
+                                    { id: 'aurora_curtain', label: 'Aurora' },
+                                  ].map((a) => (
+                                    <button
+                                      key={a.id}
+                                      className={`mini-btn ${grp.animation === a.id ? 'primary' : ''}`}
+                                      onClick={() => {
+                                        patchGroupLive(grp.id, { animation: a.id }, true)
+                                        if (groupPreviewMode) void setGroupPhysicalPreview(grp.id, '')
+                                      }}
+                                    >
+                                      {a.label}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                <div className="group-select-row" style={{ marginTop: 5 }}>
+                                  <select
+                                    className="group-select"
+                                    value={PLANE_ANIM_IDS.has(grp.animation) ? '' : grp.animation}
+                                    onChange={(ev) => {
+                                      const val = ev.target.value
+                                      if (!val) return
+                                      const meta = effects.find((ef) => ef.id === val)
+                                      patchGroupLive(
+                                        grp.id,
+                                        {
+                                          animation: val,
+                                          params: { ...(meta?.defaults || {}), ...grp.params },
+                                        },
+                                        true
+                                      )
+                                      if (groupPreviewMode) void setGroupPhysicalPreview(grp.id, '')
+                                    }}
+                                  >
+                                    <option value="">— Or choose any 3D / Custom Scene Effect —</option>
+                                    {selectableEffects.map((ef) => (
+                                      <option key={ef.id} value={ef.id}>
+                                        {ef.scope && ef.scope !== 'builtin' ? `★ ${ef.name} (Custom)` : ef.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                {(project?.plane_presets?.length ?? 0) > 0 && (
+                                  <div className="group-select-row" style={{ marginTop: 4 }}>
+                                    <select
+                                      className="group-select"
+                                      value=""
+                                      onChange={(ev) => {
+                                        const pid = ev.target.value
+                                        const pp = project?.plane_presets?.find((x) => x.id === pid)
+                                        if (!pp) return
+                                        patchGroupLive(
+                                          grp.id,
+                                          {
+                                            animation: pp.animation,
+                                            params: { ...grp.params, ...pp.params },
+                                          },
+                                          true
+                                        )
+                                        notify('info', `Applied preset "${pp.name}" to ${grp.name}`)
+                                      }}
+                                    >
+                                      <option value="">— Apply saved Plane Preset to {grp.name} —</option>
+                                      {(project?.plane_presets || []).map((pp) => (
+                                        <option key={pp.id} value={pp.id}>
+                                          {pp.name} ({pp.animation.replace(/_/g, ' ')})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
+
+                                <details open={!grp.led_ids.length}>
+                                  <summary>Edit LED selection · {grp.led_ids.length}</summary>
                                 <div className="tiny muted" style={{ marginBottom: 4 }}>
-                                  1. Select LEDs for {grp.name} ({grp.led_ids.length} selected)
+                                  Select LEDs for {grp.name} ({grp.led_ids.length} selected)
                                 </div>
                                 <div className="inline-btns">
                                   <button
@@ -2393,116 +2539,7 @@ export default function App() {
                                   </>
                                 )}
 
-                                <div className="tiny muted" style={{ marginTop: 8, marginBottom: 4 }}>
-                                  2. Scene / Animation for {grp.name}
-                                </div>
-                                <div className="plane-anim-grid">
-                                  {[
-                                    { id: 'icy_shooting_stars', label: 'Icy Stars' },
-                                    { id: 'matrix_rain', label: 'Matrix Rain' },
-                                    { id: 'fire_embers', label: 'Fire Embers' },
-                                    { id: 'prism_comets', label: 'Prism Comets' },
-                                    { id: 'laser_pulse', label: 'Laser Pulse' },
-                                    { id: 'aurora_curtain', label: 'Aurora' },
-                                  ].map((a) => (
-                                    <button
-                                      key={a.id}
-                                      className={`mini-btn ${grp.animation === a.id ? 'primary' : ''}`}
-                                      onClick={() => {
-                                        patchGroupLive(grp.id, { animation: a.id }, true)
-                                        if (groupPreviewMode) void setGroupPhysicalPreview(grp.id, '')
-                                      }}
-                                    >
-                                      {a.label}
-                                    </button>
-                                  ))}
-                                </div>
-
-                                <div className="group-select-row" style={{ marginTop: 5 }}>
-                                  <select
-                                    className="group-select"
-                                    value={PLANE_ANIM_IDS.has(grp.animation) ? '' : grp.animation}
-                                    onChange={(ev) => {
-                                      const val = ev.target.value
-                                      if (!val) return
-                                      const meta = effects.find((ef) => ef.id === val)
-                                      patchGroupLive(
-                                        grp.id,
-                                        {
-                                          animation: val,
-                                          params: { ...(meta?.defaults || {}), ...grp.params },
-                                        },
-                                        true
-                                      )
-                                      if (groupPreviewMode) void setGroupPhysicalPreview(grp.id, '')
-                                    }}
-                                  >
-                                    <option value="">— Or choose any 3D / Custom Scene Effect —</option>
-                                    {selectableEffects.map((ef) => (
-                                      <option key={ef.id} value={ef.id}>
-                                        {ef.scope && ef.scope !== 'builtin' ? `★ ${ef.name} (Custom)` : ef.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-
-                                {(project?.plane_presets?.length ?? 0) > 0 && (
-                                  <div className="group-select-row" style={{ marginTop: 4 }}>
-                                    <select
-                                      className="group-select"
-                                      value=""
-                                      onChange={(ev) => {
-                                        const pid = ev.target.value
-                                        const pp = project?.plane_presets?.find((x) => x.id === pid)
-                                        if (!pp) return
-                                        patchGroupLive(
-                                          grp.id,
-                                          {
-                                            animation: pp.animation,
-                                            params: { ...grp.params, ...pp.params },
-                                          },
-                                          true
-                                        )
-                                        notify('info', `Applied preset "${pp.name}" to ${grp.name}`)
-                                      }}
-                                    >
-                                      <option value="">— Apply saved Plane Preset to {grp.name} —</option>
-                                      {(project?.plane_presets || []).map((pp) => (
-                                        <option key={pp.id} value={pp.id}>
-                                          {pp.name} ({pp.animation.replace(/_/g, ' ')})
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                )}
-
-                                <label className="slider-row" style={{ marginTop: 6 }}>
-                                  <span>Group Brightness</span>
-                                  <strong>{Math.round(grp.brightness * 100)}%</strong>
-                                  <input
-                                    type="range"
-                                    min={0.05}
-                                    max={1}
-                                    step={0.05}
-                                    value={grp.brightness}
-                                    onChange={(ev) => patchGroupLive(grp.id, { brightness: parseFloat(ev.target.value) })}
-                                  />
-                                </label>
-                                <label className="slider-row">
-                                  <span>Group Speed</span>
-                                  <strong>{Number(grp.params.speed ?? 1.0).toFixed(1)}×</strong>
-                                  <input
-                                    type="range"
-                                    min={0.1}
-                                    max={3.0}
-                                    step={0.1}
-                                    value={Number(grp.params.speed ?? 1.0)}
-                                    onChange={(ev) =>
-                                      patchGroupLive(grp.id, { params: { ...grp.params, speed: parseFloat(ev.target.value) } })
-                                    }
-                                  />
-                                </label>
-
+                                </details>
                                 {!PLANE_ANIM_IDS.has(grp.animation) && activeGroupEffectMeta && (
                                   <>
                                     {Object.entries(activeGroupEffectMeta.defaults)
@@ -2737,87 +2774,19 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="card-block sim-preview-card">
-                  <div className="groups-head">
-                    <div className="section-label" style={{ marginBottom: 0 }}>
-                      3D Preview &amp; Mode Dev {simulationMode ? '· SIM' : ''}
-                    </div>
-                    <div className="inline-btns">
-                      <button
-                        className={`mini-btn ${nightMode ? 'primary' : ''}`}
-                        onClick={() => setNightMode((v) => !v)}
-                        title="True-dark night background & realistic off-LED floor"
-                      >
-                        {nightMode ? '🌙 Night' : 'Night'}
-                      </button>
-                      <button
-                        className={`mini-btn ${recordingClip ? 'danger' : ''}`}
-                        disabled={recordingClip}
-                        onClick={handleRecordClip}
-                        title="Record a 6-second .webm video clip of the 3D viewport to share"
-                      >
-                        {recordingClip ? '● Rec 6s...' : '● Rec 6s'}
-                      </button>
-                    </div>
+                }
+                {!editingGroup && !layerCreator && activeEffect && <div className="mode-heading">
+                  <div className="rail-label">{activeEffect.scope ?? 'Built-in'} mode
+                    <button title="Reset mode parameters" aria-label="Reset mode parameters" onClick={() => {
+                      if (!effState) return
+                      setEffState({ ...effState, params: activeEffect.defaults })
+                      queueEffectUpdate({ params: activeEffect.defaults })
+                    }}><Icon name="reset" /></button>
                   </div>
-                  <div className="sim-control-row">
-                    <button
-                      className={`mini-btn ${effState?.paused ? 'primary' : ''}`}
-                      disabled={!effState?.running}
-                      onClick={() => void handleSimControl(effState?.paused ? 'resume' : 'pause')}
-                      title="Pause or resume animation clock while keeping live edits visible"
-                    >
-                      {effState?.paused ? '▶ Resume' : '⏸ Pause'}
-                    </button>
-                    <button
-                      className="mini-btn"
-                      disabled={!effState?.running}
-                      onClick={() => void handleSimControl('step')}
-                      title="Advance one frame (1/30s)"
-                    >
-                      ⏭ Step
-                    </button>
-                    <button
-                      className="mini-btn"
-                      disabled={!effState?.running}
-                      onClick={() => void handleSimControl('reset')}
-                      title="Reset animation phase clock to t=0"
-                    >
-                      ↺ t=0
-                    </button>
-                    <label className="sim-bulb-slider" title="Adjust 3D LED bulb size">
-                      <span>Bulb</span>
-                      <input
-                        type="range"
-                        min={0.02}
-                        max={0.12}
-                        step={0.005}
-                        value={ledSize}
-                        onChange={(ev) => setLedSize(parseFloat(ev.target.value))}
-                      />
-                    </label>
-                  </div>
-                  <div className="inline-btns" style={{ marginTop: 6 }}>
-                    <button className="mini-btn primary" onClick={() => void handleCreateNewMode()}>
-                      + New Mode
-                    </button>
-                    <button
-                      className="mini-btn"
-                      onClick={() => modeFileInputRef.current?.click()}
-                      title="Import a .py shader or .ledmodes.zip pack (or drag-and-drop onto canvas)"
-                    >
-                      Import Mode
-                    </button>
-                    <button
-                      className="mini-btn"
-                      onClick={handleExportModesPack}
-                      title="Export all scene .py modes, LED groups, and plane presets as .ledmodes.zip"
-                    >
-                      Export Pack
-                    </button>
-                  </div>
-                </div>
-
+                  <h2>{activeEffect.name}</h2>
+                  <FXPreview effect={activeEffect} />
+                  {activeEffect.description && <details><summary>About this mode</summary><p>{activeEffect.description}</p></details>}
+                </div>}
                 {effState?.effect_errors && Object.keys(effState.effect_errors).length > 0 && (
                   <div className="card-block effect-error-card">
                     <div className="section-label" style={{ color: '#fca5a5', marginBottom: 4 }}>
@@ -2838,75 +2807,6 @@ export default function App() {
                     ))}
                   </div>
                 )}
-
-                <div className="section-label">
-                  {simulationMode ? 'Whole-Scene Shaders (3D Simulation · Zero UDP)' : 'Whole-Scene Shaders (UDP DDP :4048)'}
-                </div>
-                <div className="effect-grid">
-                  {effects.map((e) => {
-                    const isEditable = e.scope === 'scene' || e.scope === 'custom'
-                    return (
-                      <div
-                        key={e.id}
-                        role="button"
-                        tabIndex={0}
-                        className={`fx-tile ${effState?.effect_id === e.id ? 'selected' : ''}`}
-                        onClick={async () => {
-                          const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
-                          setEffState(res.state)
-                          void patchStudioSettings({ color_mode: 'live' })
-                        }}
-                        onKeyDown={async (ev) => {
-                          if (ev.key === 'Enter' || ev.key === ' ') {
-                            ev.preventDefault()
-                            const res = await apiPost('/api/effects/start', { effect_id: e.id, params: e.defaults })
-                            setEffState(res.state)
-                            void patchStudioSettings({ color_mode: 'live' })
-                          }
-                        }}
-                      >
-                        <span className="fx-tile-head">
-                          <strong>{e.name}</strong>
-                          {isEditable && (
-                            <span className={`fx-scope-badge ${e.scope}`}>
-                              {e.scope === 'scene' ? 'Scene' : 'Custom'}
-                            </span>
-                          )}
-                        </span>
-                        <small>{e.description}</small>
-                        {isEditable && (
-                          <div
-                            className="fx-tile-actions"
-                            onClick={(ev) => ev.stopPropagation()}
-                          >
-                            <button
-                              className="tiny-pill-btn"
-                              onClick={() => void handleOpenCodeEditor(e.id)}
-                              title="Edit Python source live in Studio (⌘S hot-reload)"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              className="tiny-pill-btn"
-                              onClick={() => void handleCopyModeCode(e.id)}
-                              title="Copy Python mode source to clipboard"
-                            >
-                              Copy
-                            </button>
-                            <a
-                              className="tiny-pill-btn"
-                              href={`/api/effects/custom/${encodeURIComponent(e.id)}/source?download=true`}
-                              download
-                              title="Download .py file"
-                            >
-                              ↓ .py
-                            </a>
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
 
                 {effState && isPlaneMode && (
                   <div className="card-block plane-studio-card">
@@ -3112,27 +3012,10 @@ export default function App() {
                   </div>
                 )}
 
-                {effState && (
-                  <div className="card-block">
-                    <div className="section-label">Live Parameters</div>
+                {effState && !editingGroup && !layerCreator && (
+                  <div className="parameter-list">
                     <label className="slider-row">
-                      <span>Brightness</span>
-                      <strong>{Math.round(effState.brightness * 100)}%</strong>
-                      <input
-                        type="range"
-                        min={0.05}
-                        max={1}
-                        step={0.05}
-                        value={effState.brightness}
-                        onChange={(ev) => {
-                          const b = parseFloat(ev.target.value)
-                          setEffState({ ...effState, brightness: b })
-                          queueEffectUpdate({ brightness: b })
-                        }}
-                      />
-                    </label>
-                    <label className="slider-row">
-                      <span>Speed</span>
+                      <span>Mode speed</span>
                       <strong>{Number(effState.params.speed ?? 0.8).toFixed(1)}×</strong>
                       <input
                         type="range"
@@ -3198,6 +3081,100 @@ export default function App() {
                           )
                         })
                     })()}
+                    {effState.effect_id === 'sweep_plane' && (
+                      <label className="field-col">
+                        <span>Sweep Axis</span>
+                        <select
+                          value={String(effState.params.axis ?? 'y')}
+                          onChange={async (ev) => {
+                            const params = { ...effState.params, axis: ev.target.value }
+                            setEffState({ ...effState, params })
+                            await apiPost('/api/effects/update', { params })
+                          }}
+                        >
+                          <option value="x">X Axis (Left–Right)</option>
+                          <option value="y">Y Axis (Vertical)</option>
+                          <option value="z">Z Axis (Depth)</option>
+                          <option value="diag">3D Diagonal</option>
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                )}
+                <details className="tool-section"><summary>Code, mode packs &amp; recording</summary>
+                <div className="card-block sim-preview-card">
+                  <div className="groups-head">
+                    <div className="section-label" style={{ marginBottom: 0 }}>
+                      3D Preview &amp; Mode Dev {simulationMode ? '· SIM' : ''}
+                    </div>
+                    <div className="inline-btns">
+                      <button
+                        className={`mini-btn ${nightMode ? 'primary' : ''}`}
+                        onClick={() => setNightMode((v) => !v)}
+                        title="True-dark night background & realistic off-LED floor"
+                      >
+                        {nightMode ? '🌙 Night' : 'Night'}
+                      </button>
+                      <button
+                        className={`mini-btn ${recordingClip ? 'danger' : ''}`}
+                        disabled={recordingClip}
+                        onClick={handleRecordClip}
+                        title="Record a 6-second .webm video clip of the 3D viewport to share"
+                      >
+                        {recordingClip ? '● Rec 6s...' : '● Rec 6s'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="sim-control-row">
+                    <label className="sim-bulb-slider" title="Adjust 3D LED bulb size">
+                      <span>Bulb</span>
+                      <input
+                        type="range"
+                        min={0.02}
+                        max={0.12}
+                        step={0.005}
+                        value={ledSize}
+                        onChange={(ev) => setLedSize(parseFloat(ev.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div className="inline-btns" style={{ marginTop: 6 }}>
+                    <button className="mini-btn primary" onClick={() => void handleCreateNewMode()}>
+                      + New Mode
+                    </button>
+                    <button
+                      className="mini-btn"
+                      onClick={() => modeFileInputRef.current?.click()}
+                      title="Import a .py shader or .ledmodes.zip pack (or drag-and-drop onto canvas)"
+                    >
+                      Import Mode
+                    </button>
+                    <button
+                      className="mini-btn"
+                      onClick={handleExportModesPack}
+                      title="Export all scene .py modes, LED groups, and plane presets as .ledmodes.zip"
+                    >
+                      Export Pack
+                    </button>
+                  </div>
+                </div>
+                </details>
+                {effState && <>
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={effState.mode_fade !== false}
+                        onChange={async (e) => {
+                          const mode_fade = e.target.checked
+                          setEffState({ ...effState, mode_fade })
+                          const res = await apiPost('/api/effects/update', { mode_fade })
+                          if (res?.state) setEffState(res.state)
+                        }}
+                      />
+                      <span>Fade between modes (2 s dissolve)</span>
+                    </label>
+                  <button className="panel-shortcut" onClick={() => inspect('audio')}><Icon name="audio" />Audio Reactive · {audioEnabled ? 'On' : 'Off'}<Icon name="arrow" /></button>
+                  <details className="tool-section"><summary>Playback, timing &amp; diagnostics</summary>
                     <label className="slider-row">
                       <span>Target FPS</span>
                       <strong>
@@ -3261,45 +3238,14 @@ export default function App() {
                     <label className="check-row">
                       <input
                         type="checkbox"
-                        checked={effState.mode_fade !== false}
-                        onChange={async (e) => {
-                          const mode_fade = e.target.checked
-                          setEffState({ ...effState, mode_fade })
-                          const res = await apiPost('/api/effects/update', { mode_fade })
-                          if (res?.state) setEffState(res.state)
-                        }}
-                      />
-                      <span>Fade between modes (2 s dissolve)</span>
-                    </label>
-                    <label className="check-row">
-                      <input
-                        type="checkbox"
                         checked={autoPausePip}
                         onChange={(e) => void patchStudioSettings({ auto_pause_pip: e.target.checked })}
                       />
                       <span>Pause camera PIP during FX (cleaner Wi-Fi)</span>
                     </label>
-                    {effState.effect_id === 'sweep_plane' && (
-                      <label className="field-col">
-                        <span>Sweep Axis</span>
-                        <select
-                          value={String(effState.params.axis ?? 'y')}
-                          onChange={async (ev) => {
-                            const params = { ...effState.params, axis: ev.target.value }
-                            setEffState({ ...effState, params })
-                            await apiPost('/api/effects/update', { params })
-                          }}
-                        >
-                          <option value="x">X Axis (Left–Right)</option>
-                          <option value="y">Y Axis (Vertical)</option>
-                          <option value="z">Z Axis (Depth)</option>
-                          <option value="diag">3D Diagonal</option>
-                        </select>
-                      </label>
-                    )}
-                  </div>
-                )}
-
+                  </details>
+                </>}
+                <details className="tool-section"><summary>3D viewport &amp; alignment</summary>
                 <div className="card-block">
                   <div className="section-label">3D Viewport & Alignment</div>
                   <div className="seg-group">
@@ -3371,11 +3317,22 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                </details>
               </>
             )}
 
             {drawer === 'scan' && (
               <>
+                <div className="map-summary">
+                  <div className="rail-label">Coverage · {coveragePct}%{paintHolding && ' · Paint active'}</div>
+                  <div className="map-counts">
+                    <span><b>{map3d?.measured_count ?? 0}</b>Measured · off</span>
+                    <span><b>{map3d?.interpolated_count ?? 0}</b>Filled · blue</span>
+                    <span><b>{map3d ? Math.max(0, map3d.total_leds - map3d.measured_count - map3d.interpolated_count) : 0}</b>Missing · red</span>
+                  </div>
+                  {paintButton}
+                  <small>After each successful scan, Paint shows gaps on the physical lights. Unlocated LEDs have no position in 3D.</small>
+                </div>
                 <div className="card-block">
                   <div className="section-label">Ternary ECC Optical Scanner</div>
                   <label className="field-col">
@@ -3410,13 +3367,13 @@ export default function App() {
                       <strong>🔒 Scene Locked:</strong> Scanning and round edits are disabled for <b>{project?.name}</b>. Unlock it in the Scene Picker to add or edit rounds.
                     </div>
                   )}
-                  <button className="primary full-btn" disabled={!scanning && sceneLocked} onClick={scanning ? handleCancelScan : handleStartScan}>
+                  <button className="primary full-btn" disabled={!scanning && (sceneLocked || simulationMode)} onClick={scanning ? handleCancelScan : handleStartScan}>
                     {scanning ? '✕ Cancel Scan' : sceneLocked ? '🔒 Scene Locked' : `Capture Round ${(project?.rounds.length ?? 0) + 1} (${enabledCams.length} Cams)`}
                   </button>
                   <div className="inline-btns">
                     <button
                       className={`mini-btn ${walkAround ? 'primary' : ''}`}
-                      disabled={sceneLocked}
+                      disabled={sceneLocked || simulationMode}
                       onClick={() => setWalkAround((v) => !v)}
                     >
                       {walkAround ? `Stop Walk-Around (${walkCountdown}s)` : `Walk-Around Loop (${walkIntervalSec}s)`}
@@ -3832,76 +3789,24 @@ export default function App() {
               </>
             )}
           </div>
-
-          <div className="drawer-footer-note">
-            <span>Run Good · Look Good · Feel Good</span>
-            <a href="https://www.dotfun.co" target="_blank" rel="noreferrer">dotfun.co</a>
-          </div>
-        </aside>
-      )}
-
-      {/* BOTTOM FLOATING FIELD DOCK */}
-      <div className="floating-dock">
-        <button className={`dock-btn ${effState?.running ? 'live' : ''}`} onClick={togglePlay} title="Space">
-          <span>
-            {effState?.running
-              ? simulationMode
-                ? '■ Stop Sim'
-                : '■ Stop DDP'
-              : simulationMode
-                ? '▶ Play Sim'
-                : '▶ Play DDP'}
-          </span>
-          <kbd>Space</kbd>
+          </>}
+        </aside>}
+      </main>
+      {!immersion && <FXTray effects={effects} activeId={effState?.effect_id} disabled={scanning}
+        onSelect={playMode} onEdit={handleOpenCodeEditor} onCopy={handleCopyModeCode} consoleMode={workspace === 'console'} />}
+      <Transport state={effState} name={activeEffect?.name} scanning={scanning} paint={paintHolding} simulation={simulationMode}
+        toggle={togglePlay} clock={handleSimControl} onPaint={handlePaintUnmapped} showMode={() => selectLayer(null)}
+        update={patch => {
+          if (!effState) return
+          setEffState({ ...effState, ...patch })
+          queueEffectUpdate(patch)
+        }}>
+        <AudioButton enabled={audioEnabled} scope={audioScope} open={() => inspect('audio')} />
+        <button className="scan-action" disabled={!scanning && (simulationMode || sceneLocked)} title="Scan round (S)"
+          onClick={scanning ? handleCancelScan : handleStartScan}>
+          {scanning ? 'Cancel scan' : 'Scan'}<kbd>S</kbd>
         </button>
-        <button
-          className="dock-btn primary"
-          disabled={!scanning && (sceneLocked || simulationMode)}
-          onClick={scanning ? handleCancelScan : handleStartScan}
-          title={
-            simulationMode
-              ? 'Disabled in Simulation Mode'
-              : sceneLocked
-                ? 'Scene is locked — unlock in Scene Picker to scan'
-                : 'S'
-          }
-        >
-          <span>{scanning ? '✕ Cancel Scan' : simulationMode ? 'Sim Mode' : sceneLocked ? '🔒 Locked' : 'Scan Round'}</span>
-          <kbd>S</kbd>
-        </button>
-        <button
-          className={`dock-btn ${paintHolding ? 'live' : ''}`}
-          disabled={simulationMode}
-          onClick={handlePaintUnmapped}
-          title={simulationMode ? 'Disabled in Simulation Mode' : 'P'}
-        >
-          <span>Paint Unmapped</span>
-          <kbd>P</kbd>
-        </button>
-        <button
-          className="dock-btn"
-          disabled={simulationMode}
-          onClick={handleLockAllCams}
-          title={simulationMode ? 'Disabled in Simulation Mode' : 'L'}
-        >
-          <span>Lock Cams</span>
-          <kbd>L</kbd>
-        </button>
-        <button className={`dock-btn ${showCameras ? 'active' : ''}`} onClick={handleToggleShowCameras} title="Toggle solved camera frustums in 3D viewer (C)">
-          <span>{showCameras ? '3D Cams' : '3D Cams Off'}</span>
-          <kbd>C</kbd>
-        </button>
-        <button className={`dock-btn ${showPip ? 'active' : ''}`} onClick={() => void patchStudioSettings({ show_pip: !showPip })}>
-          <span>PIP ({enabledCams.length})</span>
-        </button>
-        <button className="dock-btn" onClick={openQrModal}>
-          <span>Add Phone</span>
-        </button>
-        <button className={`dock-btn ${drawer !== 'closed' ? 'active' : ''}`} onClick={() => setDrawer(drawer === 'closed' ? 'effects' : 'closed')}>
-          <span>Inspector</span>
-        </button>
-      </div>
-
+      </Transport>
       {/* SCENE PICKER / MANAGER MODAL */}
       {scenesOpen && (
         <div className="cmd-backdrop" onClick={() => setScenesOpen(false)}>
@@ -4103,45 +4008,7 @@ export default function App() {
         </div>
       )}
 
-      {/* PHONE APK INSTALL QR MODAL */}
-      {qrOpen && (
-        <div className="cmd-backdrop" onClick={() => setQrOpen(false)}>
-          <div className="qr-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="qr-head">
-              <div>
-                <div style={{ marginBottom: 6 }}><DotfunLogo height={18} /></div>
-                <strong>Add a Phone to the Fleet (iPhone &amp; Android)</strong>
-                <div className="muted tiny">iPhones: scan the <b>Instant Web Cam (HTTPS)</b> QR code to stream straight from Safari (zero install—tap <i>Show Details → visit this website</i> once). Android: scan either QR to install the APK or use Web Cam.</div>
-              </div>
-              <button className="icon-btn" onClick={() => setQrOpen(false)} aria-label="Close">✕</button>
-            </div>
-            <div className="qr-grid">
-              {installUrls.length === 0 ? (
-                <div className="qr-card" style={{ gridColumn: '1 / -1' }}>
-                  <div className="muted">{qrLoading ? 'Loading QR codes...' : 'Studio host did not respond yet.'}</div>
-                  <button className="mini-btn primary" onClick={loadInstallUrls}>Retry</button>
-                </div>
-              ) : (
-                installUrls.map((item) => {
-                  const isCam = item.url.endsWith('/cam')
-                  return (
-                    <div key={item.url} className={`qr-card ${isCam ? 'featured' : ''}`}>
-                      <div className="section-label">{item.label}</div>
-                      <img
-                        className="qr-img"
-                        src={`/api/install-qr.png?url=${encodeURIComponent(item.url)}`}
-                        alt={item.label}
-                      />
-                      <a className="qr-url" href={item.url} target="_blank" rel="noreferrer">{item.url}</a>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
+      {qrOpen && <PhoneSetup {...phone} onClose={() => setQrOpen(false)} />}
       {/* IN-BROWSER PYTHON MODE CODE EDITOR MODAL */}
       {codeEditor && (
         <div

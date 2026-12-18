@@ -272,6 +272,7 @@ export interface EffectState {
   bottleneck_controller?: string
   max_bus_latch_ms?: number
   brightness: number
+  master_speed?: number
   params: Record<string, unknown>
   actual_fps?: number
   render_ms?: number

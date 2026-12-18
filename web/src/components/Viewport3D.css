@@ -1,0 +1,115 @@
+.viewport-tools,
+.paint-strip,
+.field-pins button,
+.field-pins > span {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  background: #181411ed;
+  border: 1px solid var(--df-border-strong);
+  border-radius: 8px;
+  color: var(--df-cream);
+}
+.viewport-tools {
+  bottom: 14px;
+  right: 14px;
+  padding: 2px;
+  z-index: 1;
+}
+.viewport-tools button {
+  cursor: pointer;
+  background: none;
+  color: inherit;
+  border: none;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 30px;
+  border-radius: 5px;
+}
+.viewport-tools button:hover,
+.viewport-tools button:focus-visible { background: var(--df-surface-hover); color: var(--df-gold); }
+.viewport-tools button:active { background: var(--df-brand-soft); }
+.viewport-inspector {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: min(270px, 100% - 20px);
+  max-height: max(100px, 100% - 110px);
+  overflow: auto;
+  z-index: 2;
+}
+.paint-strip {
+  bottom: 59px;
+  left: 14px;
+  right: 132px;
+  gap: 8px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--df-text-soft);
+  pointer-events: none;
+}
+.paint-strip canvas { width: 100%; min-width: 0; height: 10px; }
+.field-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  container-type: inline-size;
+}
+.field-pins > span {
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 9px;
+  top: 56px;
+  font-size: 11px;
+}
+.field-pins button {
+  isolation: isolate;
+  left: 0;
+  top: 0;
+  height: 30px;
+  padding: 0 8px;
+  justify-content: space-between;
+  gap: 5px;
+  pointer-events: auto;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--df-gold);
+  border-color: #e9cf7766;
+}
+.field-pins button[hidden] { display: none; }
+.field-pins button:is(:hover, :focus-visible, [aria-pressed=true]) {
+  z-index: 1;
+  border-color: var(--df-gold);
+  background: #342617;
+}
+.field-pins svg {
+  position: absolute;
+  inset: 0;
+  color: var(--df-gold);
+  pointer-events: none;
+}
+.field-pins b {
+  color: var(--df-cream);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.field-pins i {
+  position: absolute;
+  inset: auto 6px 1px;
+  height: 2px;
+  background: currentColor;
+  transform-origin: left;
+}
+@container (max-width: 479px) {
+  .field-pins button { padding-inline: 5px; font-size: 10px; }
+  .field-pins b span { display: none; }
+}
+@media (pointer: coarse) {
+  .viewport-tools button { width: 42px; height: 40px; }
+  .paint-strip { bottom: 66px; right: 14px; }
+}

@@ -555,6 +555,22 @@ def test_browser_webcam_longpoll_capture_and_tls_cert(tmp_path):
 
             cfg_res = await fleet.configure_camera(node.id, {"led_preset": True})
             assert cfg_res["ok"] is True and cfg_res["browser_best_effort"] is True
+
+            pending = asyncio.create_task(fleet.capture_single(node))
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="capture"):
+                fleet.pause_webcam(node.id)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            fleet.pause_webcam(node.id)
+            assert not node.online and node.enabled
+            assert node not in fleet.get_enabled_cameras()
+            assert not fleet.submit_webcam_preview(node.id, jpeg_bytes)
+            assert await fleet.poll_webcam_command(node.id) is None
+            resumed = fleet.register_webcam(node.id, node.name)
+            assert resumed in fleet.get_enabled_cameras()
+            assert await fleet.poll_webcam_command(node.id, timeout=0.01) == {"cmd": "noop"}
         finally:
             await fleet._client.aclose()
 
@@ -598,6 +614,7 @@ def test_studio_busy_status_and_phone_completion_chime():
 
         r_conflict = client.post("/api/map/paint-coverage")
         assert r_conflict.status_code == 409
+        assert client.post("/api/webcam/ios-web:stattest/pause").status_code == 409
 
         r_prev = client.post(
             "/api/webcam/ios-web:stattest/preview-frame?w=64&h=48",
@@ -615,6 +632,8 @@ def test_studio_busy_status_and_phone_completion_chime():
     assert sd["completion_seq"] == base_seq + 1
     assert sd["last_completion_status"] == "ok"
     assert sd["last_completion_message"] == "R99: 500/500 LEDs"
+    assert client.post("/api/webcam/ios-web:stattest/pause").status_code == 200
+    assert client.post("/api/webcam/missing/pause").status_code == 404
 
     # /cam page includes busy lock + Terran advisor voice playback
     r_cam = client.get("/cam")
@@ -623,6 +642,8 @@ def test_studio_busy_status_and_phone_completion_chime():
     assert "playScanStartedSound" in r_cam.text
     assert "applyStudioStatus" in r_cam.text
     assert "is-busy" in r_cam.text
+    assert "paint_after_scan: true" in r_cam.text
+    assert "/?touch=1" in r_cam.text
 
     # /api/audio serves both Terran advisor MP3 clips
     for clip in ("scan_started.mp3", "scan_complete.mp3"):

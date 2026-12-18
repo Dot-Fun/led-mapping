@@ -10,6 +10,7 @@ AGENT_LABEL="co.dotfun.led-mapping-studio"
 PORT="${LEDMAP_PORT:-8780}"
 OPEN_MODE="native"
 REMOTE_URL=""
+CLIENT_URL=""
 PIN_DOCK=1
 INSTALL_BOOT_AGENT=1
 
@@ -21,21 +22,34 @@ for arg in "$@"; do
     --open-mode=app) OPEN_MODE="native" ;;
     --open-mode=browser) OPEN_MODE="browser" ;;
     --open-mode=chrome-app) OPEN_MODE="chrome-app" ;;
+    --client-url=*)
+      CLIENT_URL="${arg#--client-url=}"
+      if [[ ! "$CLIENT_URL" =~ ^https?://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]]; then
+        echo "Provide a Studio HTTP(S) origin with --client-url." >&2
+        exit 2
+      fi
+      INSTALL_BOOT_AGENT=0
+      ;;
     --remote-url=*)
       REMOTE_URL="${arg#--remote-url=}"
       INSTALL_BOOT_AGENT=0
       ;;
     -h|--help)
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host>]"
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host> | --client-url=https://<host>]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host>]" >&2
+      echo "Usage: $0 [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host> | --client-url=https://<host>]" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ -n "$CLIENT_URL" && -n "$REMOTE_URL" ]]; then
+  echo "Choose either --client-url or --remote-url." >&2
+  exit 2
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "This installer is macOS-only." >&2
@@ -50,7 +64,7 @@ for tool in swiftc swift iconutil codesign; do
 done
 
 # Ensure web/dist is built so :8780 serves the Studio UI immediately (skipped in remote-client mode)
-if [[ -z "$REMOTE_URL" && ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
+if [[ -z "$REMOTE_URL$CLIENT_URL" && ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
   echo "Building Studio web UI..."
   (cd "$ROOT_DIR/web" && npm run build)
 fi
@@ -117,6 +131,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <integer>${PORT}</integer>
   <key>LEDMapOpenMode</key>
   <string>${OPEN_MODE}</string>
+  <key>LEDMapClientURL</key>
+  <string>${CLIENT_URL}</string>
   <key>LEDMapRemoteURL</key>
   <string>${REMOTE_URL}</string>
   <key>LEDMapLaunchAgentLabel</key>

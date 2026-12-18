@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -376,6 +376,60 @@ def test_lock_pauses_watcher_unlock_announces_new_and_auto_syncs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,paint,send_error", [
+    ("ternary_ecc", False, False),
+    ("ternary_ecc", True, False),
+    ("patch_update", True, False),
+    ("patch_update", True, True),
+])
+async def test_scan_paint_handoff(tmp_path, monkeypatch, mode, paint, send_error):
+    from ledmap.models import Map3DResult
+
+    s = server.state
+    ctrl = WLEDController(id="x", name="X", ip="127.0.0.1", led_count=1)
+    led = LEDDescriptor(global_id=5, controller_id="x", controller_name="X", led_index=0)
+    project = ProjectData(name="paint-test", created_at=time.time(), controllers=[ctrl], led_table=[led],
+                          map_3d=Map3DResult(measured_count=20))
+    monkeypatch.setattr(s, "project", project)
+    monkeypatch.setattr(s, "store", ProjectStore(tmp_path))
+    monkeypatch.setattr(s, "is_simulation_mode", lambda: False)
+    monkeypatch.setattr(s, "wled", WLEDRegistry(enable_mdns=False))
+    monkeypatch.setattr(s.wled, "poll_nodes_gossip_once", AsyncMock())
+    monkeypatch.setattr(s.wled, "refresh_all", AsyncMock())
+    monkeypatch.setattr(s.fleet, "lock_all_for_leds", AsyncMock())
+    monkeypatch.setattr(s, "sync_engine_scene", Mock())
+    monkeypatch.setattr(s, "broadcast", AsyncMock())
+    rnd = ScanRound(round_id="round_001", created_at=time.time())
+    monkeypatch.setattr(server, "run_scan_round", AsyncMock(return_value=rnd))
+    solved = Map3DResult(total_leds=1, unmapped_count=1)
+    monkeypatch.setattr(server, "solve_multi_round_3d", lambda *args: solved)
+    monkeypatch.setattr(server, "solve_anchored_patch_3d", lambda *args: (solved, {"moved": 0}))
+    send = Mock(side_effect=OSError("unavailable") if send_error else None)
+    monkeypatch.setattr(s.ddp, "send_global_frame", send)
+    req = server.ScanStartRequest(mode=mode)
+    if paint:
+        req.paint_after_scan = True
+    try:
+        res = await server.start_scan_round(req)
+        assert s.store.load(project.name).rounds == [rnd]
+        assert s.last_completion_status == "ok"
+        assert ("patch_info" in res) == (mode == "patch_update")
+        assert ("Paint could not start" in res["summary_text"]) == send_error
+        assert send.call_count == int(paint)
+        holding = paint and not send_error
+        assert res["paint_holding"] == s.status_dict()["paint_holding"] == holding
+        complete = s.broadcast.await_args.args[0]
+        assert complete["type"] == "scan_complete" and complete["paint_holding"] == holding
+        if holding:
+            s.broadcast.assert_any_await({"type": "paint_state", "holding": True})
+            frame = send.call_args.args[2]
+            assert not frame[:5].any() and tuple(frame[5]) == (255, 0, 0)
+    finally:
+        await s.stop_paint_hold()
+        await s.wled.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cancel_scan_stops_running_round(monkeypatch):
     """POST /api/scan/cancel stops a scan mid-capture: the start call answers 409 and Studio is free again."""
     from fastapi import HTTPException
@@ -400,9 +454,15 @@ async def test_cancel_scan_stops_running_round(monkeypatch):
 
     with pytest.raises(HTTPException, match="No scan is running"):
         await server.cancel_scan()
-    scan = asyncio.create_task(server.start_scan_round(server.ScanStartRequest()))
+    paint = AsyncMock()
+    monkeypatch.setattr(server, "_hold_coverage", paint)
+    scan = asyncio.create_task(server.start_scan_round(server.ScanStartRequest(paint_after_scan=True)))
     await asyncio.wait_for(started.wait(), 5)
     assert server.state.status_dict()["scanning"] is True
+    for action in (server.paint_coverage, server.play_groups_show, lambda: server.start_effect(server.EffectStartRequest())):
+        with pytest.raises(HTTPException) as conflict:
+            await action()
+        assert conflict.value.status_code == 409
     assert (await server.cancel_scan())["ok"] is True
     with pytest.raises(HTTPException) as exc:
         await scan
@@ -410,6 +470,7 @@ async def test_cancel_scan_stops_running_round(monkeypatch):
     assert server.state.status_dict()["busy"] is False
     assert server.state.last_completion_message == "Scan cancelled"
     assert server.state.project.rounds == [kept] and server.state.scan_task is None
+    paint.assert_not_awaited()
 
 
 @pytest.mark.asyncio
