@@ -4,7 +4,8 @@ import './AcousticField.css'
 
 const pct = (n: number) => Math.round(100 * n) + '%'
 
-export function useField(open: boolean, project?: string) {
+export function useField(open: boolean, project?: string, showOverlay = false, openInspector?: () => void) {
+  const detailed = open || showOverlay
   const [state, setState] = useState<FieldState>()
   const [error, setError] = useState('')
   const [selected, select] = useState<string | null>(null)
@@ -19,7 +20,13 @@ export function useField(open: boolean, project?: string) {
     setMode('inspect')
     setPreview(false)
     setError('')
-  }, [open, project, state?.simulation])
+  }, [project, state?.simulation])
+  useEffect(() => {
+    if (!open) {
+      setMode('inspect')
+      setPreview(false)
+    }
+  }, [open])
   useEffect(() => {
     setState(undefined)
     setSummary(undefined)
@@ -28,11 +35,11 @@ export function useField(open: boolean, project?: string) {
     let retry: number
     let active = true
     function connect() {
-      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/acoustic' + (open ? '' : '?compact=true'))
+      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/acoustic' + (detailed ? '' : '?compact=true'))
       ws.onmessage = e => {
         const next: FieldState = JSON.parse(e.data)
         if (!active || next.project !== project) return
-        if (open) setState(next)
+        if (detailed) setState(next)
         else setSummary(next)
       }
       ws.onclose = () => {
@@ -44,7 +51,7 @@ export function useField(open: boolean, project?: string) {
     }
     connect()
     return () => { active = false; clearTimeout(retry); ws.close() }
-  }, [open, project])
+  }, [detailed, project])
 
   async function send(body: object, calibration = false) {
     setError('')
@@ -78,7 +85,15 @@ export function useField(open: boolean, project?: string) {
       }
     },
   } : undefined
-  return {state, summary: open ? state : summary, mic, select, mode, setMode, kind, setKind, preview, setPreview, overlay, patch, edit, action,
+  const projection = showOverlay && state && state.project === project ? {
+    mics: state.mics, selected, enabled: state.settings.enabled,
+    onSelect: (id: string) => {
+      select(id)
+      setMode('inspect')
+      openInspector?.()
+    },
+  } : undefined
+  return {state, summary: detailed ? state : summary, mic, select, mode, setMode, kind, setKind, preview, setPreview, overlay, projection, patch, edit, action,
     error: error || (state ? state.error : 'Connecting to Studio…')}
 }
 type Field = ReturnType<typeof useField>
@@ -91,8 +106,8 @@ export function FieldButton({field, open, onClick}: {field:Field,open:boolean,on
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
       <circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M8 7a6.4 6.4 0 0 0 0 10M16 7a6.4 6.4 0 0 1 0 10M5 4a10.6 10.6 0 0 0 0 16M19 4a10.6 10.6 0 0 1 0 16"/>
     </svg>
-    Field {enabled && <><span>{mics.filter(m=>m.online).length}/{mics.length}</span>
-      <i style={{width:pct(Math.max(0,...mics.map(m=>m.activity)))}}/></>}
+    Sound map {enabled ? <><span>{mics.filter(m=>m.online).length}/{mics.length}</span>
+      <i style={{width:pct(Math.max(0,...mics.map(m=>m.activity)))}}/></> : <small>Off</small>}
   </button>
 }
 

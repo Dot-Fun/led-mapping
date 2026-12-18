@@ -82,20 +82,36 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func start() {
         startMotionTracking()
         sessionQueue.async { [weak self] in
-            self?.configureAndStartSession()
+            guard let self = self else { return }
+            if self.session.inputs.isEmpty || self.session.outputs.isEmpty {
+                self.configureAndStartSession()
+            } else {
+                // The preview layer and device settings survive a trip to Touch.
+                self.session.startRunning()
+                self.isRunning = true
+                self.applyHardwareSettings()
+            }
         }
     }
 
     func stop() {
         motionManager.stopDeviceMotionUpdates()
-        syntheticTimer?.cancel()
-        syntheticTimer = nil
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
+        sessionQueue.async {
+            self.syntheticTimer?.cancel()
+            self.syntheticTimer = nil
             if self.session.isRunning {
                 self.session.stopRunning()
             }
             self.isRunning = false
+            self.captureQueue.sync {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                self.latestJPEG = nil
+                self.latestPreviewJPEG = nil
+                self.lastGravityDevice = nil
+                for waiter in self.waiters { waiter.sem.signal() }
+                self.waiters.removeAll()
+            }
         }
     }
 

@@ -12,6 +12,7 @@ from ledmap.engine.plane_corridor import (
 
 GROUP_SHOW_DEFAULTS: dict[str, Any] = {
     "speed": 1.0,
+    "solo_group_id": "",
     "preview_group_id": "",
     "preview_mode": "",  # "" | "paint" | "planes"
 }
@@ -168,7 +169,8 @@ def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: An
     preview_mode = str(params.get("preview_mode") or "")
 
     out = np.zeros((n, 3), dtype=np.uint8)
-    base_dt = float(np.clip(getattr(ctx, "dt", 0.033), 0.0, 0.20))
+    # The engine bounds frame time before applying master speed and music.
+    base_dt = max(0.0, float(getattr(ctx, "dt", 0.033)))
 
     def _positions_for_group(grp: dict[str, Any]) -> np.ndarray:
         gid = str(grp.get("id") or "")
@@ -221,10 +223,12 @@ def effect_group_show(xyz: np.ndarray, t: float, params: dict[str, Any], ctx: An
         out[pos] = sub_rgb
         return out
 
-    # ── Normal Multi-Group Show: composite all enabled groups simultaneously ──
-    for grp in groups:
-        if not grp.get("enabled", True):
-            continue
+    # Solo temporarily overrides mutes, including the target's. Deleting the
+    # soloed group immediately restores the enabled mix.
+    solo_gid = str(params.get("solo_group_id") or "")
+    solo = next((g for g in groups if g.get("id") == solo_gid), None) if solo_gid else None
+    active_groups = [solo] if solo is not None else (g for g in groups if g.get("enabled", True))
+    for grp in active_groups:
         gid = str(grp.get("id") or "")
         pos = _positions_for_group(grp)
         if len(pos) == 0:

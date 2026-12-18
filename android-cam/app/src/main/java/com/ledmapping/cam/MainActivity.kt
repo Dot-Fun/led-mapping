@@ -1,6 +1,7 @@
 package com.ledmapping.cam
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -8,6 +9,7 @@ import android.content.res.ColorStateList
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.ToneGenerator
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -27,6 +29,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.doOnLayout
+import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +38,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -58,6 +62,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtEndpoint: TextView
     private lateinit var txtStatus: TextView
     private lateinit var txtRemote: TextView
+    private lateinit var txtPaint: TextView
+    private lateinit var btnTouch: Button
     private lateinit var btnScan: Button
     private lateinit var btnHeatmap: Button
     private lateinit var btnUndo: Button
@@ -79,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var resolveHostJob: Job? = null
     @Volatile
     private var studioBusy: Boolean = false
+    @Volatile
     private var studioScanning: Boolean = false
     @Volatile
     private var localBusy: Boolean = false
@@ -89,6 +96,7 @@ class MainActivity : AppCompatActivity() {
     private var statusPollJob: Job? = null
     private var activePlayer: MediaPlayer? = null
 
+    private val cameraSettings = CameraSettings()
     private var cameraController: CameraController? = null
     private var httpServer: CameraHttpServer? = null
     private var beacon: DiscoveryBeacon? = null
@@ -109,7 +117,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
         texturePreview = findViewById(R.id.texturePreview)
@@ -117,6 +124,8 @@ class MainActivity : AppCompatActivity() {
         txtEndpoint = findViewById(R.id.txtEndpoint)
         txtStatus = findViewById(R.id.txtStatus)
         txtRemote = findViewById(R.id.txtRemote)
+        txtPaint = findViewById(R.id.txtPaint)
+        btnTouch = findViewById(R.id.btnTouch)
         btnScan = findViewById(R.id.btnScan)
         btnHeatmap = findViewById(R.id.btnHeatmap)
         btnUndo = findViewById(R.id.btnUndo)
@@ -127,7 +136,12 @@ class MainActivity : AppCompatActivity() {
         btnUpdate = findViewById(R.id.btnUpdate)
 
         btnScan.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteScan() }
-        btnHeatmap.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction(if (paintHolding) "/api/map/paint-coverage/stop" else "/api/map/paint-coverage", null, "Painted Accuracy Heatmap (Green/Yellow/Red)") }
+        btnTouch.setOnClickListener { openTouchWorkspace() }
+        btnHeatmap.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            if (paintHolding) triggerRemoteAction("/api/map/paint-coverage/stop", null, "Paint stopped")
+            else triggerRemoteAction("/api/map/paint-coverage", null, "Paint on")
+        }
         btnUndo.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction("/api/rounds/undo-last", null, "Undid last round") }
         btnFx.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); triggerRemoteAction("/api/effects/toggle", null, "Toggled 3D FX") }
         btnLedPreset.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); cameraController?.applyLedScanPreset() }
@@ -135,26 +149,25 @@ class MainActivity : AppCompatActivity() {
         btnDim.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); toggleDim() }
         btnUpdate.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); downloadAndInstallUpdate() }
 
-        acquireLocks()
-
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1001)
-        } else {
-            startServices()
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startServices()
-        } else {
+        if (requestCode != 1001) return
+        if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
             txtStatus.text = "Camera permission required!"
+        } else if (cameraController == null && lifecycle.currentState == Lifecycle.State.RESUMED) {
+            startServices()
         }
     }
 
     private fun startServices() {
-        val controller = CameraController(this, texturePreview) { msg ->
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        acquireLocks()
+        val controller = CameraController(this, texturePreview, cameraSettings) { msg ->
             runOnUiThread {
                 txtStatus.text = msg
                 applyUiRotation(cameraController?.deviceOrientationDeg ?: 0)
@@ -168,9 +181,11 @@ class MainActivity : AppCompatActivity() {
             controller,
             infoProvider = { controller.buildInfoJson(deviceId, getLocalIp(), activeHttpPort, getBatteryPct()) },
             onHostDiscovered = { hint ->
-                if (lastStudioHint != hint || (studioHostUrl == null && resolveHostJob?.isActive != true)) {
-                    lastStudioHint = hint
-                    resolveAndConnectStudio(hint)
+                runOnUiThread {
+                    if (cameraController === controller && (lastStudioHint != hint || (studioHostUrl == null && resolveHostJob?.isActive != true))) {
+                        lastStudioHint = hint
+                        resolveAndConnectStudio(hint)
+                    }
                 }
             }
         )
@@ -193,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         }
         beacon = disc
         disc.start()
+        lastStudioHint?.let { resolveAndConnectStudio(it) }
 
         val ip = getLocalIp()
         txtEndpoint.text = "http://$ip:$activeHttpPort  ($deviceId)"
@@ -219,6 +235,8 @@ class MainActivity : AppCompatActivity() {
         paintHolding = on
         runOnUiThread {
             btnHeatmap.backgroundTintList = ColorStateList.valueOf(if (on) 0xFF15803D.toInt() else 0xFF26211E.toInt())
+            btnHeatmap.text = if (on) "Stop Paint" else "Paint"
+            txtPaint.visibility = if (on) View.VISIBLE else View.GONE
         }
     }
 
@@ -284,8 +302,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUiBusyState() {
         runOnUiThread {
-            val locked = studioBusy || localBusy
-            val btns = listOf(btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnUpdate)
+            val locked = studioBusy || studioScanning || localBusy
+            val btns = listOf(btnScan, btnHeatmap, btnUndo, btnFx, btnLedPreset, btnAuto, btnUpdate, btnTouch)
             for (b in btns) {
                 b.isEnabled = !locked
                 b.alpha = if (locked) 0.35f else 1.0f
@@ -295,7 +313,7 @@ class MainActivity : AppCompatActivity() {
                 btnScan.isEnabled = true
                 btnScan.alpha = 1.0f
             }
-            btnScan.text = if (studioScanning) "✕ CANCEL SCAN" else "⚡ SCAN ROUND"
+            btnScan.text = if (studioScanning) "Cancel scan" else "Scan round"
         }
     }
 
@@ -442,6 +460,7 @@ class MainActivity : AppCompatActivity() {
 
             var firstError: String? = null
             for (cand in candidates) {
+                if (!isActive) return@launch
                 try {
                     val conn = openStudioConnection(
                         "${cand.url}/api/status",
@@ -453,21 +472,23 @@ class MainActivity : AppCompatActivity() {
                     val code = conn.responseCode
                     conn.disconnect()
                     if (code in 200..299) {
-                        pinnedHost = cand.pinnedHost
-                        pinnedSslFactory = cand.sslFactory
-                        val changed = studioHostUrl != cand.url
-                        studioHostUrl = cand.url
-                        runOnUiThread {
+                        // Serialize the reconnect with onStop so a stale result
+                        // cannot restart polling while the camera is paused.
+                        withContext(Dispatchers.Main) {
+                            pinnedHost = cand.pinnedHost
+                            pinnedSslFactory = cand.sslFactory
+                            val changed = studioHostUrl != cand.url
+                            studioHostUrl = cand.url
                             txtRemote.setTextColor(0xFF4ADE80.toInt())
                             txtRemote.text = if (cand.isFallback) {
                                 "Connected to Studio (LAN): ${cand.url}"
                             } else {
                                 "Connected to Studio: ${cand.url}"
                             }
-                        }
-                        if (changed || statusPollJob?.isActive != true) {
-                            checkForUpdate(cand.url)
-                            startStatusPolling(cand.url)
+                            if (changed || statusPollJob?.isActive != true) {
+                                checkForUpdate(cand.url)
+                                startStatusPolling(cand.url)
+                            }
                         }
                         return@launch
                     }
@@ -477,14 +498,55 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            studioHostUrl = null
-            pinnedHost = null
-            pinnedSslFactory = null
-            statusPollJob?.cancel()
-            if (!localBusy) {
-                runOnUiThread {
+            withContext(Dispatchers.Main) {
+                studioHostUrl = null
+                pinnedHost = null
+                pinnedSslFactory = null
+                statusPollJob?.cancel()
+                if (!localBusy) {
                     txtRemote.setTextColor(0xFFF87171.toInt())
                     txtRemote.text = "Studio unreachable (${firstError ?: "network error"}) — enable Tailscale or use --lan-cam"
+                }
+            }
+        }
+    }
+
+    private fun readStatus(host: String): JSONObject {
+        val conn = openStudioConnection("$host/api/status", connectTimeoutMs = 2000, readTimeoutMs = 2500)
+        return try {
+            JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun openTouchWorkspace() {
+        if (studioBusy || studioScanning || localBusy) return
+        val host = studioHostUrl
+        if (host == null) {
+            txtRemote.text = "Connect to Studio to open Touch workspace."
+            return
+        }
+        localBusy = true
+        updateUiBusyState()
+        val controller = cameraController
+        uiScope.launch {
+            // A scan can start on another device between status polls.
+            val status = runCatching { readStatus(host) }.getOrNull()
+            runOnUiThread {
+                localBusy = false
+                updateUiBusyState()
+                if (lifecycle.currentState != Lifecycle.State.RESUMED || cameraController !== controller ||
+                    host != studioHostUrl || studioBusy || studioScanning) return@runOnUiThread
+                if (status == null || status.optBoolean("busy", true) || status.optBoolean("scanning", true)) {
+                    txtRemote.text = "Open Touch when Studio is connected and idle."
+                    return@runOnUiThread
+                }
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$host/?touch=1")))
+                    stopServices()
+                } catch (_: ActivityNotFoundException) {
+                    txtRemote.text = "No browser available to open Studio."
                 }
             }
         }
@@ -496,13 +558,10 @@ class MainActivity : AppCompatActivity() {
             var consecutiveFailures = 0
             while (isActive) {
                 try {
-                    val conn = openStudioConnection("$host/api/status", connectTimeoutMs = 2000, readTimeoutMs = 2500)
-                    val code = conn.responseCode
-                    val text = if (code in 200..299) conn.inputStream.bufferedReader().readText() else ""
-                    conn.disconnect()
-                    if (code in 200..299 && text.isNotEmpty()) {
+                    val obj = readStatus(host)
+                    if (!isActive) return@launch
+                    if (obj.has("busy")) {
                         consecutiveFailures = 0
-                        val obj = JSONObject(text)
                         val busy = obj.optBoolean("busy", false)
                         val scanning = obj.optBoolean("scanning", false)
                         val pct = obj.optInt("pct", 0)
@@ -561,6 +620,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {
                     consecutiveFailures++
                 }
+                if (!isActive) return@launch
                 if (consecutiveFailures >= 3) {
                     if (!localBusy) {
                         runOnUiThread {
@@ -568,7 +628,9 @@ class MainActivity : AppCompatActivity() {
                             txtRemote.text = "Studio connection lost — reconnecting..."
                         }
                     }
-                    lastStudioHint?.let { resolveAndConnectStudio(it) }
+                    withContext(Dispatchers.Main) {
+                        lastStudioHint?.let { resolveAndConnectStudio(it) }
+                    }
                     return@launch
                 }
                 delay(1000L)
@@ -600,14 +662,11 @@ class MainActivity : AppCompatActivity() {
                     put("mode", "ternary_ecc")
                     put("brightness", 165)
                     put("settle_ms", 140)
+                    put("paint_after_scan", true)
                 }.toString()
                 val resp = postJson("$host/api/scan/start", body, timeoutMs = 240_000)
                 val summary = resp.optString("summary_text", "Scan complete!")
-                // Immediately paint 3D accuracy heatmap so you see Green/Yellow/Red on the lights!
-                try {
-                    postJson("$host/api/map/paint-coverage", "{}")
-                } catch (_: Throwable) {
-                }
+                if (resp.has("paint_holding")) setPaintHolding(resp.getBoolean("paint_holding"))
                 runOnUiThread {
                     txtRemote.setTextColor(0xFF4ADE80.toInt())
                     txtRemote.text = "✓ $summary"
@@ -753,28 +812,46 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         if (cameraController != null) {
             txtEndpoint.text = "http://${getLocalIp()}:$activeHttpPort  ($deviceId)"
             cameraController?.ensureCameraOpen()
+        } else {
+            startServices()
         }
     }
 
-    override fun onDestroy() {
+    override fun onStop() {
+        stopServices()
+        super.onStop()
+    }
+
+    private fun stopServices() {
+        if (cameraController == null) return
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        resolveHostJob?.cancel()
         statusPollJob?.cancel()
+        studioHostUrl = null
         activePlayer?.let {
             try { it.stop() } catch (_: Throwable) {}
             try { it.release() } catch (_: Throwable) {}
         }
         activePlayer = null
-        uiScope.cancel()
         beacon?.stop()
         httpServer?.stop()
         cameraController?.stop()
+        cameraController = null
+        beacon = null
+        httpServer = null
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Throwable) {
         }
+    }
+
+    override fun onDestroy() {
+        uiScope.cancel()
         super.onDestroy()
     }
 }

@@ -22,7 +22,10 @@
         android:layout_gravity="top"
         android:background="#CC100F0F"
         android:orientation="vertical"
-        android:padding="14dp">
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -48,14 +51,24 @@
 
             <TextView
                 android:id="@+id/txtTitle"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
-                android:text="LEDMAP CAM"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
+                android:text="Field controls"
                 android:textColor="#E9CF77"
                 android:textSize="12sp"
-                android:textStyle="bold"
-                android:letterSpacing="0.12" />
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTouch"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:backgroundTint="#322924"
+                android:text="Touch workspace ↗"
+                android:textAllCaps="false"
+                android:textColor="#FFFBED"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <TextView
@@ -97,7 +110,18 @@
         android:orientation="vertical"
         android:padding="10dp">
 
-        <!-- Field Remote Controls: trigger scans & heatmap from ANY phone -->
+        <TextView
+            android:id="@+id/txtPaint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:gravity="center"
+            android:text="Measured off  ·  Blue interpolated  ·  Red unmapped"
+            android:textColor="#FFFBED"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <!-- Field controls -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -110,7 +134,10 @@
                 android:layout_height="52dp"
                 android:layout_weight="1.5"
                 android:backgroundTint="#FF3C00"
-                android:text="⚡ SCAN ROUND"
+                android:text="Scan round"
+                android:textAllCaps="false"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
                 android:textColor="#FFFBED"
                 android:textStyle="bold" />
 
@@ -121,7 +148,10 @@
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:backgroundTint="#26211E"
-                android:text="🎯 PAINT"
+                android:text="Paint"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:textAllCaps="false"
                 android:textColor="#FFFBED" />
 
             <Button
@@ -132,6 +162,7 @@
                 android:layout_weight="0.85"
                 android:backgroundTint="#26211E"
                 android:text="↩"
+                android:contentDescription="Undo last round"
                 android:textColor="#FFFBED" />
 
             <Button
@@ -142,6 +173,7 @@
                 android:layout_weight="0.9"
                 android:backgroundTint="#26211E"
                 android:text="▶ FX"
+                android:contentDescription="Toggle effects"
                 android:textColor="#E9CF77" />
         </LinearLayout>
 

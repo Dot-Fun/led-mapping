@@ -159,6 +159,7 @@ class SceneEffectSettings(BaseModel):
     effect_id: str = "sweep_plane"
     fps: float = 60.0
     brightness: float = 0.75
+    master_speed: float = Field(default=1.0, ge=0.1, le=3.0)
     params: dict[str, Any] = Field(default_factory=dict)
     sync_fps: bool = True
     sync_latch: bool = True

@@ -1,10 +1,119 @@
 import { useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent } from 'react'
 import * as THREE from 'three'
 import type { AcousticOverlayProps } from '../acoustic'
+import type { useField } from './AcousticField'
 import type { MappedLED3D } from '../types'
 import './AcousticOverlay.css'
 
 export type AcousticDraw = (renderer: THREE.WebGLRenderer) => void
+export type ProjectedField = NonNullable<ReturnType<typeof useField>['projection']>
+export type PlacePins = (camera: THREE.PerspectiveCamera, w: number, h: number) => void
+
+export function FieldPins({field, leds, paint, place, requestRender}: {
+  field: ProjectedField
+  leds: MappedLED3D[]
+  paint: boolean
+  place: MutableRefObject<PlacePins | null>
+  requestRender: MutableRefObject<() => void>
+}) {
+  const layer = useRef<HTMLDivElement>(null)
+  const anchors = useMemo(() => {
+    const byBox = new Map<string, MappedLED3D>()
+    for (const l of leds) {
+      if (l.source === 'measured' && l.led_index < (byBox.get(l.controller_id)?.led_index ?? 5)) {
+        byBox.set(l.controller_id, l)
+      }
+    }
+    return byBox
+  }, [leds])
+  const pins = field.mics.flatMap(m => {
+    if (m.x == null || m.z == null) return []
+    // Manual placement supplies only XZ. Automatic pins have an actual LED height.
+    const y = m.position === 'manual' ? 0 : anchors.get(m.id)?.y ?? 0
+    return [{m, point: new THREE.Vector3(m.x, y, m.z)}]
+  })
+
+  useLayoutEffect(() => {
+    const elements = layer.current!.querySelectorAll<HTMLButtonElement>('button')
+    const guides = layer.current!.querySelectorAll<SVGGElement>('g')
+    const p = new THREE.Vector3()
+    place.current = (camera, w, h) => {
+      const width = w < 480 ? 86 : 124
+      const min = Math.min(68, h / 2), max = Math.max(min, h - (paint ? 100 : 68))
+      const visible = pins.flatMap(({point, m}, i) => {
+        p.copy(point).project(camera)
+        const hidden = Math.max(Math.abs(p.x), Math.abs(p.y), Math.abs(p.z)) > 1
+        elements[i].hidden = hidden
+        guides[i].style.display = hidden ? 'none' : ''
+        return hidden ? [] : [{x: (1+p.x)*w/2, y: (1-p.y)*h/2, point, m, i}]
+      })
+      // Rank free label slots by distance, preferring ones that won't cover a microphone.
+      const occupied: [number, number][] = []
+      visible.forEach(({x, y, point, m, i}) => {
+        const node = elements[i]
+        const guide = guides[i]
+        const left = width / 2 + 6, right = w - left
+        let u = Math.max(left, Math.min(right, x)), v = Math.max(min, Math.min(max, y - 34))
+        let score = Infinity
+        for (let row = min; row <= max; row += 34) {
+          if ((row-y)**2 > score) continue
+          const taken = occupied.filter(([,b]) => Math.abs(b-row) < 34)
+          const options = [Math.max(left, Math.min(right, x)), left, right,
+            ...taken.flatMap(([a]) => [a-width-4, a+width+4])]
+          for (const col of options) {
+            if (col < left || col > right || taken.some(([a]) => Math.abs(a-col) < width+4)) continue
+            const covers = visible.some(q => Math.abs(q.x-col) < width/2+6 && Math.abs(q.y-row) < 20)
+            const cost = (x-col)**2 + (y-row)**2 + (covers ? 16000 : 0) + (row > y ? 400 : 0)
+            if (cost < score) { score = cost; u = col; v = row }
+          }
+        }
+        occupied.push([u,v])
+        node.style.transform = `translate(${u-width/2}px, ${v-15}px)`
+        node.style.width = width + 'px'
+        guide.setAttribute('transform', `translate(${u},${v})`)
+        const line = guide.querySelector('line')!
+        line.setAttribute('x2', String(x-u))
+        line.setAttribute('y2', String(y-v))
+        const dot = guide.querySelector('circle')!
+        dot.setAttribute('cx', String(x-u))
+        dot.setAttribute('cy', String(y-v))
+        const glow = guide.querySelector('ellipse')
+        if (glow) {
+          const r = Math.min(w, Math.max(8, h * camera.projectionMatrix.elements[5] * m.radius / (2 * camera.position.distanceTo(point))))
+          glow.setAttribute('cx', String(x-u))
+          glow.setAttribute('cy', String(y-v))
+          glow.setAttribute('rx', String(r))
+          glow.setAttribute('ry', String(r * Math.max(.16, Math.abs(camera.matrixWorld.elements[9]))))
+        }
+      })
+    }
+    requestRender.current()
+    return () => { place.current = null }
+  }, [pins, paint, place, requestRender])
+
+  return <div className="field-pins" ref={layer} role="group" aria-label="Acoustic Field overlay">
+    {!pins.length && <span>No microphone positions · Place a box in Field</span>}
+    <svg width="100%" height="100%" aria-hidden="true">
+      {pins.map(({m}) => <g key={m.id}>
+        {!paint && field.enabled && m.online && !m.muted && m.activity > 0 &&
+          <ellipse fill="currentColor" opacity={m.activity * .22} />}
+        <line stroke="currentColor" opacity=".65" />
+        <circle r="3" fill="currentColor"/>
+      </g>)}
+    </svg>
+    {pins.map(({m}) => {
+      const level = field.enabled && m.online && !m.muted ? m.activity : 0
+      const status = m.muted ? 'Muted' : !field.enabled ? 'Off' : !m.online ? 'Offline' : Math.round(level * 100) + '%'
+      const label = `${m.name} · ${status} · ${m.position} · Open in Field`
+      const shortName = m.name.split(' ')[0]
+      return <button type="button" key={m.id} aria-label={label} title={label}
+        aria-pressed={field.selected === m.id} onClick={() => field.onSelect(m.id)}>
+        <b>{shortName}<span>{m.name.slice(shortName.length)}</span></b>{status}
+        <i style={{transform: `scaleX(${level})`}} />
+      </button>
+    })}
+  </div>
+}
 
 interface Props {
   field: AcousticOverlayProps

@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { Map3DResult, MappedLED3D, SolvedCameraPose } from '../types'
+import type { Map3DResult, MappedLED3D, SolvedCameraPose, WLEDController } from '../types'
 import type { AcousticOverlayProps } from '../acoustic'
-import { AcousticOverlay, type AcousticDraw } from './AcousticOverlay'
+import { AcousticOverlay, FieldPins, type AcousticDraw, type PlacePins, type ProjectedField } from './AcousticOverlay'
 import { pointInPolygon2D } from '../utils/groupGeometry'
+import './Viewport3D.css'
 
 export interface PlaneEditorState {
   visible: boolean
@@ -26,8 +27,15 @@ export interface CaptureToolState {
 
 interface Props {
   acoustic?: AcousticOverlayProps
+  projectedField?: ProjectedField
+  paintHolding?: boolean
+  controllers?: WLEDController[]
+  sceneName?: string
+  ledInspector?: React.ReactNode
   map3d: Map3DResult | null
-  liveRgbRef: React.MutableRefObject<Uint8Array | null>
+  connected: boolean
+  playingEffect: string | null
+  simulationMode: boolean
   subscribeLiveRgb: (fn: (rgb: Uint8Array) => void) => () => void
   selectedLedId: number | null
   onSelectLed: (led: MappedLED3D) => void
@@ -78,10 +86,64 @@ function createLedSpriteTexture(): THREE.CanvasTexture {
   return tex
 }
 
+// Unmapped LEDs have no 3D position. Show the actual gaps in controller wiring order.
+function PaintStrip({controllers, map}: {controllers: WLEDController[], map: Map3DResult | null}) {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    const el = canvas.current!
+    const ctx = el.getContext('2d')!
+    const active = controllers.filter(c => c.selected && c.led_count > 0)
+    const sources = new Map<string, Map<number, string>>()
+    for (const led of map?.leds ?? []) {
+      if (!sources.has(led.controller_id)) sources.set(led.controller_id, new Map())
+      sources.get(led.controller_id)!.set(led.led_index, led.source)
+    }
+    const total = active.reduce((sum, c) => sum + c.led_count, 0)
+    const draw = () => {
+      el.width = Math.max(1, Math.round(el.clientWidth * devicePixelRatio))
+      let offset = 0
+      for (const c of active) {
+        const end = Math.round((offset + c.led_count) * el.width / total)
+        const start = Math.round(offset * el.width / total)
+        const width = Math.max(1, end - start - 2)
+        offset += c.led_count
+        ctx.fillStyle = '#080706'
+        ctx.fillRect(start, 0, width, el.height)
+        if (c.bridge_only) continue
+        const status = sources.get(c.id)
+        // At small sizes a single red gap takes priority over adjacent blue pixels.
+        for (const red of [false,true]) {
+          ctx.fillStyle = red ? '#ff281c' : '#2462ff'
+          for (let i = 0; i < c.led_count; i++) {
+            const source = status?.get(i) ?? 'unmapped'
+            if (source === (red ? 'unmapped' : 'interpolated')) {
+              const x = Math.floor(i * width / c.led_count)
+              ctx.fillRect(start + x, 0, Math.max(1, Math.floor((i+1)*width/c.led_count) - x), el.height)
+            }
+          }
+        }
+      }
+    }
+    const observer = new ResizeObserver(draw)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [controllers, map])
+  return <div className="paint-strip" title="By controller in wiring order. Red is unmapped, blue is interpolated. Measured LEDs and bridges stay dark.">
+    Wiring <canvas ref={canvas} height={10} role="img" aria-label="Paint output by controller and LED index" />
+  </div>
+}
+
 export const Viewport3D: React.FC<Props> = React.memo(({
   acoustic,
+  projectedField,
+  paintHolding = false,
+  controllers,
+  sceneName,
+  ledInspector,
   map3d,
-  liveRgbRef,
+  connected,
+  playingEffect,
+  simulationMode,
   subscribeLiveRgb,
   selectedLedId,
   onSelectLed,
@@ -99,7 +161,14 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   onCanvasReady,
 }) => {
   const fieldDraw = useRef<AcousticDraw | null>(null)
-  const field = planeEditor?.visible || (captureTool && captureTool.mode !== 'orbit') ? undefined : acoustic
+  const editing = planeEditor?.visible || (captureTool && captureTool.mode !== 'orbit')
+  const field = editing ? undefined : acoustic
+  const placePins = useRef<PlacePins | null>(null)
+  const viewAction = useRef<(factor?: number) => void>(() => {})
+  const fitted = useRef(false)
+  const inspector = useRef<HTMLDivElement>(null)
+  const selection = useRef({onSelectLed, onSelectCamera})
+  selection.current = {onSelectLed, onSelectCamera}
   const mountRef = useRef<HTMLDivElement | null>(null)
   const brushRingRef = useRef<HTMLDivElement | null>(null)
   const polySvgRef = useRef<SVGSVGElement | null>(null)
@@ -108,17 +177,15 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   const planeGroupRef = useRef<THREE.Group | null>(null)
   const selectHaloRef = useRef<THREE.Mesh | null>(null)
   const visibleLedsRef = useRef<MappedLED3D[]>([])
-  const sceneBoundsRef = useRef<{ center: THREE.Vector3; span: number }>({
+  const sceneBoundsRef = useRef({
     center: new THREE.Vector3(0, 0, 0),
     span: 2.0,
+    alongZ: false,
   })
   const sceneRef = useRef<THREE.Scene | null>(null)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const spriteTexRef = useRef<THREE.CanvasTexture | null>(null)
-  const selectedIdRef = useRef<number | null>(null)
-  const offlineIdsRef = useRef<Set<string>>(offlineControllerIds)
-  offlineIdsRef.current = offlineControllerIds
   const planeEditorRef = useRef<PlaneEditorState | null | undefined>(planeEditor)
   planeEditorRef.current = planeEditor
   const onChangePlanesRef = useRef(onChangePlanes)
@@ -153,11 +220,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     setPolyCount(0)
     syncPolySvgRef.current()
   }, [captureTool?.mode])
-
-  useEffect(() => {
-    selectedIdRef.current = selectedLedId
-    requestRenderRef.current()
-  }, [selectedLedId])
 
   useEffect(() => {
     const mode = captureTool?.mode
@@ -203,6 +265,35 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
+    let followResize = true
+    viewAction.current = factor => {
+      if (factor) {
+        followResize = false
+        camera.position.sub(controls.target).multiplyScalar(factor).add(controls.target)
+      } else {
+        followResize = true
+        const {center, alongZ, span} = sceneBoundsRef.current
+        const eye = (alongZ ? new THREE.Vector3(1,.44,.24) : new THREE.Vector3(.24,.44,1)).normalize()
+        const right = new THREE.Vector3().crossVectors(camera.up, eye).normalize()
+        const up = new THREE.Vector3().crossVectors(eye, right)
+        const ySlope = Math.tan(camera.fov * Math.PI / 360) * .75
+        const xSlope = ySlope * camera.aspect * 1.12
+        const p = new THREE.Vector3()
+        let distance = span * .35
+        // Fit the actual point cloud into the frustum, leaving space for the stage tools.
+        for (const l of visibleLedsRef.current) {
+          p.set(l.x,l.y,l.z).sub(center)
+          const reach = Math.max(Math.abs(p.dot(right)) / xSlope, Math.abs(p.dot(up)) / ySlope)
+          distance = Math.max(distance, p.dot(eye) + reach + ledSizeRef.current)
+        }
+        controls.target.copy(center)
+        camera.position.copy(center).addScaledVector(eye, distance)
+        camera.far = Math.max(200, distance + 5*span)
+        camera.updateProjectionMatrix()
+      }
+      controls.update()
+      requestRenderRef.current()
+    }
 
     const grid = new THREE.GridHelper(6, 24, 0x2f2621, 0x1a1513)
     grid.position.y = -1.2
@@ -385,6 +476,9 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     let dampFrames = 0
     let dragging = false
     const clock = new THREE.Clock()
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+    let pinsDirty = true
+    let placed: PlacePins | null = null
 
     const scheduleFrame = () => {
       if (raf === 0) {
@@ -402,12 +496,27 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       const haloActive = Boolean(selectHaloRef.current && selectHaloRef.current.visible)
       if (haloActive && selectHaloRef.current && cameraRef.current) {
         const t = clock.getElapsedTime()
-        const pulse = 1.0 + 0.28 * Math.sin(t * 6.5)
+        const pulse = reducedMotion.matches ? 1 : 1.0 + 0.28 * Math.sin(t * 6.5)
         selectHaloRef.current.scale.setScalar(pulse)
         selectHaloRef.current.quaternion.copy(cameraRef.current.quaternion)
       }
       renderer.render(scene, camera)
-      if (dragging || dampFrames > 0 || haloActive) {
+      if (placePins.current && (pinsDirty || placed !== placePins.current)) {
+        placePins.current(camera, el.clientWidth, el.clientHeight)
+        placed = placePins.current
+        pinsDirty = false
+      }
+      if (inspector.current && haloActive) {
+        const card = inspector.current
+        projVec.copy(halo.position).project(camera)
+        const x = (1 + projVec.x) * el.clientWidth / 2
+        const y = (1 - projVec.y) * el.clientHeight / 2
+        const u = x + 26 + card.offsetWidth <= el.clientWidth ? x + 16 : x - card.offsetWidth - 16
+        const v = y - card.offsetHeight / 2
+        const clamp = (n: number, size: number, margin: number) => Math.max(margin, Math.min(size-margin, n))
+        card.style.transform = `translate(${clamp(u, el.clientWidth - card.offsetWidth, 10)}px, ${clamp(v, el.clientHeight - card.offsetHeight, 55)}px)`
+      }
+      if (dragging || dampFrames > 0 || (haloActive && !reducedMotion.matches)) {
         if (!dragging && dampFrames > 0) dampFrames -= 1
         scheduleFrame()
       }
@@ -416,11 +525,13 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     requestRenderRef.current = scheduleFrame
 
     const onControlStart = () => {
+      followResize = false
       dragging = true
       dampFrames = 30
       scheduleFrame()
     }
     const onControlChange = () => {
+      pinsDirty = true
       dampFrames = Math.max(dampFrames, 24)
       scheduleFrame()
     }
@@ -433,7 +544,6 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     controls.addEventListener('change', onControlChange)
     controls.addEventListener('end', onControlEnd)
 
-    const onSelectCameraRef = { current: onSelectCamera }
     let downX = 0
     let downY = 0
     let dragPlaneRole: 'start' | 'end' | null = null
@@ -742,13 +852,13 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       setPointerFromEvent(ev)
       raycaster.setFromCamera(pointer, cameraRef.current)
 
-      if (camGroupRef.current && camGroupRef.current.children.length > 0 && onSelectCameraRef.current) {
+      if (camGroupRef.current && camGroupRef.current.children.length > 0 && selection.current.onSelectCamera) {
         const camHits = raycaster.intersectObjects(camGroupRef.current.children, true)
         for (const h of camHits) {
           let cur: THREE.Object3D | null = h.object
           while (cur) {
             if (cur.userData?.solvedCamera) {
-              onSelectCameraRef.current(cur.userData.solvedCamera as SolvedCameraPose)
+              selection.current.onSelectCamera(cur.userData.solvedCamera as SolvedCameraPose)
               return
             }
             cur = cur.parent
@@ -760,7 +870,7 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       const hits = raycaster.intersectObject(pointsRef.current)
       if (hits.length > 0 && hits[0].index !== undefined) {
         const led = visibleLedsRef.current[hits[0].index]
-        if (led) onSelectLed(led)
+        if (led) selection.current.onSelectLed(led)
       }
     }
 
@@ -776,11 +886,13 @@ export const Viewport3D: React.FC<Props> = React.memo(({
 
     const ro = new ResizeObserver(() => {
       if (!el) return
-      const w = el.clientWidth
+      const w = Math.max(1, el.clientWidth)
       const h = Math.max(1, el.clientHeight)
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h)
+      pinsDirty = true
+      if (followResize && fitted.current) viewAction.current()
       scheduleFrame()
     })
     ro.observe(el)
@@ -807,7 +919,11 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       renderer.dispose()
       el.removeChild(renderer.domElement)
     }
-  }, [onSelectLed, onSelectCamera])
+  }, [])
+
+  useEffect(() => {
+    fitted.current = false
+  }, [sceneName])
 
   // Rebuild LED points + camera frustums when map3d changes
   useEffect(() => {
@@ -835,6 +951,8 @@ export const Viewport3D: React.FC<Props> = React.memo(({
     }
 
     if (!map3d) {
+      visibleLedsRef.current = []
+      fitted.current = false
       requestRenderRef.current()
       return
     }
@@ -856,6 +974,16 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       sceneBoundsRef.current = {
         center: new THREE.Vector3((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5),
         span: Math.max(0.6, maxX - minX, maxY - minY, maxZ - minZ),
+        alongZ: maxZ - minZ > maxX - minX,
+      }
+      if (gridRef.current) {
+        const {center, span} = sceneBoundsRef.current
+        gridRef.current.position.set(center.x, minY - span * .05, center.z)
+        gridRef.current.scale.setScalar(span * .55)
+      }
+      if (!fitted.current) {
+        viewAction.current()
+        fitted.current = true
       }
     }
     planeGroupRef.current?.userData.sync?.(planeEditorRef.current)
@@ -907,64 +1035,18 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       }
     }
     requestRenderRef.current()
-  }, [map3d, showCameras, selectedCameraViewId])
+  }, [map3d, showCameras, selectedCameraViewId, sceneName])
 
-  // Fast in-place WebGL color-buffer updater (zero React re-renders during live playback!)
-  const applyLiveRgbDirect = useRef<(rgb: Uint8Array) => void>(() => {})
-  applyLiveRgbDirect.current = (rgb: Uint8Array) => {
-    const pts = pointsRef.current
-    if (!pts || colorMode !== 'live' || fieldDraw.current) return
-    if (captureToolRef.current && captureToolRef.current.mode !== 'orbit') return
-    const colAttr = pts.geometry.getAttribute('color') as THREE.BufferAttribute
-    const arr = colAttr.array as Float32Array
-    const mapped = visibleLedsRef.current
-    const selId = selectedIdRef.current
-    const offlineIds = offlineIdsRef.current
-    const nBytes = rgb.length
-    for (let i = 0; i < mapped.length; i++) {
-      const led = mapped[i]
-      const gid = led.global_id
-      const dst = i * 3
-      if (selId === gid) {
-        arr[dst] = 1.0
-        arr[dst + 1] = 0.98
-        arr[dst + 2] = 0.93
-        continue
-      }
-      if (offlineIds.has(led.controller_id)) {
-        arr[dst] = 1.0
-        arr[dst + 1] = 0.14
-        arr[dst + 2] = 0.14
-        continue
-      }
-      const src = gid * 3
-      if (src + 2 < nBytes) {
-        const r = rgb[src] / 255
-        const g = rgb[src + 1] / 255
-        const b = rgb[src + 2] / 255
-        if (nightModeRef.current) {
-          arr[dst] = r > 0.02 ? r : 0.02
-          arr[dst + 1] = g > 0.02 ? g : 0.02
-          arr[dst + 2] = b > 0.025 ? b : 0.025
-        } else {
-          arr[dst] = r > 0.14 ? r : 0.14
-          arr[dst + 1] = g > 0.11 ? g : 0.11
-          arr[dst + 2] = b > 0.09 ? b : 0.09
-        }
-      }
-    }
-    colAttr.needsUpdate = true
-    requestRenderRef.current()
-  }
-
+  // Keep the last frame across view switches and Pause, never across playback sessions.
+  const frame = useRef<Uint8Array | null>(null)
+  const [hasFrame, setHasFrame] = useState(false)
   useEffect(() => {
-    if (colorMode !== 'live') return
-    return subscribeLiveRgb((rgb) => {
-      applyLiveRgbDirect.current(rgb)
-    })
-  }, [colorMode, subscribeLiveRgb])
+    frame.current = null
+    setHasFrame(false)
+  }, [connected, playingEffect, sceneName, simulationMode])
 
-  // Update LED colors on mode / map / selection / group-edit highlight change
+  // The initial draw and the WS fast path share one color policy. Only the first
+  // frame changes React state. Later frames go directly to the WebGL buffer.
   useEffect(() => {
     const pts = pointsRef.current
     const halo = selectHaloRef.current
@@ -972,82 +1054,76 @@ export const Viewport3D: React.FC<Props> = React.memo(({
       if (halo) halo.visible = false
       return
     }
-    const colAttr = pts.geometry.getAttribute('color') as THREE.BufferAttribute
+    const colors = pts.geometry.getAttribute('color') as THREE.BufferAttribute
     const mapped = visibleLedsRef.current
+    const capture = captureTool?.mode !== 'orbit' ? captureTool : null
+    const captureColor = new THREE.Color(capture?.color || '#38bdf8')
+    const dark = new Set(controllers?.filter(c => c.bridge_only || !c.selected).map(c => c.id))
     const ctrlIndex = new Map<string, number>()
-    let nextIdx = 0
     const tmpColor = new THREE.Color()
-    let foundSelected = false
-    const liveRgb = liveRgbRef.current
+    const floor = nightMode ? [0.02, 0.02, 0.025] : [0.14, 0.11, 0.09]
 
-    const captureActive = Boolean(captureTool && captureTool.mode !== 'orbit')
-    const captureColor = new THREE.Color(captureTool?.color || '#38bdf8')
-
-    for (let i = 0; i < mapped.length; i++) {
-      const led = mapped[i]
-      if (captureActive && captureTool) {
-        if (captureTool.groupLedIds.has(led.global_id)) {
-          colAttr.setXYZ(i, captureColor.r, captureColor.g, captureColor.b)
-        } else if (offlineControllerIds.has(led.controller_id)) {
-          colAttr.setXYZ(i, 0.55, 0.08, 0.08)
-        } else {
-          colAttr.setXYZ(i, 0.16, 0.14, 0.13)
-        }
-        continue
-      }
-      if (selectedLedId === led.global_id) {
-        colAttr.setXYZ(i, 1.0, 0.98, 0.93)
-        if (halo) {
-          halo.position.set(led.x, led.y, led.z)
-          halo.visible = true
-        }
-        foundSelected = true
-        continue
-      }
-      if (offlineControllerIds.has(led.controller_id)) {
-        colAttr.setXYZ(i, 1.0, 0.14, 0.14)
-        continue
-      }
-      if (colorMode === 'live' && liveRgb) {
-        if (led.global_id * 3 + 2 < liveRgb.length) {
-          const r = liveRgb[led.global_id * 3] / 255
-          const g = liveRgb[led.global_id * 3 + 1] / 255
-          const b = liveRgb[led.global_id * 3 + 2] / 255
-          if (nightMode) {
-            colAttr.setXYZ(i, Math.max(r, 0.02), Math.max(g, 0.02), Math.max(b, 0.025))
+    const draw = (rgb: Uint8Array | null) => {
+      if (halo) halo.visible = false
+      for (let i = 0; i < mapped.length; i++) {
+        const led = mapped[i]
+        const offline = offlineControllerIds.has(led.controller_id)
+        if (paintHolding) {
+          const blue = !dark.has(led.controller_id) && led.source === 'interpolated'
+          colors.setXYZ(i, 0, blue ? .055 : 0, blue ? 1 : 0)
+        } else if (capture) {
+          if (capture.groupLedIds.has(led.global_id)) {
+            colors.setXYZ(i, captureColor.r, captureColor.g, captureColor.b)
+          } else if (offline) {
+            colors.setXYZ(i, 0.55, 0.08, 0.08)
           } else {
-            colAttr.setXYZ(i, Math.max(r, 0.14), Math.max(g, 0.11), Math.max(b, 0.09))
+            colors.setXYZ(i, 0.16, 0.14, 0.13)
           }
-        } else {
-          colAttr.setXYZ(i, 0.18, 0.18, 0.22)
-          if (!warnedOobRef.current) {
-            warnedOobRef.current = true
-            console.warn(
-              `[Viewport3D] Live RGB buffer length (${liveRgb.length}) is smaller than LED global_id=${led.global_id} offset (${led.global_id * 3 + 2}); rendering out-of-bounds LEDs dim gray.`
-            )
+        } else if (selectedLedId === led.global_id) {
+          colors.setXYZ(i, 1.0, 0.98, 0.93)
+          if (halo) {
+            halo.position.set(led.x, led.y, led.z)
+            halo.visible = true
+          }
+        } else if (colorMode === 'live' && !rgb) {
+          colors.setXYZ(i, floor[0], floor[1], floor[2])
+        } else if (offline) {
+          colors.setXYZ(i, 1.0, 0.14, 0.14)
+        } else if (colorMode === 'controller') {
+          if (!ctrlIndex.has(led.controller_id)) ctrlIndex.set(led.controller_id, ctrlIndex.size)
+          tmpColor.setHex(CTRL_PALETTE[ctrlIndex.get(led.controller_id)! % CTRL_PALETTE.length])
+          colors.setXYZ(i, tmpColor.r, tmpColor.g, tmpColor.b)
+        } else if (colorMode === 'coverage') {
+          if (led.source === 'measured') colors.setXYZ(i, 0.18, 0.9, 0.48)
+          else colors.setXYZ(i, 0.18, 0.56, 1.0)
+        } else if (rgb) {
+          const src = led.global_id * 3
+          if (src + 2 < rgb.length) {
+            colors.setXYZ(i, Math.max(rgb[src] / 255, floor[0]),
+              Math.max(rgb[src + 1] / 255, floor[1]), Math.max(rgb[src + 2] / 255, floor[2]))
+          } else {
+            colors.setXYZ(i, 0.18, 0.18, 0.22)
+            if (!warnedOobRef.current) {
+              warnedOobRef.current = true
+              console.warn(`[Viewport3D] Live RGB buffer length (${rgb.length}) is smaller than LED global_id=${led.global_id} offset (${src + 2}); rendering out-of-bounds LEDs dim gray.`)
+            }
           }
         }
-      } else if (colorMode === 'coverage') {
-        if (led.source === 'measured') {
-          colAttr.setXYZ(i, 0.18, 0.9, 0.48)
-        } else {
-          colAttr.setXYZ(i, 0.18, 0.56, 1.0)
-        }
-      } else {
-        if (!ctrlIndex.has(led.controller_id)) {
-          ctrlIndex.set(led.controller_id, nextIdx++)
-        }
-        const hex = CTRL_PALETTE[ctrlIndex.get(led.controller_id)! % CTRL_PALETTE.length]
-        tmpColor.setHex(hex)
-        colAttr.setXYZ(i, tmpColor.r, tmpColor.g, tmpColor.b)
       }
+      colors.needsUpdate = true
+      requestRenderRef.current()
     }
-    if (halo && !foundSelected) {
-      halo.visible = false
-    }
-    colAttr.needsUpdate = true
-    requestRenderRef.current()
-  }, [liveRgbRef, map3d, colorMode, selectedLedId, offlineControllerIds, captureTool, nightMode, !!field])
+
+    draw(frame.current)
+    if (!connected || !playingEffect) return
+    return subscribeLiveRgb(rgb => {
+      if (!frame.current) setHasFrame(true)
+      frame.current = rgb
+      if (colorMode === 'live' && !fieldDraw.current && !paintHolding && !capture) draw(rgb)
+    })
+  }, [connected, playingEffect, simulationMode, subscribeLiveRgb, map3d, colorMode, selectedLedId,
+    offlineControllerIds, captureTool, nightMode, !!field, paintHolding, controllers, showCameras,
+    selectedCameraViewId, sceneName])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1075,10 +1151,33 @@ export const Viewport3D: React.FC<Props> = React.memo(({
   }, [planeEditor])
 
   const polyActive = captureTool?.mode === 'poly_add' || captureTool?.mode === 'poly_erase'
+  const effectStatus = map3d && colorMode === 'live' && !paintHolding && !editing && !hasFrame
+    ? !connected ? 'Reconnecting…' : playingEffect ? 'Waiting for effect…' : 'Playback stopped'
+    : null
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: field ? 0 : 480, overflow: 'hidden' }}>
-      <div ref={mountRef} style={{ width: '100%', height: '100%', minHeight: field ? 0 : 480 }} />
+    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
+      <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
+
+      {!field && !editing && projectedField && map3d && <FieldPins field={projectedField} leds={map3d.leds}
+        paint={paintHolding} place={placePins} requestRender={requestRenderRef} />}
+      {!field && paintHolding && controllers && <PaintStrip controllers={controllers} map={map3d}/>}
+      {!field && !editing && !paintHolding && ledInspector && (
+        <div className="viewport-inspector" ref={inspector}>{ledInspector}</div>
+      )}
+      {!field && <div className="stage-hint">
+        {effectStatus && <strong role="status">{effectStatus}</strong>}
+        <span>{map3d ? 'Drag to orbit · Scroll to zoom' : 'Choose Map to capture your first round'}</span>
+      </div>}
+      {!field && map3d && <div className="viewport-tools" role="group" aria-label="3D view">
+        {([['Zoom out',1.25,'M5 12h14'],['Zoom in',.8,'M5 12h14M12 5v14'],
+          ['Reset view',undefined,'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5m-9 5v10']] as const).map(([label,factor,path]) =>
+          <button key={label} type="button" title={label} aria-label={label} onClick={() => viewAction.current(factor)}>
+            <svg width="17" height="17" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7"
+              strokeLinecap="round" strokeLinejoin="round" fill="none"><path d={path}/></svg>
+          </button>
+        )}
+      </div>}
 
       {field && (
         <AcousticOverlay

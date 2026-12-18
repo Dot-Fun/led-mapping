@@ -587,6 +587,17 @@ class CameraFleetManager:
             self._webcams[cid] = _WebCamSession(camera_id=cid)
         return node
 
+    def pause_webcam(self, camera_id: str) -> None:
+        cam = self.cameras.get(camera_id)
+        if not cam or cam.transport != "browser":
+            raise KeyError(camera_id)
+        session = self._webcams.get(camera_id)
+        if session and session.pending_captures:
+            raise RuntimeError("Waiting for a camera capture")
+        # Detach the queue so a lingering long poll can't take the next session's first frame.
+        self._webcams.pop(camera_id, None)
+        cam.online = False
+
     async def poll_webcam_command(self, camera_id: str, timeout: float = 15.0) -> dict[str, Any] | None:
         sess = self._webcams.get(camera_id)
         cam = self.cameras.get(camera_id)

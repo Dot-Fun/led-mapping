@@ -132,6 +132,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     private let port: Int
     private let openMode: String
     private let pinnedRemoteURL: String
+    private let clientURL: String
     private var activeURLOverride: String?
     private let agentLabel: String
     private let plistPath: String
@@ -154,6 +155,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         self.port = Int(env["LEDMAP_PORT"] ?? "") ?? (info["LEDMapPort"] as? Int) ?? 8780
         self.openMode = (env["LEDMAP_OPEN_MODE"] ?? (info["LEDMapOpenMode"] as? String) ?? "native").lowercased()
         let rawRemote = (env["LEDMAP_REMOTE_URL"] ?? (info["LEDMapRemoteURL"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.clientURL = WindowHistory.normalizeServerURL(info["LEDMapClientURL"] as? String ?? "")
         self.pinnedRemoteURL = rawRemote.hasSuffix("/") ? String(rawRemote.dropLast()) : rawRemote
         self.agentLabel = (info["LEDMapLaunchAgentLabel"] as? String) ?? "co.dotfun.led-mapping-studio"
         self.plistPath = "\(home)/Library/LaunchAgents/\(self.agentLabel).plist"
@@ -175,7 +177,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         if let saved = UserDefaults.standard.string(forKey: prefServerKey), !saved.isEmpty, saved != "local" {
             return saved
         }
-        return nil
+        return clientURL.isEmpty ? nil : clientURL
     }
 
     private var isRemoteClient: Bool {
@@ -328,7 +330,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(NSMenuItem.separator())
 
         appMenu.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        if pinnedRemoteURL.isEmpty {
+        if pinnedRemoteURL.isEmpty && clientURL.isEmpty {
             let stopQuitItem = NSMenuItem(title: "Stop Server & Quit", action: #selector(menuStopServerAndQuit), keyEquivalent: "q")
             stopQuitItem.keyEquivalentModifierMask = [.command, .option]
             stopQuitItem.target = self
@@ -694,7 +696,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             // 1. Honor remembered server choice if healthy
-            if let saved = UserDefaults.standard.string(forKey: self.prefServerKey), !saved.isEmpty {
+            if let saved = self.currentRemoteURL ?? UserDefaults.standard.string(forKey: self.prefServerKey), !saved.isEmpty {
                 if saved == "local" {
                     self.startOrOpenLocalSync(mode: mode)
                     return
@@ -727,6 +729,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startOrOpenLocalSync(mode: ServerChoiceMode) {
+        guard clientURL.isEmpty && pinnedRemoteURL.isEmpty else { return }
         activeURLOverride = localURLString
         if !isServerHealthy() {
             startServerSync()
@@ -769,7 +772,8 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         ]
         var seen = Set<String>([localURLString])
 
-        let recents = (UserDefaults.standard.stringArray(forKey: recentServersKey) ?? [])
+        if !clientURL.isEmpty { candidates.removeAll() }
+        let recents = [clientURL, currentRemoteURL ?? ""] + (UserDefaults.standard.stringArray(forKey: recentServersKey) ?? [])
         for raw in recents {
             let clean = WindowHistory.normalizeServerURL(raw)
             if !clean.isEmpty, seen.insert(clean).inserted {
@@ -820,11 +824,14 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             discGroup.leave()
         }
         _ = discGroup.wait(timeout: .now() + 1.8)
+        discLock.lock()
+        let snapshot = candidates
+        discLock.unlock()
 
         let group = DispatchGroup()
         let lock = NSLock()
         var live: [DiscoveredServer] = []
-        for cand in candidates {
+        for cand in snapshot {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 if let bid = self.probeStudioEndpoint(baseURL: cand.url, timeoutSec: 1.0) {
@@ -847,7 +854,10 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             return 1
         }
         var byBoot: [String: DiscoveredServer] = [:]
-        for srv in live {
+        lock.lock()
+        let responses = live
+        lock.unlock()
+        for srv in responses {
             if let existing = byBoot[srv.bootId] {
                 if urlRank(srv) > urlRank(existing) {
                     byBoot[srv.bootId] = srv
@@ -878,6 +888,11 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             ? "No running Studio servers were found on Wi-Fi or Tailnet. Start a local server on this Mac or enter a remote server URL."
             : "Found \(discovered.count) live Studio server\(discovered.count == 1 ? "" : "s") on your network. Pick one to connect to, or start a local server on this Mac."
 
+        if !clientURL.isEmpty {
+            alert.informativeText = discovered.isEmpty
+                ? "No Studio servers responded. Check Wi-Fi or Tailscale, or enter a server URL."
+                : "Choose a live server on Wi-Fi or Tailscale. This Mac only controls the show."
+        }
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 28, width: 380, height: 26), pullsDown: false)
         var optionValues: [String] = []
         for srv in discovered {
@@ -885,15 +900,19 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             popup.addItem(withTitle: title)
             optionValues.append(srv.isLocal ? "local" : srv.url)
         }
-        if !discovered.contains(where: { $0.isLocal }) {
+        if clientURL.isEmpty && !discovered.contains(where: { $0.isLocal }) {
             popup.addItem(withTitle: "Start Local Server on This Mac (127.0.0.1:\(port))")
             optionValues.append("local")
         }
         popup.addItem(withTitle: "Enter Custom Server URL...")
         optionValues.append("custom")
 
+        if let current = activeWindowController()?.serverURL ?? currentRemoteURL,
+           let selected = optionValues.firstIndex(of: current) {
+            popup.selectItem(at: selected)
+        }
         let rememberCheck = NSButton(
-            checkboxWithTitle: "Remember as default server (File → Switch Server to change)",
+            checkboxWithTitle: "Use this server by default",
             target: nil,
             action: nil
         )
@@ -924,7 +943,14 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             inputAlert.window.initialFirstResponder = field
             guard inputAlert.runModal() == .alertFirstButtonReturn else { return }
             let raw = WindowHistory.normalizeServerURL(field.stringValue)
-            guard !raw.isEmpty else { return }
+            guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme), url.host != nil,
+                  url.user == nil, url.password == nil else {
+                let warning = NSAlert()
+                warning.messageText = "Enter an HTTP or HTTPS Studio URL."
+                warning.runModal()
+                return
+            }
             choice = raw
             var recents = UserDefaults.standard.stringArray(forKey: recentServersKey) ?? []
             if !recents.contains(choice) {
@@ -935,7 +961,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
         if rememberCheck.state == .on {
             UserDefaults.standard.set(choice, forKey: prefServerKey)
-        } else {
+        } else if clientURL.isEmpty {
             UserDefaults.standard.removeObject(forKey: prefServerKey)
         }
 
@@ -1019,6 +1045,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startServerSync() {
+        guard clientURL.isEmpty && pinnedRemoteURL.isEmpty else { return }
         if hasLaunchAgentPlist() {
             let isLoaded = runCommand("/bin/launchctl", ["print", "\(guiDomain)/\(agentLabel)"]).status == 0
             if !isLoaded {
@@ -1140,7 +1167,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onRequestRetry = { [weak self] id in
             guard let self, let ctrl = self.windowControllers[id] else { return }
-            if WindowHistory.normalizeServerURL(ctrl.serverURL) == self.localURLString {
+            if self.clientURL.isEmpty && self.pinnedRemoteURL.isEmpty && WindowHistory.normalizeServerURL(ctrl.serverURL) == self.localURLString {
                 DispatchQueue.global(qos: .userInitiated).async {
                     if !self.isServerHealthy() {
                         self.startServerSync()
@@ -1240,8 +1267,9 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
+            // Large tailnets can fill the pipe before the status process exits.
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
             return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
             return (-1, "")
