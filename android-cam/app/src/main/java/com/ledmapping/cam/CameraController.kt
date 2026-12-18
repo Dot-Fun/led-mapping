@@ -50,6 +50,7 @@ data class CameraSettings(
 class CameraController(
     private val context: Context,
     private val textureView: TextureView,
+    private val settings: CameraSettings,
     private val onStatusChange: (String) -> Unit
 ) {
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -70,7 +71,6 @@ class CameraController(
     private var previewSize: Size = Size(1280, 720)
 
     private val pendingCapture = AtomicReference<CompletableDeferred<CapturedFrame>?>(null)
-    val settings = CameraSettings()
 
     var hardwareLevelName: String = "UNKNOWN"
         private set
@@ -193,6 +193,7 @@ class CameraController(
 
     fun stop() {
         stopped = true
+        textureView.surfaceTextureListener = null
         openingCamera = false
         orientationListener?.disable()
         orientationListener = null
