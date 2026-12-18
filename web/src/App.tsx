@@ -24,7 +24,7 @@ import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanSt
 import { FXPreview, FXTray } from './components/FXTray'
 import { Icon } from './components/Icon'
 import { PhoneSetup, usePhoneSetup } from './components/PhoneSetup'
-import { InspectorTabs, Layers, ServerBadge, Transport, touch, type DrawerMode, type Workspace } from './components/StudioControls'
+import { HeaderTools, InspectorTabs, Layers, Transport, touch, type DrawerMode, type Workspace } from './components/StudioControls'
 
 interface CmdItem {
   id: string
@@ -1011,7 +1011,7 @@ export default function App() {
       { id: 'lock', group: 'Field Actions', label: 'Lock All Camera Exposures for LEDs', hint: 'L', action: handleLockAllCams },
       { id: 'play', group: 'Playback', label: effState?.running ? 'Stop DDP 3D Stream' : 'Start DDP 3D Stream', hint: 'Space', action: togglePlay },
       { id: 'pip', group: 'View', label: showPip ? 'Hide Live Camera PIP Tray' : 'Show Live Camera PIP Tray', action: () => setShowPip((v) => !v) },
-      { id: 'sfx', group: 'View', label: sfxEnabled ? 'Mute Tactile Sound Cues' : 'Enable Tactile Sound Cues', action: () => setSfxEnabled((v) => !v) },
+      { id: 'sfx', group: 'View', label: sfxEnabled ? 'Mute interface sound cues' : 'Enable interface sound cues', action: () => setSfxEnabled((v) => !v) },
       { id: 'refresh', group: 'Fleet', label: 'Refresh WLED & Camera Fleet (mDNS / UDP / ADB)', action: async () => { await apiPost('/api/controllers/refresh'); await apiPost('/api/cameras/refresh'); await refreshAll() } },
     ]
     for (const e of effects) {
@@ -1868,47 +1868,6 @@ export default function App() {
         </div>
       )}
 
-      <header className="masthead">
-        <button className="wordmark" onClick={handleBrandClick} title="DotFun LED Mapping Studio">
-          <DotfunLogo height={26} /><strong>LED Studio</strong>
-          {brandSparkKey > 0 && (
-            <span key={brandSparkKey} className="spark-layer" aria-hidden="true">
-              {SPARK_VECTORS.map((v, i) => (
-                <span
-                  key={i}
-                  className="spark-dot"
-                  style={{ '--sx': v.sx, '--sy': v.sy, background: v.color } as React.CSSProperties}
-                />
-              ))}
-            </span>
-          )}
-        </button>
-        <nav className="workspace-switch" aria-label="Workspace">
-          {(['studio','console','immersion'] as const).map(mode =>
-            <button key={mode} aria-pressed={workspace === mode} title={mode} aria-label={mode} onClick={() => {
-              setWorkspace(mode)
-              setRailOpen(false)
-            }}><Icon name={mode} /><span>{mode}</span></button>
-          )}
-        </nav>
-        <div className="mast-actions">
-          <ServerBadge connected={connected} />
-          <button
-            className={`sfx-btn ${sfxEnabled ? '' : 'muted-sfx'}`}
-            onClick={() => setSfxEnabled((v) => !v)}
-            title={sfxEnabled ? 'Mute sound cues' : 'Unmute sound cues'}
-            aria-label={sfxEnabled ? 'Mute sound cues' : 'Unmute sound cues'}
-          >
-            {sfxEnabled ? '♪' : '♩̸'}
-          </button>
-          <button className="command" aria-label="Search commands" title="Search commands (⌘K)"
-            onClick={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>
-            <Icon name="search" /><kbd>⌘K</kbd>
-          </button>
-          {touch ? <a className="add-phone" href="/cam"><Icon name="cam" />Field</a>
-            : <button className="add-phone" onClick={openQrModal} aria-label="Add Phone QR"><Icon name="phone" /><span>Add phone</span></button>}
-        </div>
-      </header>
       {/* TOAST / SCAN PROGRESS PILL */}
       {(scanning || toast) && (
         <div className={`hud-toast ${toast?.kind === 'error' ? 'error' : toast?.kind === 'celebrate' ? 'celebrate' : ''}`}>
@@ -1929,71 +1888,90 @@ export default function App() {
         </div>
       )}
 
-
       <main className="workspace">
         <div className="scene-area">
-          <div className="scene-bar">
-            <button className="rail-toggle" aria-label="Scene layers" aria-pressed={railOpen} onClick={() => setRailOpen(v => !v)}>
-              <Icon name="layers" />
+          <header className="scene-bar">
+            {!immersion && <button className="rail-toggle" title="Scene layers and installation" aria-label="Scene layers" aria-expanded={railOpen} onClick={() => setRailOpen(v => !v)}>
+              <Icon name="layers" size={18} />
+            </button>}
+            <button className="wordmark" onClick={handleBrandClick} aria-label="DotFun LED Studio" title="DotFun LED Mapping Studio">
+              <DotfunLogo height={23} /><strong>LED Studio</strong>
+              {brandSparkKey > 0 && (
+                <span key={brandSparkKey} className="spark-layer" aria-hidden="true">
+                  {SPARK_VECTORS.map((v, i) => (
+                    <span
+                      key={i}
+                      className="spark-dot"
+                      style={{ '--sx': v.sx, '--sy': v.sy, background: v.color } as React.CSSProperties}
+                    />
+                  ))}
+                </span>
+              )}
             </button>
-            <Icon name="cube" size={20} />
-        <div className="scene-switcher" title="Switch or manage saved 3D scenes">
-          <button
-            className="scene-cycle-btn"
-            disabled={scenes.length <= 1 || sceneBusy || scanning}
-            onClick={() => void handleCycleScene(-1)}
-            aria-label="Previous scene"
-          >
-            ‹
-          </button>
-          <button
-            className="scene-pill"
-            onClick={() => setScenesOpen(true)}
-          >
-            <span className="scene-pill-name">
-              {sceneLocked && <span title="Scene locked — scans disabled" aria-label="Locked"><Icon name="lock" size={13} /></span>}
-              <span>{project?.name || 'default'}</span>
-              <span style={{ opacity: 0.55, fontSize: 10 }}>▾</span>
-            </span>
-            <span className="scene-pill-meta">
-              {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
-              {sceneLocked ? ' · Locked' : ''}
-              {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
-            </span>
-          </button>
-          <button
-            className="scene-cycle-btn"
-            disabled={scenes.length <= 1 || sceneBusy || scanning}
-            onClick={() => void handleCycleScene(1)}
-            aria-label="Next scene"
-          >
-            ›
-          </button>
-        </div>
-          <button
-            className={`sim-pill-btn ${simulationMode ? 'active' : ''}`}
-            disabled={scanning || !connected} onClick={() => void handleToggleSimulationMode()}
-            title={
-              simulationMode
-                ? 'Simulation Mode ON (zero UDP/WLED traffic) — click to switch to Live Hardware Mode'
-                : 'Switch to Offline Simulation Mode (preview & develop modes with zero WLED hardware)'
-            }
-          >
-            <span className="sim-dot" />
-            <span>{!connected ? 'Connecting…' : simulationMode ? 'Simulation' : 'Live'}</span>
-          </button>
-            <div className="scene-stats">
-              {offlineMappedNames.length > 0 && <button className="offline" title={offlineMappedNames.join(', ')}
-                onClick={() => inspect('controllers')}>{offlineMappedNames.length} offline</button>}
-              {map3d && <button title="Median reprojection error and zones" onClick={() => inspect('scan')}>
-                {map3d.median_reproj_px}px · {map3d.components.length} zone{map3d.components.length !== 1 ? 's' : ''}
-              </button>}
-              {effState?.running && <span>{Math.round(effState.actual_fps ?? 0)} fps</span>}
+            <div className="scene-switcher" title="Switch or manage saved 3D scenes">
+              <button
+                className="scene-cycle-btn"
+                disabled={scenes.length <= 1 || sceneBusy || scanning}
+                onClick={() => void handleCycleScene(-1)}
+                aria-label="Previous scene"
+              >
+                ‹
+              </button>
+              <button
+                className="scene-pill"
+                title={`Switch or manage scenes · ${project?.name || 'default'}`}
+                onClick={() => setScenesOpen(true)}
+              >
+                <span className="scene-pill-name">
+                  {sceneLocked && <span title="Scene locked — scans disabled" aria-label="Locked"><Icon name="lock" size={13} /></span>}
+                  <span>{project?.name || 'default'}</span>
+                  <Icon name="down" size={12} />
+                </span>
+                <span className="scene-pill-meta">
+                  {project?.rounds.length ?? 0} round{(project?.rounds.length ?? 0) === 1 ? '' : 's'}
+                  {sceneLocked ? ' · Locked' : ''}
+                  {scenes.length > 1 ? ` · ${scenes.length} scenes` : ''}
+                </span>
+              </button>
+              <button
+                className="scene-cycle-btn"
+                disabled={scenes.length <= 1 || sceneBusy || scanning}
+                onClick={() => void handleCycleScene(1)}
+                aria-label="Next scene"
+              >
+                ›
+              </button>
             </div>
-            <button className="fold" aria-label="Toggle inspector" title="Toggle inspector" onClick={() => inspect(drawer === 'closed' ? 'effects' : 'closed')}>
-              <Icon name="studio" />
+            <button
+              className={`sim-pill-btn ${simulationMode ? 'active' : ''}`}
+              disabled={scanning || !connected} onClick={() => void handleToggleSimulationMode()}
+              title={
+                simulationMode
+                  ? 'Simulation Mode ON (zero UDP/WLED traffic) — click to switch to Live Hardware Mode'
+                  : 'Switch to Offline Simulation Mode (preview & develop modes with zero WLED hardware)'
+              }
+            >
+              <span className="sim-dot" />
+              <span>{!connected ? 'Connecting…' : simulationMode ? 'Simulation' : 'Live'}</span>
             </button>
-          </div>
+            {touch && <a className="field-return" href="/cam" title="Return to Field camera" aria-label="Return to Field camera"><Icon name="cam" /><span>Field</span></a>}
+            <HeaderTools workspace={workspace} select={mode => { setWorkspace(mode); setRailOpen(false) }}
+              connected={connected} cues={sfxEnabled} toggleCues={() => setSfxEnabled(v => !v)}
+              search={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>
+              <div className="scene-stats">
+                {offlineMappedNames.length > 0 && <button className="offline" title={offlineMappedNames.join(', ')}
+                  onClick={() => inspect('controllers')}>{offlineMappedNames.length} offline</button>}
+                {map3d && <button className="accuracy" title="Median reprojection error and zones" onClick={() => inspect('scan')}>
+                  {map3d.median_reproj_px}px · {map3d.components.length} zone{map3d.components.length !== 1 ? 's' : ''}
+                </button>}
+                {effState?.running && <span>{Math.round(effState.actual_fps ?? 0)} fps</span>}
+              </div>
+            </HeaderTools>
+            {!immersion && <button className="fold" aria-label="Toggle inspector" aria-expanded={drawer !== 'closed'}
+              title="Toggle inspector" onClick={() => inspect(drawer === 'closed' ? 'effects' : 'closed')}>
+              <Icon name="panel" />
+            </button>}
+          </header>
           <div className="scene-content">
             {railOpen && <button aria-label="Close layers" className="rail-dismiss" onClick={() => setRailOpen(false)} />}
             <aside className="scene-rail">

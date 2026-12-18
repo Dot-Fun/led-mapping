@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { EffectState, LEDGroup } from '../types'
 import { Icon } from './Icon'
 
@@ -6,17 +6,79 @@ export type Workspace = 'studio' | 'console' | 'immersion'
 export type DrawerMode = 'field' | 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed' | 'audio'
 export const touch = new URLSearchParams(location.search).get('touch') === '1'
 
-export function ServerBadge({ connected }: { connected: boolean }) {
+function ServerBadge({ connected }: { connected: boolean }) {
   const bridge = (window as Window & {
     webkit?: { messageHandlers?: { ledmapBridge?: { postMessage: (action: string) => void } } }
   }).webkit?.messageHandlers?.ledmapBridge
   const host = location.hostname
-  const label = <><Icon name="desktop" />{host.endsWith('.ts.net') ? host.split('.')[0] : host}
-    {!connected && ' · Reconnecting'}</>
+  const label = <><Icon name="desktop" /><span>{host.endsWith('.ts.net') ? host.split('.')[0] : host}
+    {!connected && ' · Reconnecting'}</span></>
   return bridge
     ? <button className="server" onClick={() => bridge.postMessage('switchServer')}
         title={'Switch Server · ' + location.origin} aria-label={'Switch server · ' + host}>{label}<Icon name="down" size={12} /></button>
     : <span className="server" title={location.origin}>{label}</span>
+}
+
+export function HeaderTools({ workspace, select, connected, cues, toggleCues, search, children }: {
+  workspace: Workspace; select: (mode: Workspace) => void; connected: boolean; cues: boolean
+  toggleCues: () => void; search: () => void; children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const tools = useRef<HTMLDivElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (e: Event) => {
+      if (!tools.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+    }
+  }, [open])
+
+  return <div className="header-tools" ref={tools} onKeyDown={e => {
+    if (open && e.key === 'Escape') {
+      e.preventDefault()
+      setOpen(false)
+      toggle.current?.focus()
+    }
+  }}>
+    <button ref={toggle} className="tools-toggle" aria-expanded={open} aria-controls="studio-tools"
+      aria-label="Workspaces and controls" title="Workspaces and controls" onClick={e => {
+        e.currentTarget.focus()
+        setOpen(v => !v)
+      }}>
+      <span>{workspace}</span><Icon name="more" size={19} />
+    </button>
+    <div id="studio-tools" onClick={e => {
+      if (open && (e.target as Element).closest('button')) {
+        setOpen(false)
+        toggle.current?.focus()
+      }
+    }}>
+      <nav className="workspace-switch" aria-label="Workspace">
+        {(['studio','console','immersion'] as const).map(mode =>
+          <button key={mode} aria-pressed={workspace === mode} title={mode} aria-label={mode} onClick={() => select(mode)}>
+            <Icon name={mode} /><span>{mode}</span>
+          </button>
+        )}
+      </nav>
+      {children}
+      <div className="utilities">
+        <ServerBadge connected={connected} />
+        <button className="sfx-btn" aria-label="Sound cues" aria-pressed={cues} onClick={toggleCues}
+          title={(cues ? 'Mute' : 'Enable') + ' sound cues for scans and selections on this device'}>
+          <Icon name={cues ? 'speaker' : 'silent'} /><span>Sound cues</span>
+        </button>
+        <button className="command" aria-label="Search commands" title="Search commands (⌘K)" onClick={search}>
+          <Icon name="search" /><kbd>⌘K</kbd>
+        </button>
+      </div>
+    </div>
+  </div>
 }
 
 export function InspectorTabs({ drawer, select, audio, field }: {

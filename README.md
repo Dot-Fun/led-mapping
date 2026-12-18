@@ -77,10 +77,10 @@ Click the **server name** in Studio or choose **File → Switch Server** (`⌘,`
 
 ### Running a show
 
-- Choose a scene at the top left. Use **Studio** to edit, **Console** to perform or **Immersion** for a larger view. Search commands with `⌘K` or `Ctrl+K`.
+- The top bar holds the scene picker, **Studio**, **Console** and **Immersion** workspaces, and the server name. The speaker toggles scan and selection sounds on this device. Use **Audio** for music response. On small screens, open **•••** for workspaces and controls. Search commands with `⌘K` or `Ctrl+K`.
 - Drag the top edge of **3D FX** to see more modes, or double-click it to reset. Select a scene layer to edit its LEDs and animation. **S** on a layer solos it. **Play all layers** plays enabled layers together. The bottom brightness and speed sliders adjust the entire show and keep individual settings intact.
 - Use **Design**, **Map**, **Devices**, **Audio** and **Field** above the inspector. Toggle **Field overlay** in Design or Map to see mic positions and activity without changing the listening settings.
-- **Add phone** gives you Android, iPhone and Web Cam codes for available server addresses. Tap a code to enlarge it. Safari works without a signed iPhone download. On the phone, use **Field** for scanning and Paint, or **Touch** to control the show with capture paused.
+- Open **Add phone QR** under **Installation** or **Devices → Cameras** for Android, iPhone and Web Cam codes. Tap a code to enlarge it. Safari works without a signed iPhone download. On the phone, use **Field** for scanning and Paint, or **Touch** to control the show with capture paused.
 
 ### Acoustic Field
 
@@ -170,7 +170,7 @@ Develop and preview new 3D modes on any Mac or Linux laptop with **zero WLED con
 
 You shouldn't have to sprint back to a laptop between camera angles.
 
-- **Instant iPhone / Any-Phone Web Cam (zero install):** Click **Add Phone** in Studio's bottom dock and scan the **Instant Web Cam (HTTPS)** QR code (`https://<machine>.<tailnet>.ts.net/cam` over Tailscale Serve, or `https://<host-ip>:8443/cam` in opt-in LAN mode). Tap Start Camera and your phone joins the fleet immediately with live preview, gravity sensing, and field scan buttons.
+- **Instant iPhone / Any-Phone Web Cam (zero install):** Choose **Installation → Add phone QR** and scan the **Web Cam** QR code (`https://<machine>.<tailnet>.ts.net/cam` over Tailscale Serve, or `https://<host-ip>:8443/cam` in opt-in LAN mode). Tap Start Camera and your phone joins the fleet immediately with live preview, gravity sensing, and field scan buttons.
 - **Android APK over Wi-Fi or USB:** Scan the `/install` QR code to download and install the native Camera2 APK, or plug in phones with USB debugging and run `./scripts/install-android.sh`. Rebuilding the APK lights up an amber **Update** button on connected Android phones for 1-tap Wi-Fi self-updates.
 - **Native iOS App (`ios-cam/`):** For manual exposure/ISO/focus lock on iPhones, open `ios-cam/LEDMapCam.xcodeproj` in Xcode (or run `./scripts/install-ios.sh --team <TEAM_ID>`).
 - **Trigger scans from the field:** Every phone (Safari Web Cam, Android, and iOS) exposes **SCAN ROUND**, **PAINT** (toggles Paint Unmapped: unmapped LEDs RED, interpolated BLUE, measured OFF, green button while on), **Undo**, and **FX** toggle—automatically locking controls across all phones while Studio is busy and playing start/complete voice cues. The native Android and iOS apps keep their controls upright when you hold the phone at 90, 180, or 270 degrees. A scan waits until every camera is held steady before it flashes the first frame, and while a scan runs the scan button on every phone and in desktop Studio becomes **Cancel Scan**.
