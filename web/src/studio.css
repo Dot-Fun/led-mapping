@@ -258,8 +258,13 @@
 .views button[aria-pressed=true] { background: #fffbed1c; color: var(--df-cream); }
 .stage-tools .field-toggle { margin-left: auto; }
 .stage-hint { position: absolute; left: 14px; bottom: 20px; font-size: 11px; color: #c8bdb4; pointer-events: none; text-shadow: 0 1px 3px black; }
+.stage-hint strong { color: var(--df-cream); font-weight: 600; }
+.stage-hint strong + span { border-left: var(--line); padding-left: 10px; margin-left: 10px; }
+@container (max-width: 479px) {
+  .stage-hint strong + span { display: none; }
+}
 @container (max-width: 449px) {
-  .field-toggle span, .stage-hint { display: none; }
+  .field-toggle span, .stage-hint span { display: none; }
   .stage-tools { inset: 8px 8px auto; gap: 3px; }
   .views button { padding-inline: 5px; }
 }

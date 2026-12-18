@@ -124,7 +124,6 @@ export default function App() {
   const [project, setProject] = useState<ProjectData | null>(null)
   const [effects, setEffects] = useState<EffectMeta[]>([])
   const [effState, setEffState] = useState<EffectState | null>(null)
-  const liveRgbRef = useRef<Uint8Array | null>(null)
   const liveRgbListenersRef = useRef<Set<(rgb: Uint8Array) => void>>(new Set())
   const subscribeLiveRgb = useCallback((fn: (rgb: Uint8Array) => void) => {
     liveRgbListenersRef.current.add(fn)
@@ -364,7 +363,6 @@ export default function App() {
         if (ev.data instanceof ArrayBuffer) {
           if (document.hidden) return
           const arr = new Uint8Array(ev.data)
-          liveRgbRef.current = arr
           liveRgbListenersRef.current.forEach((fn) => fn(arr))
           return
         }
@@ -375,7 +373,6 @@ export default function App() {
             const bin = atob(msg.rgb_b64)
             const arr = new Uint8Array(bin.length)
             for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-            liveRgbRef.current = arr
             liveRgbListenersRef.current.forEach((fn) => fn(arr))
           } else if (msg.type === 'effect_state' && msg.state) {
             if (!pendingEffectPatchRef.current && !effectInFlightRef.current) {
@@ -2057,7 +2054,9 @@ export default function App() {
         </div>
       )}
           map3d={map3d}
-          liveRgbRef={liveRgbRef}
+          connected={connected}
+          playingEffect={effState?.running ? effState.effect_id : null}
+          simulationMode={simulationMode}
           subscribeLiveRgb={subscribeLiveRgb}
           selectedLedId={selectedLed?.global_id ?? null}
           onSelectLed={handleSelectLed}
@@ -2114,7 +2113,6 @@ export default function App() {
                   onClick={() => setFieldOverlay(v => !v)}><Icon name="field" /><span>Field overlay</span></button>
                 <button aria-label={immersion ? 'Exit Immersion' : 'Enter Immersion'} title="Immersion" onClick={() => setWorkspace(immersion ? 'studio' : 'immersion')}><Icon name="expand" /></button>
               </div>}
-              {!fieldOpen && <div className="stage-hint">{map3d ? 'Drag to orbit · Scroll to zoom' : 'Choose Map to capture your first round'}</div>}
             </div>
           </div>
         </div>
@@ -3229,7 +3227,7 @@ export default function App() {
                   <div className="seg-group">
                     {(['live', 'coverage', 'controller'] as const).map((m) => (
                       <button key={m} className={colorMode === m ? 'active' : ''} onClick={() => void patchStudioSettings({ color_mode: m })}>
-                        {m}
+                        {m === 'live' ? 'Effect' : m}
                       </button>
                     ))}
                   </div>

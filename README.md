@@ -78,6 +78,7 @@ Click the **server name** in Studio or choose **File → Switch Server** (`⌘,`
 ### Running a show
 
 - The top bar holds the scene picker, **Studio**, **Console** and **Immersion** workspaces, and the server name. The speaker toggles scan and selection sounds on this device. Use **Audio** for music response. On small screens, open **•••** for workspaces and controls. Search commands with `⌘K` or `Ctrl+K`.
+- **Effect** shows the current animation. Stopping playback dims the map and shows **Playback stopped**. Pause keeps the current frame. **Controller** colors the map by device and **Coverage** shows how LEDs were mapped.
 - Drag the top edge of **3D FX** to see more modes, or double-click it to reset. Select a scene layer to edit its LEDs and animation. **S** on a layer solos it. **Play all layers** plays enabled layers together. The bottom brightness and speed sliders adjust the entire show and keep individual settings intact.
 - Use **Design**, **Map**, **Devices**, **Audio** and **Field** above the inspector. Toggle **Field overlay** in Design or Map to see mic positions and activity without changing the listening settings.
 - Open **Add phone QR** under **Installation** or **Devices → Cameras** for Android, iPhone and Web Cam codes. Tap a code to enlarge it. Safari works without a signed iPhone download. On the phone, use **Field** for scanning and Paint, or **Touch** to control the show with capture paused.
