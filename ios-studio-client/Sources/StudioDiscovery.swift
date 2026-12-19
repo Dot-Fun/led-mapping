@@ -45,7 +45,7 @@ final class StudioDiscovery: NSObject, NetServiceDelegate {
         guard !stopped else { return }
         browserResults = results
         let resultKeys = Set(results.compactMap { serviceParts(from: $0.endpoint)?.key })
-        for key in services.keys where !resultKeys.contains(key) {
+        for key in Array(services.keys) where !resultKeys.contains(key) {
             services[key]?.stop()
             services.removeValue(forKey: key)
             records.removeValue(forKey: key)
