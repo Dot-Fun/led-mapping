@@ -1954,6 +1954,7 @@ export default function App() {
             {touch && !studioClient && <a className="field-return" href="/cam" title="Return to Field camera" aria-label="Return to Field camera"><Icon name="cam" /><span>Field</span></a>}
             <HeaderTools workspace={workspace} select={mode => { setWorkspace(mode); setRailOpen(false) }}
               connected={connected} cues={sfxEnabled} toggleCues={() => setSfxEnabled(v => !v)}
+              openPhoneSetup={openQrModal}
               search={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>
               <div className="scene-stats">
                 {offlineMappedNames.length > 0 && <button className="offline" title={offlineMappedNames.join(', ')}

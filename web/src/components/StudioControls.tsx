@@ -20,9 +20,9 @@ function ServerBadge({ connected }: { connected: boolean }) {
     : <span className="server" title={location.origin}>{label}</span>
 }
 
-export function HeaderTools({ workspace, select, connected, cues, toggleCues, search, children }: {
+export function HeaderTools({ workspace, select, connected, cues, toggleCues, search, openPhoneSetup, children }: {
   workspace: Workspace; select: (mode: Workspace) => void; connected: boolean; cues: boolean
-  toggleCues: () => void; search: () => void; children: ReactNode
+  toggleCues: () => void; search: () => void; openPhoneSetup: () => void; children: ReactNode
 }) {
   const [open, setOpen] = useState(false)
   const tools = useRef<HTMLDivElement>(null)
@@ -70,6 +70,9 @@ export function HeaderTools({ workspace, select, connected, cues, toggleCues, se
       {children}
       <div className="utilities">
         <ServerBadge connected={connected} />
+        <button className="install-btn" aria-label="Install phone apps" title="Install Studio or camera apps by QR code" onClick={openPhoneSetup}>
+          <Icon name="phone" /><span>Phone QR</span>
+        </button>
         <button className="sfx-btn" aria-label="Sound cues" aria-pressed={cues} onClick={toggleCues}
           title={(cues ? 'Mute' : 'Enable') + ' sound cues for scans and selections on this device'}>
           <Icon name={cues ? 'speaker' : 'silent'} /><span>Sound cues</span>

@@ -242,7 +242,7 @@ Ignored when focus is in `INPUT`/`TEXTAREA`/`SELECT` or when `⌘K` is open:
 
 ### Walk-Around Refine Auto-Loop & QR Modal
 - **Walk-Around Refine** counts down between scans. Studio and phone clients send `paint_after_scan: true` for a single server-side handoff.
-- **Add phone QR** in Installation and Devices requests `/api/install-urls` on open and retries once after 600 ms. PhoneSetup generates expandable codes for Android, iPhone, Web Cam and the shared install link from server URLs and build availability.
+- **Phone QR** in the persistent Studio header, Installation, and Devices requests `/api/install-urls` on open and retries once after 600 ms. PhoneSetup generates expandable codes for Studio Android, Studio iPhone, camera Android, camera iPhone, Web Cam, and the shared install link from server URLs and build availability.
 
 ### Vite Dev Proxy (`web/vite.config.ts`, port `5173`) & Built UI on `:8780`
 Dev mode binds to loopback (`127.0.0.1:5173`) by default and proxies `/api`, `/download`, `/install`, and `/ws` to `127.0.0.1:8780`. FastAPI also mounts `web/dist` at `/` on port `8780`. `scripts/serve-tailnet.sh` disables the self-signed `:8443` sidecar (`LEDMAP_DISABLE_HTTPS=1`), binds FastAPI to loopback (`127.0.0.1`), and publishes it through private Tailscale Serve HTTPS; tailnet grants remain the authorization boundary. Pass `--lan-cam` (or `LEDMAP_LAN_CAM=1`) to `scripts/serve-tailnet.sh` to keep `:8780` loopback-only behind Tailnet while enabling the companion `:8443` HTTPS sidecar (`LEDMAP_HTTPS_BIND_HOST=0.0.0.0`) for non-Tailnet phones on the same Wi-Fi LAN. For a trusted isolated LAN only, `LEDMAP_BIND_HOST=0.0.0.0 ./scripts/dev.sh` restores direct LAN access across `:8780`, `:8443`, and `:5173`.

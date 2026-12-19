@@ -107,8 +107,10 @@
 .utilities .server { font-weight: 700; gap: 5px; }
 .server span { max-width: clamp(46px,10cqw,132px); }
 .utilities .command { background: #fffbed08; border: var(--line); }
+.utilities .install-btn { color: var(--df-brand); border-color: #ff3c0040; background: #ff3c0012; }
+.utilities .install-btn:hover { background: #ff3c0024; }
 .utilities .sfx-btn[aria-pressed=false] { color: var(--df-text-muted); }
-.scene-bar :is(.command,.sfx-btn,.fold,.server,.field-return) { min-height: 32px; }
+.scene-bar :is(.command,.sfx-btn,.install-btn,.fold,.server,.field-return) { min-height: 32px; }
 .transport .run-btn { background: var(--df-brand); color: #110b08; font-weight: 800; }
 .transport .run-btn:hover:enabled { background: #ff6536; }
 
@@ -149,14 +151,14 @@
   .scene-stats .accuracy { grid-area: 2 / 1 / auto / -1; }
 }
 @container tools (max-width: 710px) {
-  .sfx-btn span, .command kbd { display: none; }
+  .sfx-btn span, .install-btn span, .command kbd { display: none; }
 }
 @container tools (max-width: 620px) {
   .scene-stats .accuracy { display: none; }
   .scene-stats { display: flex; flex-direction: column; gap: 1px; }
   .scene-stats button:only-child { min-height: 30px; }
   .workspace-switch button { padding-inline: 7px; }
-  .scene-bar :is(.server,.sfx-btn,.command) { padding-inline: 5px; }
+  .scene-bar :is(.server,.sfx-btn,.install-btn,.command) { padding-inline: 5px; }
 }
 @container tools (max-width: 545px) {
   .workspace-switch button[aria-pressed=false] span { display: none; }
