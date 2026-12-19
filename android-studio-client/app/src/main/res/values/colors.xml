@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian">#0D0B0A</color>
+    <color name="surface">#171312</color>
+    <color name="surface_raised">#211A18</color>
+    <color name="cream">#FFFBed</color>
+    <color name="muted">#C8BDB4</color>
+    <color name="vermilion">#FF3C00</color>
+    <color name="gold">#E9CF77</color>
+    <color name="green">#46D7A1</color>
+</resources>
