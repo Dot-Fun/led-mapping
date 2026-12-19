@@ -67,9 +67,9 @@
   text-overflow: ellipsis;
 }
 .phone-host select { color: inherit; cursor: pointer }
-.phone-tabs { display: none; gap: 6px }
-.phone-tabs button { flex: 1; padding-inline: 2px }
-.phone-tabs button[aria-pressed=true] { background: var(--df-brand); color: #120e0b; border-color: var(--df-brand) }
+.phone-tabs { display: flex; gap: 6px; padding: 3px; border: 1px solid #493f38; border-radius: 10px; background: #100d0c }
+.phone-tabs button { flex: 1; padding-inline: 2px; min-height: 40px; background: transparent; border-color: transparent }
+.phone-tabs button[aria-selected=true] { background: var(--df-brand); color: #120e0b; border-color: var(--df-brand) }
 .phone-codes { display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)) }
 .phone-codes section {
   display: flex;
@@ -117,7 +117,6 @@
   .phone-banner p { font-size: 12px; max-width: 78% }
   .phone-wave { opacity: .5; right: -14% }
   .phone-host { flex-direction: column; gap: 4px; align-items: stretch }
-  .phone-tabs { display: flex }
   .phone-setup button { min-height: 42px }
   .phone-codes { grid-template-columns: min(100%, 340px); justify-content: center }
   .phone-codes section { gap: 7px; padding: 6px 11px 11px }

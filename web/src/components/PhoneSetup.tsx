@@ -118,19 +118,44 @@ function origins(info?: InstallInfo) {
   return [...hosts]
 }
 
-function targets(origin: string, info: InstallInfo) {
+type PhoneTab = 'studio' | 'camera'
+const PHONE_TAB_KEY = 'ledmap.phone-setup-tab'
+
+function savedPhoneTab(): PhoneTab {
+  try {
+    return window.localStorage.getItem(PHONE_TAB_KEY) === 'studio' ? 'studio' : 'camera'
+  } catch {
+    return 'camera'
+  }
+}
+
+function rememberPhoneTab(tab: PhoneTab) {
+  try {
+    window.localStorage.setItem(PHONE_TAB_KEY, tab)
+  } catch {
+    // Private browsing can deny localStorage. The modal still works for this session.
+  }
+}
+
+function targets(origin: string, info: InstallInfo, tab: PhoneTab) {
   const web = origin.startsWith('https:') ? origin + '/cam' : ''
+  if (tab === 'studio') {
+    return [
+      { name: 'Studio Android', icon: icons.Android,
+        url: origin + '/install?app=studio&platform=android',
+        hint: info.studio_android_available
+          ? `Install the Studio controller (${info.studio_android_size_mb} MB). No camera permission required.`
+          : 'Studio controller APK is not built on this server. Use Studio Web or build android-studio-client.' },
+      { name: 'Studio iPhone', icon: icons.iPhone,
+        url: origin + '/install?app=studio&platform=ios',
+        hint: info.studio_ios_available
+          ? `Install the Studio controller (${info.studio_ios_size_mb} MB). No camera permission required.`
+          : 'Open Studio Web in Safari. A signed Studio iPhone IPA is not available on this server yet.' },
+      { name: 'Studio Web', icon: icons.Browser, url: origin + '/?touch=1',
+        hint: 'Open the touch controller in a mobile browser. No install, camera permission, or local rendering.' },
+    ]
+  }
   return [
-    { name: 'Studio Android', icon: icons.Android,
-      url: origin + '/install?app=studio&platform=android',
-      hint: info.studio_android_available
-        ? `Install the Studio controller (${info.studio_android_size_mb} MB). No camera permission required.`
-        : 'Studio controller APK is not built on this server. Use the browser controller or build android-studio-client.' },
-    { name: 'Studio iPhone', icon: icons.iPhone,
-      url: origin + '/install?app=studio&platform=ios',
-      hint: info.studio_ios_available
-        ? `Install the Studio controller (${info.studio_ios_size_mb} MB). No camera permission required.`
-        : 'Open the browser controller. A signed Studio iPhone IPA is not available on this server yet.' },
     { name: 'Android APK', icon: icons.Android, url: info.apk_available ? origin + '/install?platform=android' : web,
       hint: info.apk_available ? `Install LEDMap Cam (${info.size_mb} MB), then open it on your phone.` : web
         ? 'No APK on this server. Scan to use the browser camera.' : 'No APK on this server.' },
@@ -148,15 +173,25 @@ export function PhoneSetup({ info, loading, refresh, onClose }: PhoneProps) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [host, setHost] = useState('')
   const [active, setActive] = useState(0)
+  const [tab, setTab] = useState<PhoneTab>(savedPhoneTab)
   const [zoom, setZoom] = useState(false)
   const [auto, setAuto] = useState(false)
   const [status, setStatus] = useState('')
   const hosts = origins(info)
   const origin = hosts.includes(host) ? host : hosts[0]
-  const codes = auto
+  const codes = auto && tab === 'camera'
     ? [{ name: 'Auto-detect phone', icon: icons.iPhone, url: origin + '/install',
-        hint: 'Share one code for Android and iPhone. Studio opens the right setup page for each device.' }]
-    : info && origin ? targets(origin, info) : []
+        hint: 'Share one code for Android and iPhone. The install page opens the right camera setup for each device.' }]
+    : info && origin ? targets(origin, info, tab) : []
+
+  function switchTab(next: PhoneTab) {
+    setTab(next)
+    rememberPhoneTab(next)
+    setActive(0)
+    setZoom(false)
+    setAuto(false)
+    setStatus('')
+  }
 
   function showAll() {
     setZoom(false)
@@ -197,7 +232,7 @@ export function PhoneSetup({ info, loading, refresh, onClose }: PhoneProps) {
         <button aria-label="Close phone setup" onClick={onClose}><Icon path={icons.Close} /></button>
         <div><DotfunLogo height={19} /> Phone setup</div>
         <h2 id="phone-title">Scan to connect</h2>
-        <p>Install a Studio controller or turn this phone into a camera. Existing camera workflows remain available below.</p>
+        <p>Choose a Studio controller or a camera app. Studio Web works instantly in a mobile browser.</p>
       </div>
       {origin ? <>
         <label className="phone-host">Studio address
@@ -205,9 +240,9 @@ export function PhoneSetup({ info, loading, refresh, onClose }: PhoneProps) {
             {hosts.map(h => <option key={h} value={h}>{h.includes('.ts.net') ? 'Tailnet · ' : ''}{h}</option>)}
           </select>
         </label>
-        {!zoom && <div className="phone-tabs" role="group" aria-label="Phone type">
-          {codes.map(({ name }, i) => <button key={name} aria-pressed={active === i}
-            onClick={() => { setActive(i); setStatus('') }}>{name}</button>)}
+        {!zoom && <div className="phone-tabs" role="tablist" aria-label="Phone app type">
+          <button role="tab" aria-selected={tab === 'studio'} onClick={() => switchTab('studio')}>Studio</button>
+          <button role="tab" aria-selected={tab === 'camera'} onClick={() => switchTab('camera')}>Cam app</button>
         </div>}
         <div className={zoom ? 'phone-codes enlarged' : 'phone-codes'}>
           {codes.map(({ name, icon, url, hint }, i) => {
@@ -233,7 +268,7 @@ export function PhoneSetup({ info, loading, refresh, onClose }: PhoneProps) {
         : 'Could not reach Studio. Check the connection and try again.'}</p>}
       <div className="phone-footer">
         <span role="status">{status || (origin && !zoom ? 'Select a code to enlarge it.' : '')}</span>
-        {origin && <button onClick={zoom ? showAll : () => { setZoom(true); setAuto(true); setStatus('') }}>
+        {origin && tab === 'camera' && <button onClick={zoom ? showAll : () => { setZoom(true); setAuto(true); setStatus('') }}>
           {zoom ? 'Show all codes' : 'Auto-detect QR'}
         </button>}
         <button onClick={refresh} disabled={loading}>{loading ? 'Loading…' : origin ? 'Refresh' : 'Retry'}</button>
