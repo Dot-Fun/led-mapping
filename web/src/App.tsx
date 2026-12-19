@@ -24,7 +24,7 @@ import { playEasterEgg, playLedPing, playLevelSnap, playScanComplete, playScanSt
 import { FXPreview, FXTray } from './components/FXTray'
 import { Icon } from './components/Icon'
 import { PhoneSetup, usePhoneSetup } from './components/PhoneSetup'
-import { HeaderTools, InspectorTabs, Layers, Transport, touch, type DrawerMode, type Workspace } from './components/StudioControls'
+import { HeaderTools, InspectorTabs, Layers, Transport, studioClient, touch, type DrawerMode, type Workspace } from './components/StudioControls'
 
 interface CmdItem {
   id: string
@@ -1951,7 +1951,7 @@ export default function App() {
               <span className="sim-dot" />
               <span>{!connected ? 'Connecting…' : simulationMode ? 'Simulation' : 'Live'}</span>
             </button>
-            {touch && <a className="field-return" href="/cam" title="Return to Field camera" aria-label="Return to Field camera"><Icon name="cam" /><span>Field</span></a>}
+            {touch && !studioClient && <a className="field-return" href="/cam" title="Return to Field camera" aria-label="Return to Field camera"><Icon name="cam" /><span>Field</span></a>}
             <HeaderTools workspace={workspace} select={mode => { setWorkspace(mode); setRailOpen(false) }}
               connected={connected} cues={sfxEnabled} toggleCues={() => setSfxEnabled(v => !v)}
               search={() => { setCmdOpen(true); setCmdQuery(''); setTimeout(() => cmdInputRef.current?.focus(), 20) }}>

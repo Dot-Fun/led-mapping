@@ -230,6 +230,18 @@ Bench-test a sender of each board type before wiring a fleet. Studio listens to 
 
 ---
 
+## Mobile Studio Client
+
+The separate `android-studio-client/` and `ios-studio-client/` apps are lightweight
+controllers for an existing Studio server. They do not request camera permission,
+start a camera HTTP server, advertise a camera beacon, or render mapping/effects
+locally. They discover `_ledmap._tcp.local.` servers, probe `/api/status`, and load
+the existing touch surface at `/?touch=1` after connection. The main Studio's
+Installation QR modal exposes these client install pages alongside the existing
+camera APK, iPhone and Web Cam codes. A signed iPhone IPA is required for native
+installation. If one is unavailable, the QR page opens the touch controller in
+Safari instead.
+
 ## 5. macOS Dock App & Start-on-Boot Service (`macos-launcher/`, `scripts/install-macos-launcher.sh`, `scripts/run-server.sh`)
 
 - **Installer:** `./scripts/install-macos-launcher.sh [--no-dock] [--no-boot] [--open-mode=native|browser|chrome-app] [--remote-url=https://<host> | --client-url=https://<host>]` compiles `macos-launcher/WindowHistory.swift`, `macos-launcher/StudioWindowController.swift`, and `macos-launcher/LauncherMain.swift` (`AppKit` + `WebKit`, atomic `.tmp` + `mv`) into `~/Applications/LED Mapping Studio.app`, renders `AppIcon.icns` via `macos-launcher/RenderIcon.swift` + `iconutil`, sets `NSAllowsLocalNetworking = true` in `Info.plist`, ad-hoc signs and registers with LaunchServices, writes `~/Library/LaunchAgents/co.dotfun.led-mapping-studio.plist` (`RunAtLoad=true`, `KeepAlive=true`, log `~/Library/Logs/led-mapping-studio.log`) running `scripts/run-server.sh`, and idempotently pins the app to `com.apple.dock persistent-apps`.

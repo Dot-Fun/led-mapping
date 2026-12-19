@@ -8,6 +8,10 @@ interface InstallInfo {
   size_mb: number
   ipa_available: boolean
   ipa_size_mb: number
+  studio_android_available: boolean
+  studio_android_size_mb: number
+  studio_ios_available: boolean
+  studio_ios_size_mb: number
   urls: { url: string }[]
 }
 
@@ -117,6 +121,16 @@ function origins(info?: InstallInfo) {
 function targets(origin: string, info: InstallInfo) {
   const web = origin.startsWith('https:') ? origin + '/cam' : ''
   return [
+    { name: 'Studio Android', icon: icons.Android,
+      url: origin + '/install?app=studio&platform=android',
+      hint: info.studio_android_available
+        ? `Install the Studio controller (${info.studio_android_size_mb} MB). No camera permission required.`
+        : 'Studio controller APK is not built on this server. Use the browser controller or build android-studio-client.' },
+    { name: 'Studio iPhone', icon: icons.iPhone,
+      url: origin + '/install?app=studio&platform=ios',
+      hint: info.studio_ios_available
+        ? `Install the Studio controller (${info.studio_ios_size_mb} MB). No camera permission required.`
+        : 'Open the browser controller. A signed Studio iPhone IPA is not available on this server yet.' },
     { name: 'Android APK', icon: icons.Android, url: info.apk_available ? origin + '/install?platform=android' : web,
       hint: info.apk_available ? `Install LEDMap Cam (${info.size_mb} MB), then open it on your phone.` : web
         ? 'No APK on this server. Scan to use the browser camera.' : 'No APK on this server.' },
@@ -181,9 +195,9 @@ export function PhoneSetup({ info, loading, refresh, onClose }: PhoneProps) {
       <div className="phone-banner">
         <LightWave />
         <button aria-label="Close phone setup" onClick={onClose}><Icon path={icons.Close} /></button>
-        <div><DotfunLogo height={19} /> Camera setup</div>
-        <h2 id="phone-title">Scan to join</h2>
-        <p>Join the same Wi-Fi or tailnet as Studio and allow camera access on your phone.</p>
+        <div><DotfunLogo height={19} /> Phone setup</div>
+        <h2 id="phone-title">Scan to connect</h2>
+        <p>Install a Studio controller or turn this phone into a camera. Existing camera workflows remain available below.</p>
       </div>
       {origin ? <>
         <label className="phone-host">Studio address

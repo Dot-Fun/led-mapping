@@ -5,6 +5,7 @@ import { Icon } from './Icon'
 export type Workspace = 'studio' | 'console' | 'immersion'
 export type DrawerMode = 'field' | 'effects' | 'scan' | 'cameras' | 'controllers' | 'closed' | 'audio'
 export const touch = new URLSearchParams(location.search).get('touch') === '1'
+export const studioClient = new URLSearchParams(location.search).get('client') === '1'
 
 function ServerBadge({ connected }: { connected: boolean }) {
   const bridge = (window as Window & {

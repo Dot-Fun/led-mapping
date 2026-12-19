@@ -397,7 +397,7 @@ class MainActivity : AppCompatActivity() {
         val params = FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(58) }
         root.addView(view, params)
         reload.setOnClickListener { view.reload() }
-        view.loadUrl("$url/?touch=1")
+        view.loadUrl("$url/?touch=1&client=1")
     }
 
     @Suppress("SetJavaScriptEnabled")
@@ -416,6 +416,10 @@ class MainActivity : AppCompatActivity() {
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url
+                if (target.path == "/cam") {
+                    Toast.makeText(this@MainActivity, "Camera companions are installed from the Studio host.", Toast.LENGTH_LONG).show()
+                    return true
+                }
                 if (isSameOrigin(baseUrl, target)) return false
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, target)) }
                 return true
@@ -444,7 +448,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 val host = error.url?.let { runCatching { URI(it).host }.getOrNull() }.orEmpty()
-                if (StudioUrlPolicy.isPrivateHost(host) && baseUrl.startsWith("https://", ignoreCase = true)) {
+                val baseHost = runCatching { URI(baseUrl).host }.getOrNull().orEmpty()
+                if (host.equals(baseHost, ignoreCase = true) && StudioUrlPolicy.isPrivateHost(host) && baseUrl.startsWith("https://", ignoreCase = true)) {
                     handler.proceed()
                 } else {
                     handler.cancel()

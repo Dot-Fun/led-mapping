@@ -241,7 +241,9 @@ final class StudioWebViewController: UIViewController, WKNavigationDelegate, WKU
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
+        let selectedHost = URL(string: server.chosenURL)?.host
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           challenge.protectionSpace.host.caseInsensitiveCompare(selectedHost ?? "") == .orderedSame,
            StudioURL.isPrivateLANHost(challenge.protectionSpace.host),
            let trust = challenge.protectionSpace.serverTrust {
             completionHandler(.useCredential, URLCredential(trust: trust))

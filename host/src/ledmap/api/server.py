@@ -89,6 +89,8 @@ PROJECTS_DIR = REPO_ROOT / "projects"
 CUSTOM_EFFECTS_DIR = REPO_ROOT / "host" / "effects_custom"
 APK_PATH = REPO_ROOT / "android-cam" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
 IPA_PATH = REPO_ROOT / "ios-cam" / "build" / "ledmap-cam.ipa"
+STUDIO_ANDROID_APK_PATH = REPO_ROOT / "android-studio-client" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+STUDIO_IOS_IPA_PATH = REPO_ROOT / "ios-studio-client" / "build" / "ledmap-studio-client.ipa"
 
 
 class AppState:
@@ -3557,6 +3559,12 @@ async def get_install_urls(request: Request):
         "size_mb": round(APK_PATH.stat().st_size / (1024 * 1024), 2) if APK_PATH.exists() else 0,
         "ipa_available": IPA_PATH.exists(),
         "ipa_size_mb": round(IPA_PATH.stat().st_size / (1024 * 1024), 2) if IPA_PATH.exists() else 0,
+        "studio_android_available": STUDIO_ANDROID_APK_PATH.exists(),
+        "studio_android_size_mb": round(STUDIO_ANDROID_APK_PATH.stat().st_size / (1024 * 1024), 2)
+        if STUDIO_ANDROID_APK_PATH.exists() else 0,
+        "studio_ios_available": STUDIO_IOS_IPA_PATH.exists(),
+        "studio_ios_size_mb": round(STUDIO_IOS_IPA_PATH.stat().st_size / (1024 * 1024), 2)
+        if STUDIO_IOS_IPA_PATH.exists() else 0,
         "https_port": state.https_port,
         "https_active": https_active,
         "urls": urls,
@@ -3602,6 +3610,17 @@ async def download_android_apk():
     )
 
 
+@app.get("/download/ledmap-studio-client.apk")
+async def download_studio_android_apk():
+    if not STUDIO_ANDROID_APK_PATH.exists():
+        raise HTTPException(status_code=404, detail="Studio client APK not built yet — run ./gradlew assembleDebug in android-studio-client/")
+    return FileResponse(
+        path=str(STUDIO_ANDROID_APK_PATH),
+        media_type="application/vnd.android.package-archive",
+        filename="ledmap-studio-client.apk",
+    )
+
+
 @app.get("/download/ledmap-cam.ipa")
 async def download_ios_ipa():
     if not IPA_PATH.exists():
@@ -3613,6 +3632,17 @@ async def download_ios_ipa():
         path=str(IPA_PATH),
         media_type="application/octet-stream",
         filename="ledmap-cam.ipa",
+    )
+
+
+@app.get("/download/ledmap-studio-client.ipa")
+async def download_studio_ios_ipa():
+    if not STUDIO_IOS_IPA_PATH.exists():
+        raise HTTPException(status_code=404, detail="Studio client IPA is not signed/exported on this server yet")
+    return FileResponse(
+        path=str(STUDIO_IOS_IPA_PATH),
+        media_type="application/octet-stream",
+        filename="ledmap-studio-client.ipa",
     )
 
 
@@ -3664,19 +3694,73 @@ async def download_ios_manifest(request: Request):
     return Response(content=plist, media_type="application/xml")
 
 
+@app.get("/download/studio-ios-manifest.plist")
+async def download_studio_ios_manifest(request: Request):
+    if not STUDIO_IOS_IPA_PATH.exists():
+        raise HTTPException(status_code=404, detail="Studio client IPA is not signed/exported on this server yet")
+    origin, _ = _request_origin(request)
+    ipa_url = f"{origin}/download/ledmap-studio-client.ipa"
+    plist = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>{ipa_url}</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>com.ledmapping.studio-client</string><key>bundle-version</key><string>1.0</string><key>kind</key><string>software</string><key>title</key><string>LED Mapping Studio</string></dict>
+</dict></array></dict></plist>'''
+    return Response(content=plist, media_type="application/xml")
+
+
 @app.get("/install", response_class=HTMLResponse)
 async def install_landing_page(request: Request, platform: str | None = None):
     ua = (request.headers.get("user-agent") or "").lower()
     detected_ios = any(tok in ua for tok in ("iphone", "ipad", "ipod"))
     is_ios = (platform == "ios") or (platform != "android" and detected_ios)
+    studio_app = request.query_params.get("app") == "studio"
 
     apk_avail = APK_PATH.exists()
     apk_mb = round(APK_PATH.stat().st_size / (1024 * 1024), 2) if apk_avail else 0
     ipa_avail = IPA_PATH.exists()
     ipa_mb = round(IPA_PATH.stat().st_size / (1024 * 1024), 2) if ipa_avail else 0
+    studio_apk_avail = STUDIO_ANDROID_APK_PATH.exists()
+    studio_apk_mb = round(STUDIO_ANDROID_APK_PATH.stat().st_size / (1024 * 1024), 2) if studio_apk_avail else 0
+    studio_ipa_avail = STUDIO_IOS_IPA_PATH.exists()
+    studio_ipa_mb = round(STUDIO_IOS_IPA_PATH.stat().st_size / (1024 * 1024), 2) if studio_ipa_avail else 0
     origin, is_https = _request_origin(request)
 
-    if is_ios:
+    if studio_app and is_ios:
+        pill = "iPhone · Studio client"
+        switch_href = "/install?app=studio&platform=android"
+        switch_label = "Android Studio client →"
+        touch_url = f"{origin}/?touch=1"
+        if studio_ipa_avail and is_https:
+            manifest_url = quote(f"{origin}/download/studio-ios-manifest.plist", safe="")
+            cta_html = (
+                f'<a class="btn" href="{touch_url}">Open Studio in Safari</a>'
+                f'<a class="subbtn" href="itms-services://?action=download-manifest&url={manifest_url}">Install Studio client ({studio_ipa_mb} MB)</a>'
+            )
+            steps_html = "1. Open Studio in Safari for an immediate controller.<br/>2. Or tap <b>Install Studio client</b> to install the native app.<br/>3. Choose a discovered Studio server and connect."
+        else:
+            cta_html = f'<a class="btn" href="{touch_url}">Open Studio in Safari</a>'
+            steps_html = "1. Open Studio in Safari for an immediate controller.<br/>2. The native iPhone client needs a signed IPA from the Studio server.<br/>3. Choose a discovered Studio server and connect."
+        subtitle = "Control an existing Studio server. This app does not use the camera or render effects on the phone."
+    elif studio_app:
+        pill = "Android 7.0+ · Studio client"
+        switch_href = "/install?app=studio&platform=ios"
+        switch_label = "iPhone Studio client →"
+        touch_url = f"{origin}/?touch=1"
+        cta_html = (
+            f'<a class="btn" href="/download/ledmap-studio-client.apk">Download &amp; Install Studio APK ({studio_apk_mb} MB)</a>'
+            if studio_apk_avail
+            else f'<a class="btn" href="{touch_url}">Open Studio in browser</a>'
+        )
+        steps_html = (
+            "1. Tap <b>Download &amp; Install Studio APK</b> above, then allow Chrome to install unknown apps once.<br/>"
+            "2. Launch <b>LED Mapping Studio</b> and choose a discovered server.<br/>"
+            "3. The phone controls the server and does not run mapping or rendering work."
+            if studio_apk_avail
+            else "1. Open Studio in your browser for an immediate controller.<br/>2. Build the Studio client APK on the Studio host to enable native installation.<br/>3. The phone controls the server and does not run mapping or rendering work."
+        )
+        subtitle = "Control an existing Studio server. No camera permission, camera beacon or local render engine."
+    elif is_ios:
         pill = "iOS 15.0+ · Safari Web Cam"
         switch_href = "/install?platform=android"
         switch_label = "Android APK →"
