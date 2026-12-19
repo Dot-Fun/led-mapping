@@ -26,6 +26,11 @@ android-cam/.kotlin/
 android-cam/build/
 android-cam/app/build/
 android-cam/local.properties
+android-studio-client/.gradle/
+android-studio-client/.kotlin/
+android-studio-client/build/
+android-studio-client/app/build/
+android-studio-client/local.properties
 *.keystore
 *.apk
 
