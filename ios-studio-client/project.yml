@@ -50,5 +50,4 @@ targets:
         NSBonjourServices:
           - _ledmap._tcp
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
