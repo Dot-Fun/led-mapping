@@ -23,7 +23,7 @@ const previewRows = [
   'custom:simplex_path', 'custom:sound_bath', 'custom:subexponential_sat', 'custom:tensor_spectrum',
   'custom:thompson_f', 'custom:unique_games', 'custom:zeta_zero_free', 'group_show', 'plane_corridor',
   'sweep_plane', 'expanding_sphere', 'plasma_3d', 'helix_vortex', 'rising_embers', 'axis_test',
-  'living_forest', 'echoes', 'fireflies',
+  'living_forest', 'echoes', 'fireflies', 'custom:cosmic_christmas',
 ]
 const compare = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare
 const scopes = { builtin: 'Built-in', scene: 'Scene', custom: 'Custom' }

@@ -73,69 +73,71 @@ DEFAULTS = {
 
 _TWO_PI_F64 = 2.0 * math.pi
 
-# ── Five Michael Bublé "Christmas" Album Chapters (Pure Jewel Linear RGB) ─────────────
+# ── Five Michael Bublé "Christmas" Album Chapters (Unmistakable Christmas Jewel RGB) ───
 # Tuple: (sky_deep, sky_bright, void_shadow, cliff_primary, cliff_hot, accent_ribbon, comet_tint)
 # Unused channels in void_shadow are exact 0.0 to eliminate low-bit dither chatter.
 _CHAPTERS = [
-    # 0: Festive Hearth & Candy-Cane Nebula (Pine Emerald + Holly Crimson + Molten Gold)
+    # 0: Festive Hearth & Candy-Cane Nebula (Pine Evergreen + Holly Crimson + Champagne Gold)
     (
-        np.array([0.000, 0.240, 0.100], dtype=np.float32),
-        np.array([0.000, 0.960, 0.380], dtype=np.float32),
+        np.array([0.000, 0.260, 0.060], dtype=np.float32),
+        np.array([0.000, 0.960, 0.240], dtype=np.float32),
         np.array([0.000, 0.042, 0.000], dtype=np.float32),
-        np.array([1.000, 0.025, 0.045], dtype=np.float32),
-        np.array([1.000, 0.740, 0.080], dtype=np.float32),
-        np.array([1.000, 0.060, 0.100], dtype=np.float32),
-        np.array([1.000, 0.620, 0.080], dtype=np.float32),
+        np.array([1.000, 0.015, 0.025], dtype=np.float32),
+        np.array([1.000, 0.780, 0.080], dtype=np.float32),
+        np.array([1.000, 0.020, 0.030], dtype=np.float32),
+        np.array([1.000, 0.040, 0.040], dtype=np.float32),
     ),
-    # 1: Celestial Snowfall & Glacial Starlight (Arctic Indigo + Glacier Cyan + Candle Gold)
+    # 1: White Christmas & Winter Wonderland (Frosted Midnight + Holly Red Ribbons + Candle Gold)
     (
-        np.array([0.000, 0.120, 0.460], dtype=np.float32),
-        np.array([0.000, 0.900, 1.000], dtype=np.float32),
-        np.array([0.000, 0.000, 0.052], dtype=np.float32),
-        np.array([0.060, 0.840, 1.000], dtype=np.float32),
-        np.array([1.000, 0.820, 0.180], dtype=np.float32),
-        np.array([1.000, 0.560, 0.060], dtype=np.float32),
-        np.array([0.180, 0.940, 1.000], dtype=np.float32),
+        np.array([0.000, 0.140, 0.440], dtype=np.float32),
+        np.array([0.040, 0.880, 1.000], dtype=np.float32),
+        np.array([0.000, 0.000, 0.050], dtype=np.float32),
+        np.array([1.000, 0.020, 0.040], dtype=np.float32),
+        np.array([1.000, 0.920, 0.740], dtype=np.float32),
+        np.array([0.000, 0.940, 0.260], dtype=np.float32),
+        np.array([1.000, 0.050, 0.060], dtype=np.float32),
     ),
-    # 2: Star of Bethlehem & Sacred Cathedral (Royal Sapphire + Bethlehem Gold + Rose-Ruby)
+    # 2: Star of Bethlehem & Silent Night (Cathedral Sapphire + Bethlehem Gold + Velvet Crimson)
     (
-        np.array([0.010, 0.000, 0.400], dtype=np.float32),
-        np.array([0.040, 0.560, 1.000], dtype=np.float32),
-        np.array([0.000, 0.000, 0.048], dtype=np.float32),
-        np.array([1.000, 0.520, 0.020], dtype=np.float32),
-        np.array([1.000, 0.860, 0.180], dtype=np.float32),
-        np.array([1.000, 0.100, 0.340], dtype=np.float32),
-        np.array([1.000, 0.800, 0.160], dtype=np.float32),
+        np.array([0.010, 0.000, 0.380], dtype=np.float32),
+        np.array([0.040, 0.500, 1.000], dtype=np.float32),
+        np.array([0.000, 0.000, 0.046], dtype=np.float32),
+        np.array([1.000, 0.560, 0.020], dtype=np.float32),
+        np.array([1.000, 0.900, 0.240], dtype=np.float32),
+        np.array([1.000, 0.020, 0.050], dtype=np.float32),
+        np.array([1.000, 0.800, 0.140], dtype=np.float32),
     ),
-    # 3: Velvet Midnight Jazz & Electric Frost (Deep Cobalt + Ruby Neon + Glacial Mint)
+    # 3: Santa Claus Is Coming to Town / All I Want for Christmas (Santa Ruby Red + Snow Gold + Pine Emerald)
     (
-        np.array([0.000, 0.060, 0.460], dtype=np.float32),
-        np.array([0.020, 0.660, 1.000], dtype=np.float32),
-        np.array([0.000, 0.000, 0.054], dtype=np.float32),
-        np.array([1.000, 0.015, 0.220], dtype=np.float32),
-        np.array([1.000, 0.380, 0.620], dtype=np.float32),
-        np.array([0.000, 0.960, 0.780], dtype=np.float32),
-        np.array([1.000, 0.060, 0.300], dtype=np.float32),
+        np.array([0.340, 0.000, 0.015], dtype=np.float32),
+        np.array([1.000, 0.020, 0.030], dtype=np.float32),
+        np.array([0.046, 0.000, 0.000], dtype=np.float32),
+        np.array([0.000, 0.940, 0.220], dtype=np.float32),
+        np.array([1.000, 0.840, 0.160], dtype=np.float32),
+        np.array([1.000, 0.940, 0.840], dtype=np.float32),
+        np.array([0.020, 0.980, 0.300], dtype=np.float32),
     ),
-    # 4: Golden Fireside & Champagne Finale (Cranberry Burgundy + Fireside Amber + Pine Emerald)
+    # 4: Have Yourself a Merry Little Christmas / Feliz Navidad (Evergreen + Cranberry Red + Molten Gold)
     (
-        np.array([0.320, 0.000, 0.060], dtype=np.float32),
-        np.array([1.000, 0.060, 0.100], dtype=np.float32),
+        np.array([0.300, 0.000, 0.025], dtype=np.float32),
+        np.array([1.000, 0.030, 0.040], dtype=np.float32),
         np.array([0.044, 0.000, 0.000], dtype=np.float32),
-        np.array([1.000, 0.460, 0.010], dtype=np.float32),
-        np.array([1.000, 0.860, 0.160], dtype=np.float32),
-        np.array([0.000, 0.960, 0.380], dtype=np.float32),
-        np.array([0.060, 1.000, 0.460], dtype=np.float32),
+        np.array([1.000, 0.520, 0.015], dtype=np.float32),
+        np.array([1.000, 0.860, 0.140], dtype=np.float32),
+        np.array([0.000, 0.960, 0.260], dtype=np.float32),
+        np.array([1.000, 0.030, 0.040], dtype=np.float32),
     ),
 ]
 
-_C_STAR_HEAD = np.array([1.000, 0.960, 0.820], dtype=np.float32)
-_C_GLITTER_GOLD = np.array([1.000, 0.800, 0.140], dtype=np.float32)
-_C_GLITTER_RUBY = np.array([1.000, 0.040, 0.120], dtype=np.float32)
-_C_GLITTER_EMERALD = np.array([0.020, 0.980, 0.440], dtype=np.float32)
-_C_GLITTER_FROST = np.array([0.360, 0.940, 1.000], dtype=np.float32)
+_C_STAR_HEAD = np.array([1.000, 0.965, 0.860], dtype=np.float32)
+_C_CANDY_WHITE = np.array([1.000, 0.950, 0.900], dtype=np.float32)
+_C_HOLLY_RED = np.array([1.000, 0.015, 0.025], dtype=np.float32)
+_C_GLITTER_GOLD = np.array([1.000, 0.800, 0.120], dtype=np.float32)
+_C_GLITTER_RUBY = np.array([1.000, 0.015, 0.030], dtype=np.float32)
+_C_GLITTER_EMERALD = np.array([0.000, 0.980, 0.260], dtype=np.float32)
+_C_GLITTER_FROST = np.array([0.850, 0.960, 1.000], dtype=np.float32)
 _C_WARM_HEARTH = np.array([1.000, 0.560, 0.040], dtype=np.float32)
-_C_COOL_FROST = np.array([0.040, 0.780, 1.000], dtype=np.float32)
+_C_COOL_FROST = np.array([0.060, 0.800, 1.000], dtype=np.float32)
 
 # 6 concurrent 3D Christmas shooting stars with irrational periods (never synchronize)
 _NUM_COMETS = 6
@@ -143,12 +145,30 @@ _COMET_PERIODS = (5.47, 6.83, 8.17, 6.19, 7.57, 9.29)
 _COMET_OFFSETS = (0.31, 1.97, 3.83, 1.21, 5.13, 7.09)
 _COMET_COLORS = np.array(
     [
-        [1.000, 0.780, 0.120],  # Bethlehem champagne gold
-        [1.000, 0.040, 0.120],  # Candy-cane holly crimson
-        [0.020, 0.980, 0.440],  # Pine aurora emerald
-        [0.180, 0.920, 1.000],  # Winter wonderland frost
-        [1.000, 0.500, 0.040],  # Fireside amber
-        [1.000, 0.100, 0.400],  # Sugarplum rose-ruby
+        [1.000, 0.015, 0.030],  # Santa-suit holly crimson
+        [1.000, 0.800, 0.100],  # Bethlehem champagne gold
+        [0.000, 0.980, 0.260],  # Evergreen pine emerald
+        [1.000, 0.020, 0.045],  # Candy-cane peppermint red
+        [0.820, 0.960, 1.000],  # Winter wonderland frost diamond
+        [1.000, 0.620, 0.040],  # Sleigh-bell warm gold
+    ],
+    dtype=np.float32,
+)
+
+# 8 floating 3D Christmas Ornament Baubles (procedural non-repeating holiday jewels)
+_NUM_ORNAMENTS = 8
+_ORN_PERIODS = (7.19, 8.87, 10.31, 6.61, 9.53, 11.17, 7.97, 12.23)
+_ORN_OFFSETS = (0.7, 2.4, 4.1, 5.8, 1.5, 6.9, 3.2, 8.5)
+_ORN_COLORS = np.array(
+    [
+        [1.000, 0.015, 0.025],  # Holly ruby ornament
+        [0.000, 0.960, 0.220],  # Evergreen emerald ornament
+        [1.000, 0.800, 0.080],  # Champagne gold ornament
+        [1.000, 0.015, 0.030],  # Crimson bauble
+        [0.880, 0.960, 1.000],  # Frosted snow-pearl ornament
+        [1.000, 0.020, 0.035],  # Cranberry red ornament
+        [0.000, 0.960, 0.280],  # Mistletoe emerald ornament
+        [1.000, 0.720, 0.060],  # Warm golden bell ornament
     ],
     dtype=np.float32,
 )
@@ -307,10 +327,10 @@ def _build_scene_topology(pts: np.ndarray) -> dict[str, Any]:
 
     g_pal = np.empty((len(glitter_idxs), 3), dtype=np.float32)
     s2 = glitter_seed2[glitter_idxs]
-    g_pal[:] = _C_GLITTER_GOLD
-    g_pal[s2 >= 0.42] = _C_GLITTER_FROST
-    g_pal[s2 >= 0.68] = _C_GLITTER_RUBY
-    g_pal[s2 >= 0.85] = _C_GLITTER_EMERALD
+    g_pal[:] = _C_GLITTER_RUBY
+    g_pal[s2 >= 0.34] = _C_GLITTER_GOLD
+    g_pal[s2 >= 0.64] = _C_GLITTER_EMERALD
+    g_pal[s2 >= 0.86] = _C_GLITTER_FROST
 
     return {
         "p_iso": p_iso,
@@ -636,13 +656,21 @@ def render(
     )
     cliff_rim = np.clip(cliff_edge * (0.74 + 0.46 * sweep_wave + 0.18 * swell), 0.0, 1.0)
 
-    # Pure festive holiday ribbon (candy-cane / hearth / emerald aurora thread)
+    # Pure festive holiday ribbon (with candy-cane peppermint red & white stripes!)
     ribbon_band = np.exp(-((chapter_morph - 0.48) * 4.2) ** 2)
-    ribbon_alpha = np.clip(ribbon_band * body_mask * (0.52 + 0.28 * dens), 0.0, 0.88)
+    ribbon_alpha = np.clip(ribbon_band * body_mask * (0.56 + 0.28 * dens), 0.0, 0.90)
+    # Candy-cane alternating red & snow-white peppermint barber-pole stripe along the ribbon
+    candy_stripe = _smoothstep(-0.15, 0.25, np.sin(5.2 * theta_xz + 7.5 * p_iso[:, 1] - rot_med * 1.3))
+    candy_weight = float(0.65 * ch_w[0] + 0.45 * ch_w[3] + 0.25 * ch_w[1])
+    if candy_weight > 0.02:
+        candy_col = (1.0 - candy_stripe)[:, None] * _C_HOLLY_RED[None, :] + candy_stripe[:, None] * _C_CANDY_WHITE[None, :]
+        ribbon_col = (1.0 - candy_weight) * c_ribbon[None, :] + candy_weight * candy_col
+    else:
+        ribbon_col = c_ribbon[None, :]
 
     # Compose nebula base via strict occlusion (zero complementary mud!)
     nebula_body = (1.0 - dens)[:, None] * c_sky_deep[None, :] + dens[:, None] * c_sky_bright[None, :]
-    nebula_col = nebula_body * (1.0 - ribbon_alpha[:, None]) + c_ribbon[None, :] * ribbon_alpha[:, None]
+    nebula_col = nebula_body * (1.0 - ribbon_alpha[:, None]) + ribbon_col * ribbon_alpha[:, None]
 
     nebula_luma = (0.12 + 0.52 * dens) * body_mask
     rgb = c_void[None, :] * void_mask[:, None] + nebula_col * nebula_luma[:, None]
@@ -695,7 +723,29 @@ def render(
     star_col = star_core[:, None] * _C_STAR_HEAD[None, :] + (1.0 - star_core)[:, None] * c_hot[None, :]
     rgb = rgb * (1.0 - star_alpha[:, None]) + star_col * star_alpha[:, None]
 
-    # ── 4. Christmas Shooting Stars (6 Omnidirectional 3D Comets) ─────────────────────
+    # ── 4. Floating 3D Christmas Ornament Baubles (Single-GEMM Procedural Jewels) ────
+    orn_pos = np.empty((_NUM_ORNAMENTS, 3), dtype=np.float32)
+    orn_env = np.empty(_NUM_ORNAMENTS, dtype=np.float32)
+    ex, ey, ez = float(ellip[0]), float(ellip[1]), float(ellip[2])
+    for oi in range(_NUM_ORNAMENTS):
+        op = _ORN_PERIODS[oi]
+        sh = t64 + _ORN_OFFSETS[oi]
+        cyc = int(math.floor(sh / op))
+        ou = (sh - cyc * op) / op
+        orn_env[oi] = float(_smoothstep(0.05, 0.30, ou) * (1.0 - _smoothstep(0.68, 0.95, ou)))
+        orn_pos[oi, 0] = (_hash01(oi * 41 + 3, cyc) * 1.7 - 0.85) * ex
+        orn_pos[oi, 1] = (_hash01(oi * 67 + 9, cyc) * 1.5 - 0.70) * ey
+        orn_pos[oi, 2] = (_hash01(oi * 97 + 17, cyc) * 1.7 - 0.85) * ez
+    o_sq = np.sum(orn_pos * orn_pos, axis=1, dtype=np.float32)
+    o_d2 = np.maximum(0.0, p_sq[:, None] + o_sq[None, :] - 2.0 * (p_iso @ orn_pos.T))
+    orn_r = 0.145 + 0.025 * beat
+    orn_w = np.exp(-o_d2 * np.float32(1.0 / (orn_r * orn_r))) * (orn_env[None, :] * np.float32(0.85))
+    orn_max = np.minimum(np.float32(0.92), np.max(orn_w, axis=1))
+    orn_sum = np.maximum(np.float32(1e-4), np.sum(orn_w, axis=1))
+    orn_rgb = (orn_w @ _ORN_COLORS) * (orn_max / orn_sum)[:, None]
+    rgb = rgb * (1.0 - orn_max[:, None]) + orn_rgb
+
+    # ── 5. Christmas Shooting Stars (6 Omnidirectional 3D Comets) ─────────────────────
     comet_rgb, comet_alpha, wake_mask = _eval_shooting_stars_fast(
         p_iso=p_iso,
         p_sq=p_sq,
@@ -711,7 +761,7 @@ def render(
         c_occ = np.clip(comet_alpha * np.float32(0.94), 0.0, 0.96)
         rgb = rgb * (1.0 - c_occ[:, None]) + comet_rgb
 
-    # ── 5. Faceted Christmas Glitter (Rim- & Wake-Localized Jewel Scintillation) ──────
+    # ── 6. Faceted Christmas Glitter (Rim-, Ornament- & Wake-Localized Scintillation) ─
     g_idxs: np.ndarray = topo["glitter_idxs"]
     if glitter_amt > 0.01 and len(g_idxs) > 0:
         g_ph = _mod2pi(t64, topo["glitter_freq"], topo["glitter_phase"])
@@ -721,7 +771,7 @@ def render(
         twinkle = s4 * s2  # s^6 via 3 multiplies (crisp faceted glints, silky 60 FPS slew)
 
         lit_anchor = np.maximum(
-            cliff_rim[g_idxs] * np.float32(0.92),
+            np.maximum(cliff_rim[g_idxs] * np.float32(0.92), orn_max[g_idxs] * np.float32(1.05)),
             np.maximum(wake_mask[g_idxs] * np.float32(1.25), star_alpha[g_idxs] * np.float32(0.95)),
         )
         g_mask = _smoothstep(0.14, 0.58, lit_anchor)
