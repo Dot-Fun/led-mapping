@@ -1,6 +1,6 @@
 [project]
 name = "ledmap"
-version = "0.2.0"
+version = "0.3.0"
 description = "Multi-camera, multi-controller 3D WLED mapping and spatial effect studio"
 requires-python = ">=3.11"
 dependencies = [

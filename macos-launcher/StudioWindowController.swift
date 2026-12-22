@@ -335,13 +335,50 @@ final class StudioWindowController: NSWindowController,
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           WindowHistory.isPrivateLANHost(challenge.protectionSpace.host),
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              WindowHistory.isPrivateLANHost(space.host),
+              let trust = space.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
             return
         }
-        completionHandler(.performDefaultHandling, nil)
+        let slot = LANKeyPin.slot(host: space.host, port: space.port)
+        let reject = { [weak self] in
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            self?.renderErrorPage(
+                title: "Studio Security Key Not Trusted",
+                detail: "The server at \(slot) did not present the security key this Mac saved for it."
+            )
+        }
+        guard let hash = LANKeyPin.keyHash(trust) else {
+            reject()
+            return
+        }
+        let accept = {
+            LANKeyPin.store(hash, slot: slot)
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        }
+        switch LANKeyPin.verdict(pinned: LANKeyPin.pinned(slot: slot), presented: hash) {
+        case .firstUse, .match:
+            accept()
+        case .changed:
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "The Studio server at \(slot) has a new security key"
+            alert.informativeText = "This is normal after Studio is reinstalled or its certificate files are deleted. "
+                + "It can also mean another device on this network is posing as the Studio server. "
+                + "Trust the new key only if you expected the change.\n\nNew key: \(hash.prefix(16))…"
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Trust New Key")
+            let decide: (NSApplication.ModalResponse) -> Void = { resp in
+                if resp == .alertSecondButtonReturn { accept() } else { reject() }
+            }
+            if let win = window {
+                alert.beginSheetModal(for: win, completionHandler: decide)
+            } else {
+                decide(alert.runModal())
+            }
+        }
     }
 
     func webView(

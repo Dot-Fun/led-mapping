@@ -111,10 +111,18 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             didReceive challenge: URLAuthenticationChallenge,
             completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
-            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-               WindowHistory.isPrivateLANHost(challenge.protectionSpace.host),
-               let trust = challenge.protectionSpace.serverTrust {
-                completionHandler(.useCredential, URLCredential(trust: trust))
+            let space = challenge.protectionSpace
+            if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               WindowHistory.isPrivateLANHost(space.host),
+               let trust = space.serverTrust {
+                // Probes never store a pin: only a window load does, where the user can see a key change.
+                let slot = LANKeyPin.slot(host: space.host, port: space.port)
+                if let hash = LANKeyPin.keyHash(trust),
+                   LANKeyPin.verdict(pinned: LANKeyPin.pinned(slot: slot), presented: hash) != .changed {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
                 return
             }
             completionHandler(.performDefaultHandling, nil)
@@ -745,6 +753,8 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static let keyChangedPrefix = "key-changed:"
+
     private func probeStudioEndpoint(baseURL: String, timeoutSec: Double = 1.2) -> String? {
         let clean = WindowHistory.normalizeServerURL(baseURL)
         guard let url = URL(string: "\(clean)/api/status") else { return nil }
@@ -752,12 +762,15 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         var bootId: String? = nil
         var req = URLRequest(url: url)
         req.timeoutInterval = timeoutSec
-        let task = probeSession.dataTask(with: req) { data, resp, _ in
+        let task = probeSession.dataTask(with: req) { data, resp, err in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let bid = obj["server_boot_id"] as? String, !bid.isEmpty {
                 bootId = bid
+            } else if (err as NSError?)?.code == NSURLErrorCancelled {
+                // PrivateLANTLSDelegate refused the key. Report the server as present so a window load shows why.
+                bootId = Self.keyChangedPrefix + clean
             }
             sem.signal()
         }
@@ -836,7 +849,8 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.global(qos: .userInitiated).async {
                 if let bid = self.probeStudioEndpoint(baseURL: cand.url, timeoutSec: 1.0) {
                     lock.lock()
-                    live.append(DiscoveredServer(label: cand.label, url: cand.url, isLocal: cand.isLocal, bootId: bid, via: cand.via))
+                    let label = bid.hasPrefix(Self.keyChangedPrefix) ? "\(cand.label) (security key changed)" : cand.label
+                    live.append(DiscoveredServer(label: label, url: cand.url, isLocal: cand.isLocal, bootId: bid, via: cand.via))
                     lock.unlock()
                 }
                 group.leave()
