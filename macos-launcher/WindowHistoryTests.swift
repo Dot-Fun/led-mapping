@@ -17,6 +17,7 @@ enum WindowHistoryTestRunner {
         testUpdateServerURLAndPreferredNewWindowResolution()
         testNormalizeServerURL()
         testIsPrivateLANHost()
+        testLANKeyPinVerdict()
         print("ALL_WINDOW_HISTORY_TESTS_PASSED")
     }
 
@@ -126,5 +127,15 @@ enum WindowHistoryTestRunner {
         check(!WindowHistory.isPrivateLANHost("8.8.8.8"), "Public IPv4 rejected")
         check(!WindowHistory.isPrivateLANHost("example.com"), "Public domain rejected")
         check(!WindowHistory.isPrivateLANHost("sb1.tail03304a.ts.net"), "Tailnet MagicDNS uses real CA cert, not self-signed")
+    }
+
+    private static func testLANKeyPinVerdict() {
+        check(LANKeyPin.verdict(pinned: nil, presented: "aa") == .firstUse, "No saved key is first use")
+        check(LANKeyPin.verdict(pinned: "", presented: "aa") == .firstUse, "Empty saved key is first use")
+        check(LANKeyPin.verdict(pinned: "aa", presented: "aa") == .match, "Same key matches")
+        check(LANKeyPin.verdict(pinned: "aa", presented: "bb") == .changed, "Different key is a change")
+        check(LANKeyPin.slot(host: "Studio.LOCAL", port: 8443) == "studio.local:8443", "Slot is lowercase host and port")
+        check(LANKeyPin.slot(host: "studio.local.", port: 8443) == "studio.local:8443", "Trailing dot shares the slot")
+        check(LANKeyPin.slot(host: "[::1]", port: 8443) == "::1:8443", "Brackets share the slot")
     }
 }

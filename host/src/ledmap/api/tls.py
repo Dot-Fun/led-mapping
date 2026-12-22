@@ -98,27 +98,16 @@ def ensure_self_signed_cert(tls_dir: Path, ips: list[str] | None = None) -> tupl
         )
     )
 
-    subprocess.run(
-        [
-            openssl,
-            "req",
-            "-x509",
-            "-nodes",
-            "-days",
-            "825",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-config",
-            str(cfg_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    base = [openssl, "req", "-x509", "-nodes", "-days", "825", "-out", str(cert_path), "-config", str(cfg_path)]
+    # Keep the key when the LAN addresses change: the macOS launcher pins it.
+    kept = key_path.exists() and subprocess.run(base + ["-key", str(key_path)], capture_output=True).returncode == 0
+    if not kept:
+        subprocess.run(
+            base + ["-newkey", "rsa:2048", "-keyout", str(key_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
     meta_path.write_text(json.dumps({"ips": san_ips, "hostname": hostname}, indent=2))
     return cert_path, key_path
 

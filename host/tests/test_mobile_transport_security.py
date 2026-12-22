@@ -144,3 +144,18 @@ def test_set_lan_https_fallback_headers_and_cert_sha256(tmp_path) -> None:
     mgr.set_lan_https_fallback(8443, None)
     assert "X-Studio-Lan-Port" not in mgr._client.headers
     assert "X-Studio-Cert-Sha256" not in mgr._client.headers
+
+
+def test_reissued_lan_cert_keeps_its_key(tmp_path) -> None:
+    from ledmap.api.tls import cert_sha256_hex, ensure_self_signed_cert
+
+    cert_path, key_path = ensure_self_signed_cert(tmp_path, ips=["192.168.1.44"])
+    first_cert, first_key = cert_sha256_hex(cert_path), key_path.read_bytes()
+
+    ensure_self_signed_cert(tmp_path, ips=["10.0.0.7"])
+    assert cert_sha256_hex(cert_path) != first_cert
+    assert key_path.read_bytes() == first_key
+
+    key_path.write_text("not a key")
+    ensure_self_signed_cert(tmp_path, ips=["10.0.0.8"])
+    assert b"PRIVATE KEY" in key_path.read_bytes()
