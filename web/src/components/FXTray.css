@@ -139,7 +139,7 @@
   background: #0d0a09;
 }
 
-.fx-swatch { background-image: url('/fx-preview.webp'); background-size: 1200% 4300%; }
+.fx-swatch { background-image: url('/fx-preview.webp'); background-size: 1200% 4700%; }
 @keyframes fx-scroll { from { background-position-x: 0; } to { background-position-x: 100%; } }
 @media (prefers-reduced-motion: no-preference) {
   .fx-swatch:not(.fx-mode .fx-swatch), .fx-mode:is(:hover,:focus-visible,[aria-pressed=true]) .fx-swatch,
