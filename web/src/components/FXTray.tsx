@@ -24,7 +24,6 @@ const previewRows = [
   'custom:thompson_f', 'custom:unique_games', 'custom:zeta_zero_free', 'group_show', 'plane_corridor',
   'sweep_plane', 'expanding_sphere', 'plasma_3d', 'helix_vortex', 'rising_embers', 'axis_test',
   'living_forest', 'echoes', 'fireflies', 'custom:cosmic_christmas',
-  'custom:opal_tide', 'custom:sunken_sun', 'custom:binary_star', 'custom:medusa_choir',
 ]
 const compare = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare
 const scopes = { builtin: 'Built-in', scene: 'Scene', custom: 'Custom' }
