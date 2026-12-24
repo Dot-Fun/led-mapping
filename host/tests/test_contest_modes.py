@@ -1,4 +1,4 @@
-"""Tests for the living-light modes: Opal Tide, Sunken Sun, Binary Star and Medusa Choir."""
+"""Tests for the four modes that won the blind contest of 2026-12-23."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,7 +10,7 @@ from test_midsummer_synchrony import _sanctuary_ctx
 from ledmap.engine.effects import load_custom_effects
 
 CUSTOM_DIR = Path(__file__).resolve().parents[1] / "effects_custom"
-MODES = ("opal_tide", "sunken_sun", "binary_star", "medusa_choir")
+MODES = ("crown_flash", "white_is_stillness", "slipped_solid", "burning_through")
 
 
 @pytest.fixture(scope="module")
@@ -31,8 +31,7 @@ def test_empty_and_degenerate_maps(effects, mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_light_is_smooth_bright_and_alive(effects, mode, monkeypatch):
-    monkeypatch.setenv("LEDMAP_T0", "1000")
+def test_light_is_smooth_bright_and_alive(effects, mode):
     xyz, ctx = _sanctuary_ctx()
     meta = effects[f"custom:{mode}"]
     params = {**meta["defaults"], "_float32": True}
@@ -45,3 +44,13 @@ def test_light_is_smooth_bright_and_alive(effects, mode, monkeypatch):
         prev = rgb
     assert (prev.max(axis=1) < 25.0).mean() < 0.05  # no dark holes
     assert np.abs(prev - first).max(axis=1).mean() > 15.0  # it visibly moves within two seconds
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_survives_map_change_and_time_jump(effects, mode):
+    xyz, _ = _sanctuary_ctx()
+    meta = effects[f"custom:{mode}"]
+    params = {**meta["defaults"], "_float32": True}
+    first = meta["fn"](xyz, 442334.0, params, None)
+    assert np.isfinite(meta["fn"](xyz[:-200], 3.0, params, None)).all()
+    np.testing.assert_allclose(meta["fn"](xyz, 442334.0, params, None), first, atol=1.0)
