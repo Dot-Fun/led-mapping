@@ -498,6 +498,9 @@ def _eval_shooting_stars_fast(
     rel_sq = np.maximum(0.0, p_sq[:, None] + h_sq[None, :] - 2.0 * (p_iso @ H.T))  # (N, M)
     s_behind = h_dot_t[None, :] - (p_iso @ T.T)            # (N, M)
     perp_sq = np.maximum(0.0, rel_sq - s_behind * s_behind)
+    # Round front cap: ahead of the head the tail and wake fade with distance, with no hard edge.
+    ahead = np.minimum(0.0, s_behind)
+    cap_sq = perp_sq + ahead * ahead
 
     tail_len = np.float32(0.72 + 0.34 * star_strength + 0.22 * beat_tail)
     head_r = 0.112 + 0.025 * beat
@@ -511,16 +514,14 @@ def _eval_shooting_stars_fast(
 
     # Crisp tapered jewel plasma tail
     frac = np.clip(s_behind / tail_len, 0.0, 1.0)
-    in_tail = (s_behind >= 0.0) & (s_behind <= tail_len)
-    taper = np.where(in_tail, (1.0 - frac) * (1.0 - frac), np.float32(0.0))
+    taper = (1.0 - frac) * (1.0 - frac)
     rad_inv = inv_tail_r2 / ((1.0 + 0.42 * frac) * (1.0 + 0.42 * frac))
-    tail_w = np.exp(-perp_sq * rad_inv) * taper * (E[None, :] * np.float32((0.92 + 0.20 * air) * star_strength))
+    tail_w = np.exp(-cap_sq * rad_inv) * taper * (E[None, :] * np.float32((0.92 + 0.20 * air) * star_strength))
 
     # Stardust wake for trailing Christmas glitter
     wake_len = tail_len * np.float32(1.45)
-    in_wake = (s_behind >= -0.04) & (s_behind <= wake_len)
-    w_taper = np.where(in_wake, np.clip(1.0 - np.maximum(0.0, s_behind) / wake_len, 0.0, 1.0), np.float32(0.0))
-    wake_mask = np.max(np.exp(-perp_sq * inv_wake_r2) * w_taper * E[None, :], axis=1).astype(np.float32)
+    w_taper = np.clip(1.0 - s_behind / wake_len, 0.0, 1.0)
+    wake_mask = np.max(np.exp(-cap_sq * inv_wake_r2) * w_taper * E[None, :], axis=1).astype(np.float32)
 
     # Combine all active comets cleanly without whiteout stacking
     head_max = np.minimum(np.float32(1.0), np.max(head_w, axis=1))
@@ -624,10 +625,14 @@ def render(
     # ── 2. Sculptural 360° Chiaroscuro & Procedural Chapter Morphology ────────────────
     rot_slow = float((t64 * 0.2131) % _TWO_PI_F64)
     rot_med = float((t64 * 0.3571) % _TWO_PI_F64)
+    # Scale before wrapping: a wrapped angle times a non-integer jumps at every wrap.
+    rot_shell = float((t64 * 0.2131 * 1.4) % _TWO_PI_F64)
+    rot_rays = float((t64 * 0.2131 * 0.77) % _TWO_PI_F64)
+    rot_candy = float((t64 * 0.3571 * 1.3) % _TWO_PI_F64)
 
     morph_0 = np.sin(2.0 * theta_xz + 4.4 * p_iso[:, 1] - rot_med)
     morph_1 = np.sin(3.4 * p_iso[:, 0] + 2.2 * p_iso[:, 2] + 3.8 * p_iso[:, 1] + rot_med)
-    morph_2 = np.cos(4.6 * r_3d - rot_slow * 1.4)
+    morph_2 = np.cos(4.6 * r_3d - rot_shell)
     morph_3 = np.sin(3.0 * theta_xz - 1.8 * r_xz + rot_slow)
     morph_4 = np.sin(2.0 * theta_xz - 4.0 * p_iso[:, 1] + 2.6 * r_xz - rot_med)
 
@@ -642,7 +647,7 @@ def render(
     sculpt = 0.56 * rift_field + 0.44 * chapter_morph
     # Deeper dark-rift carving -> clean sculptural starlit negative space from every angle
     rift_cut = float(0.02 + 0.34 * cosmic_depth)
-    void_mask = _smoothstep(rift_cut + 0.20, rift_cut - 0.14, sculpt)
+    void_mask = _smoothstep(rift_cut + 0.03, rift_cut + 0.37, sculpt)
     body_mask = 1.0 - void_mask
 
     # Blazing ionization cliff crests right along the dark canyon edge
@@ -660,13 +665,10 @@ def render(
     ribbon_band = np.exp(-((chapter_morph - 0.48) * 4.2) ** 2)
     ribbon_alpha = np.clip(ribbon_band * body_mask * (0.56 + 0.28 * dens), 0.0, 0.90)
     # Candy-cane alternating red & snow-white peppermint barber-pole stripe along the ribbon
-    candy_stripe = _smoothstep(-0.15, 0.25, np.sin(5.2 * theta_xz + 7.5 * p_iso[:, 1] - rot_med * 1.3))
+    candy_stripe = _smoothstep(-0.15, 0.25, np.sin(5.2 * theta_xz + 7.5 * p_iso[:, 1] - rot_candy))
     candy_weight = float(0.65 * ch_w[0] + 0.45 * ch_w[3] + 0.25 * ch_w[1])
-    if candy_weight > 0.02:
-        candy_col = (1.0 - candy_stripe)[:, None] * _C_HOLLY_RED[None, :] + candy_stripe[:, None] * _C_CANDY_WHITE[None, :]
-        ribbon_col = (1.0 - candy_weight) * c_ribbon[None, :] + candy_weight * candy_col
-    else:
-        ribbon_col = c_ribbon[None, :]
+    candy_col = (1.0 - candy_stripe)[:, None] * _C_HOLLY_RED[None, :] + candy_stripe[:, None] * _C_CANDY_WHITE[None, :]
+    ribbon_col = (1.0 - candy_weight) * c_ribbon[None, :] + candy_weight * candy_col
 
     # Compose nebula base via strict occlusion (zero complementary mud!)
     nebula_body = (1.0 - dens)[:, None] * c_sky_deep[None, :] + dens[:, None] * c_sky_bright[None, :]
@@ -703,8 +705,8 @@ def render(
     star_core = np.exp(-d_star_sq * np.float32(1.0 / (core_r * core_r)))
 
     # Fast power-of-two isotropic 3D God-rays (a^14 via 4 multiplies, ~20x faster than np.power)
-    ray_c = math.cos(rot_slow * 0.77)
-    ray_s = math.sin(rot_slow * 0.77)
+    ray_c = math.cos(rot_rays)
+    ray_s = math.sin(rot_rays)
     rays = topo["RAY_AXES"]
     rays_rot = np.empty_like(rays)
     rays_rot[:, 0] = rays[:, 0] * ray_c - rays[:, 2] * ray_s

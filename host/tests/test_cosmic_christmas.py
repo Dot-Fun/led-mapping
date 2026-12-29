@@ -178,6 +178,23 @@ def test_long_horizon_non_repeating_and_continuity(monkeypatch):
     assert not np.allclose(f0, f_later, atol=5.0)
 
 
+@pytest.mark.parametrize("chapter", [0.01, 0.505, 1.0])
+def test_no_light_snaps_between_adjacent_instants(chapter: float, monkeypatch):
+    """Over 1 ms every light barely moves, also where the slow rotations pass a full turn."""
+    monkeypatch.setenv("LEDMAP_T0", "0")
+    mod = _load_shader()
+    xyz = _synthetic_scene(3000, seed=53)
+    ctx = _make_ctx(xyz)
+    p = dict(mod.DEFAULTS, _float32=True, album_chapter=chapter)
+
+    turns = [k * 2.0 * np.pi / rate for rate in (0.2131, 0.3571) for k in (1, 2, 3)]
+    for t in [*turns, *np.linspace(1.0, 60.0, 30)]:
+        before = mod.render(xyz, t - 0.0005, p, ctx)
+        after = mod.render(xyz, t + 0.0005, p, ctx)
+        step = float(np.abs(after - before).max())
+        assert step < 5.0, f"A light snapped by {step:.0f}/255 at t={t:.2f}s"
+
+
 def test_slider_sweeps(monkeypatch):
     monkeypatch.setenv("LEDMAP_T0", "0")
     mod = _load_shader()
