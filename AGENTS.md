@@ -10,15 +10,17 @@ Read the matching doc before editing code in its scope:
 - **`docs/hardware-and-fleet.md`** — Load when modifying `android-cam/`, `ios-cam/`, `macos-cam/`, `rust-engine/`, camera discovery/protocols, Camera2/AVFoundation intrinsics/orientation/gravity/self-update, or WLED DDP streaming.
 - **`docs/api-and-ui.md`** — Load when modifying FastAPI routes, WebSockets, project storage, 3D effects, or `web/` Three.js Studio UI.
 
-## Git Workflow (Worktrees Required)
+## Git Workflow
 
-Multiple agents work in this repository concurrently. **Never edit directly on `main`** (the main checkout). Always create a dedicated git worktree on a new branch under `.worktrees/<name>` before making changes:
+Commit, merge, and push to `main` directly. A branch or a pull request is optional. When the user asks to commit and push, finish on `main`. Never force-push `main`.
+
+Multiple agents work in this repository at the same time. If the main checkout has edits that are not yours, or the work is long, use a worktree and merge it into `main` when the checks pass:
 
 ```bash
 git worktree add -b feat/<name> .worktrees/<name> main
 ```
 
-Keep `.worktrees/` gitignored and do all edits, builds, and tests inside your worktree.
+Keep `.worktrees/` gitignored.
 
 ## Non-Negotiable Invariants
 
